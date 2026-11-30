@@ -19,7 +19,7 @@ use log::{info, trace};
 use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount, SIDEREAL_RAD_PER_SEC};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_MAX_ATTEMPTS, UdpConnector, invalid_data,
+    MOUNT_IO_MAX_ATTEMPTS, MountCancel, UdpConnector, cancelled_err, invalid_data,
 };
 
 const STOP_POLL_MAX: usize = 60;
@@ -53,6 +53,7 @@ struct AxisStatus {
 /// Blocking UDP client for Sky-Watcher SynScan Wi-Fi motor controllers.
 pub(super) struct SkyWatcherMount {
     socket: UdpSocket,
+    cancel: MountCancel,
     model_name: String,
     is_alt_az: bool,
     axes: [AxisParams; 2],
@@ -65,15 +66,22 @@ impl SkyWatcherMount {
         host: &str,
         port: u16,
         connector: Option<&UdpConnector>,
+        cancel: MountCancel,
     ) -> IoResult<Self> {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         if let Some(connect_fn) = connector {
             let socket = connect_fn(host, port)?;
             socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
-            return Self::handshake(socket);
+            return Self::handshake(socket, cancel);
         }
         let mut last_err = None;
         for remote in (host, port).to_socket_addrs()?.take(MAX_RESOLVE_ADDRS) {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
             let bind_addr = if remote.is_ipv6() {
                 "[::]:0"
             } else {
@@ -93,21 +101,26 @@ impl SkyWatcherMount {
             socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 
-            match Self::handshake(socket) {
+            match Self::handshake(socket, cancel.clone()) {
                 Ok(m) => return Ok(m),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
         Err(last_err
             .unwrap_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "No UDP address resolved")))
     }
 
-    fn handshake(socket: UdpSocket) -> IoResult<Self> {
-        let ver_hex = talk_axis(&socket, 1, 'e', "")?;
+    fn handshake(socket: UdpSocket, cancel: MountCancel) -> IoResult<Self> {
+        let ver_hex = talk_axis(&socket, 1, 'e', "", &cancel)?;
         let (model_name, is_alt_az) = identify_mount(&ver_hex)?;
 
-        let ax1 = init_axis(&socket, 1)?;
-        let ax2 = init_axis(&socket, 2)?;
+        let ax1 = init_axis(&socket, 1, &cancel)?;
+        let ax2 = init_axis(&socket, 2, &cancel)?;
 
         info!(
             "Sky-Watcher handshake OK: {} (alt_az={}, cpr=[{}, {}], freq=[{}, {}])",
@@ -121,6 +134,7 @@ impl SkyWatcherMount {
 
         Ok(Self {
             socket,
+            cancel,
             model_name,
             is_alt_az,
             axes: [ax1, ax2],
@@ -128,9 +142,17 @@ impl SkyWatcherMount {
         })
     }
 
+    fn talk(&self, axis: u8, cmd: char, params: &str) -> IoResult<String> {
+        talk_axis(&self.socket, axis, cmd, params, &self.cancel)
+    }
+
+    fn query_status(&self, axis: u8) -> IoResult<AxisStatus> {
+        query_axis_status(&self.socket, axis, &self.cancel)
+    }
+
     fn read_axis_rad(&mut self, idx: usize) -> IoResult<f64> {
         let axis_num = (idx + 1) as u8;
-        let reply = talk_axis(&self.socket, axis_num, 'j', "")?;
+        let reply = self.talk(axis_num, 'j', "")?;
         let raw = decode_le24(&reply)?;
         let steps = self.axes[idx].unwrapper.update(raw);
         Ok(steps as f64 * TAU / self.axes[idx].counts_per_rev as f64)
@@ -138,7 +160,10 @@ impl SkyWatcherMount {
 
     fn wait_axis_stopped(&self, axis_num: u8) -> IoResult<()> {
         for _ in 0..STOP_POLL_MAX {
-            let st = query_axis_status(&self.socket, axis_num)?;
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let st = self.query_status(axis_num)?;
             if !st.running {
                 return Ok(());
             }
@@ -151,7 +176,7 @@ impl SkyWatcherMount {
     }
 
     fn stop_axis_and_wait(&self, axis_num: u8) -> IoResult<()> {
-        talk_axis(&self.socket, axis_num, 'K', "")?;
+        self.talk(axis_num, 'K', "")?;
         self.wait_axis_stopped(axis_num)
     }
 
@@ -165,7 +190,7 @@ impl SkyWatcherMount {
         let axis_num = (idx + 1) as u8;
         // Stop any active tracking/slew before sampling position so coasting doesn't bias :H
         // and so an offset==0 move still halts a tracking axis.
-        let st = query_axis_status(&self.socket, axis_num)?;
+        let st = self.query_status(axis_num)?;
         if st.running {
             self.stop_axis_and_wait(axis_num)?;
         }
@@ -197,10 +222,10 @@ impl SkyWatcherMount {
         };
         let ramp = abs_off.min(ramp_cap);
 
-        talk_axis(&self.socket, axis_num, 'G', &format!("{}{}", mode, dir))?;
-        talk_axis(&self.socket, axis_num, 'H', &encode_le24(abs_off))?;
-        talk_axis(&self.socket, axis_num, 'M', &encode_le24(ramp))?;
-        talk_axis(&self.socket, axis_num, 'J', "")?;
+        self.talk(axis_num, 'G', &format!("{}{}", mode, dir))?;
+        self.talk(axis_num, 'H', &encode_le24(abs_off))?;
+        self.talk(axis_num, 'M', &encode_le24(ramp))?;
+        self.talk(axis_num, 'J', "")?;
         Ok(())
     }
 
@@ -212,12 +237,12 @@ impl SkyWatcherMount {
     ) -> IoResult<()> {
         let axis_num = (idx + 1) as u8;
         if !rate_rad_s.is_finite() || rate_rad_s.abs() < MIN_RATE_RAD_PER_SEC {
-            let st = query_axis_status(&self.socket, axis_num)?;
+            let st = self.query_status(axis_num)?;
             if st.running {
                 if wait_on_stop {
                     self.stop_axis_and_wait(axis_num)?;
                 } else {
-                    talk_axis(&self.socket, axis_num, 'K', "")?;
+                    self.talk(axis_num, 'K', "")?;
                 }
             }
             self.last_high_speed_ticks[idx] = None;
@@ -238,7 +263,7 @@ impl SkyWatcherMount {
         let t1_ticks = ((ax.timer_freq as f64 / steps_per_sec).round() as u64)
             .clamp(MIN_TIMER_TICKS, 0xFF_FFFF) as u32;
 
-        let st = query_axis_status(&self.socket, axis_num)?;
+        let st = self.query_status(axis_num)?;
         let mode_matches =
             st.running && st.rate_mode && st.forward == forward && st.high_speed == high_speed;
 
@@ -256,12 +281,12 @@ impl SkyWatcherMount {
             }
             let mode = if high_speed { '3' } else { '1' };
             let dir = if forward { '0' } else { '1' };
-            talk_axis(&self.socket, axis_num, 'G', &format!("{}{}", mode, dir))?;
+            self.talk(axis_num, 'G', &format!("{}{}", mode, dir))?;
         }
 
-        talk_axis(&self.socket, axis_num, 'I', &encode_le24(t1_ticks))?;
+        self.talk(axis_num, 'I', &encode_le24(t1_ticks))?;
         if !hot_update {
-            talk_axis(&self.socket, axis_num, 'J', "")?;
+            self.talk(axis_num, 'J', "")?;
         }
         self.last_high_speed_ticks[idx] = high_speed.then_some(t1_ticks);
         Ok(())
@@ -282,8 +307,8 @@ impl RawAxisMount for SkyWatcherMount {
     }
 
     fn is_slewing(&mut self) -> IoResult<bool> {
-        let s1 = query_axis_status(&self.socket, 1)?;
-        let s2 = query_axis_status(&self.socket, 2)?;
+        let s1 = self.query_status(1)?;
+        let s2 = self.query_status(2)?;
         Ok((s1.running && !s1.rate_mode) || (s2.running && !s2.rate_mode))
     }
 
@@ -314,15 +339,15 @@ impl RawAxisMount for SkyWatcherMount {
         let a2 = axis2_dir.clamp(-1, 1);
         if (a1 == 0 && a2 == 0) || speed == 0 {
             // Issue `:K` to both axes before waiting so Axis 2 never keeps coasting while Axis 1 stops.
-            let s1 = query_axis_status(&self.socket, 1)?;
-            let s2 = query_axis_status(&self.socket, 2)?;
+            let s1 = self.query_status(1)?;
+            let s2 = self.query_status(2)?;
             let r1 = if s1.running {
-                talk_axis(&self.socket, 1, 'K', "").map(|_| ())
+                self.talk(1, 'K', "").map(|_| ())
             } else {
                 Ok(())
             };
             let r2 = if s2.running {
-                talk_axis(&self.socket, 2, 'K', "").map(|_| ())
+                self.talk(2, 'K', "").map(|_| ())
             } else {
                 Ok(())
             };
@@ -346,10 +371,11 @@ impl RawAxisMount for SkyWatcherMount {
     }
 
     fn abort(&mut self) -> IoResult<()> {
-        // Bound dead-Wi-Fi abort() to 1 attempt (500 ms) per axis (<= 1.0 s total, matching MOUNT_SHUTDOWN_GRACE).
+        // Bound dead-Wi-Fi abort() to 1 attempt (500 ms) per axis (<= 1.0 s total) and bypass cancellation.
         self.last_high_speed_ticks = [None, None];
-        let r1 = talk_axis_attempts(&self.socket, 1, 'K', "", 1).map(|_| ());
-        let r2 = talk_axis_attempts(&self.socket, 2, 'K', "", 1).map(|_| ());
+        let no_cancel = MountCancel::never();
+        let r1 = talk_axis_attempts(&self.socket, 1, 'K', "", 1, &no_cancel).map(|_| ());
+        let r2 = talk_axis_attempts(&self.socket, 2, 'K', "", 1, &no_cancel).map(|_| ());
         r1.and(r2)
     }
 }
@@ -363,8 +389,14 @@ fn drain_stale_udp(socket: &UdpSocket) {
     }
 }
 
-fn talk_axis(socket: &UdpSocket, axis: u8, cmd: char, params: &str) -> IoResult<String> {
-    talk_axis_attempts(socket, axis, cmd, params, MOUNT_IO_MAX_ATTEMPTS)
+fn talk_axis(
+    socket: &UdpSocket,
+    axis: u8,
+    cmd: char,
+    params: &str,
+    cancel: &MountCancel,
+) -> IoResult<String> {
+    talk_axis_attempts(socket, axis, cmd, params, MOUNT_IO_MAX_ATTEMPTS, cancel)
 }
 
 fn talk_axis_attempts(
@@ -373,6 +405,7 @@ fn talk_axis_attempts(
     cmd: char,
     params: &str,
     max_attempts: usize,
+    cancel: &MountCancel,
 ) -> IoResult<String> {
     let tx = format!(":{}{}{}\r", cmd, axis, params);
     let mut buf = [0u8; UDP_RECV_BUF_SIZE];
@@ -380,6 +413,9 @@ fn talk_axis_attempts(
 
     let mut attempt = 0usize;
     loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         drain_stale_udp(socket);
         trace!("Sky-Watcher TX: {:?}", tx);
         socket.send(tx.as_bytes())?;
@@ -399,7 +435,8 @@ fn talk_axis_attempts(
             }
             Err(e)
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && attempt + 1 < attempts =>
+                    && attempt + 1 < attempts
+                    && !cancel.is_cancelled() =>
             {
                 attempt += 1;
             }
@@ -408,24 +445,24 @@ fn talk_axis_attempts(
     }
 }
 
-fn init_axis(socket: &UdpSocket, axis: u8) -> IoResult<AxisParams> {
-    let cpr = decode_le24(&talk_axis(socket, axis, 'a', "")?)?;
+fn init_axis(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<AxisParams> {
+    let cpr = decode_le24(&talk_axis(socket, axis, 'a', "", cancel)?)?;
     if cpr == 0 {
         return Err(invalid_data("Sky-Watcher counts_per_rev is zero"));
     }
-    let timer_freq = decode_le24(&talk_axis(socket, axis, 'b', "")?)?;
+    let timer_freq = decode_le24(&talk_axis(socket, axis, 'b', "", cancel)?)?;
     if timer_freq == 0 {
         return Err(invalid_data("Sky-Watcher timer_freq is zero"));
     }
-    let hs_raw = talk_axis(socket, axis, 'g', "")?;
+    let hs_raw = talk_axis(socket, axis, 'g', "", cancel)?;
     let high_speed_ratio = decode_u8_hex(&hs_raw)?.max(1) as u32;
 
-    let st = query_axis_status(socket, axis)?;
+    let st = query_axis_status(socket, axis, cancel)?;
     if !st.initialized {
-        talk_axis(socket, axis, 'F', "")?;
+        talk_axis(socket, axis, 'F', "", cancel)?;
     }
 
-    let initial_raw = decode_le24(&talk_axis(socket, axis, 'j', "")?)?;
+    let initial_raw = decode_le24(&talk_axis(socket, axis, 'j', "", cancel)?)?;
     Ok(AxisParams {
         counts_per_rev: cpr,
         timer_freq,
@@ -435,8 +472,8 @@ fn init_axis(socket: &UdpSocket, axis: u8) -> IoResult<AxisParams> {
     })
 }
 
-fn query_axis_status(socket: &UdpSocket, axis: u8) -> IoResult<AxisStatus> {
-    let reply = talk_axis(socket, axis, 'f', "")?;
+fn query_axis_status(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<AxisStatus> {
+    let reply = talk_axis(socket, axis, 'f', "", cancel)?;
     parse_axis_status(&reply)
 }
 
@@ -661,7 +698,8 @@ mod tests {
             }
         });
 
-        let mut m = SkyWatcherMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m =
+            SkyWatcherMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert_eq!(m.model_name(), "Sky-Watcher AZ-GTi");
         assert!(m.is_alt_az());
 

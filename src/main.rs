@@ -6,7 +6,7 @@ use log::{error, info};
 use std::net::{IpAddr, SocketAddr};
 use std::process::exit;
 use std::sync::Arc;
-use tokio::time::sleep;
+use tokio::task::spawn_blocking;
 
 use olive_engine::CameraTrait;
 use olive_engine::camera::Camera as LibCamera;
@@ -219,8 +219,7 @@ async fn main() {
         .await
         .expect("Failed to listen for Ctrl-C");
     info!("Received Ctrl-C, shutting down...");
-    mount_handle.shutdown();
-    // Allow the non-blocking MountController thread to send abort/halt commands before exit.
-    sleep(MOUNT_SHUTDOWN_GRACE).await;
+    // Wait boundedly for MountController to send abort/halt commands and close its socket before exit.
+    let _ = spawn_blocking(move || mount_handle.shutdown_and_wait(MOUNT_SHUTDOWN_GRACE)).await;
     exit(0);
 }

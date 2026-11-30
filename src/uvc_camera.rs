@@ -134,6 +134,7 @@ impl CameraTrait for Camera {
     }
     fn stop_capture(&self) {
         self.send_command(CaptureCommand::StopCaptureThread);
+        let _lock = self.store.image.lock().unwrap_or_else(|e| e.into_inner());
         self.store.stopped.store(true, Ordering::Release);
         self.store.cvar.notify_all();
     }

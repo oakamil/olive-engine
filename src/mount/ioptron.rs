@@ -9,14 +9,16 @@
 use std::io::{Error, ErrorKind, Read, Result as IoResult, Write};
 use std::net::TcpStream;
 use std::str::from_utf8;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Timelike};
 use log::{info, trace};
 
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
-    MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, StartTrackingOutcome, TcpConnector,
-    angular_separation_deg, connect_tcp_stream, invalid_data,
+    MountCancel, MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, StartTrackingOutcome,
+    TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly, connect_tcp_stream,
+    invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
@@ -38,11 +40,18 @@ enum IoptronDialect {
 /// Blocking TCP client for iOptron V2.5 / V3.10 mounts.
 pub(super) struct IoptronMount {
     stream: TcpStream,
+    cancel: MountCancel,
     dialect: IoptronDialect,
     model_name: String,
     is_alt_az: bool,
     manual_axes: (i8, i8),
     last_manual_speed: Option<u8>,
+}
+
+impl Drop for IoptronMount {
+    fn drop(&mut self) {
+        close_tcp_cleanly(&mut self.stream);
+    }
 }
 
 impl IoptronMount {
@@ -51,26 +60,46 @@ impl IoptronMount {
         host: &str,
         port: u16,
         connector: Option<&TcpConnector>,
+        cancel: MountCancel,
     ) -> IoResult<Self> {
-        let stream = connect_tcp_stream(host, port, connector)?;
-        Self::from_stream(stream)
+        let stream = connect_tcp_stream(host, port, connector, &cancel)?;
+        Self::from_stream(stream, cancel)
     }
 
-    fn from_stream(mut stream: TcpStream) -> IoResult<Self> {
-        // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
-        send_raw(&mut stream, b":MountInfo#")?;
-        let mut info_buf = [0u8; 4];
-        stream.read_exact(&mut info_buf)?;
-        if !info_buf.iter().all(u8::is_ascii_digit) {
-            return Err(invalid_data("Non-numeric :MountInfo# reply"));
-        }
-        let code = from_utf8(&info_buf).map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?;
-        let (model_name, is_alt_az) = identify_model(code);
+    fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
+        let init_res = (|| -> IoResult<(IoptronDialect, String, bool, String)> {
+            stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
+            // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            send_raw(&mut stream, b":MountInfo#")?;
+            let mut info_buf = [0u8; 4];
+            read_exact_cancellable(&mut stream, &mut info_buf, MOUNT_IO_TIMEOUT, &cancel)?;
+            if !info_buf.iter().all(u8::is_ascii_digit) {
+                return Err(invalid_data("Non-numeric :MountInfo# reply"));
+            }
+            let code =
+                from_utf8(&info_buf).map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?;
+            let (model_name, is_alt_az) = identify_model(code);
 
-        // `:GLS#` returns 19 bytes + `#` (V2.5) or 23 bytes + `#` (V3.10).
-        send_raw(&mut stream, b":GLS#")?;
-        let gls = read_until_hash(&mut stream)?;
-        let (dialect, _gps, _sys) = parse_gls(&gls)?;
+            // `:GLS#` returns 19 bytes + `#` (V2.5) or 23 bytes + `#` (V3.10).
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            send_raw(&mut stream, b":GLS#")?;
+            let gls = read_until_hash_cancellable(&mut stream, MOUNT_IO_TIMEOUT, &cancel)?;
+            let (dialect, _gps, _sys) = parse_gls(&gls)?;
+            Ok((dialect, model_name, is_alt_az, code.to_string()))
+        })();
+
+        let (dialect, model_name, is_alt_az, code) = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                close_tcp_cleanly(&mut stream);
+                return Err(e);
+            }
+        };
 
         info!(
             "iOptron handshake OK: {} (code={}, alt_az={}, dialect={:?})",
@@ -79,6 +108,7 @@ impl IoptronMount {
 
         Ok(Self {
             stream,
+            cancel,
             dialect,
             model_name,
             is_alt_az,
@@ -88,10 +118,23 @@ impl IoptronMount {
     }
 
     fn send_action(&mut self, cmd: &str) -> IoResult<bool> {
+        let cancel = self.cancel.clone();
+        self.send_action_with(cmd, MOUNT_IO_TIMEOUT, &cancel)
+    }
+
+    fn send_action_with(
+        &mut self,
+        cmd: &str,
+        timeout: Duration,
+        cancel: &MountCancel,
+    ) -> IoResult<bool> {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         trace!("iOptron TX: {}", cmd);
         send_raw(&mut self.stream, cmd.as_bytes())?;
         let mut reply = [0u8; 1];
-        self.stream.read_exact(&mut reply)?;
+        read_exact_cancellable(&mut self.stream, &mut reply, timeout, cancel)?;
         trace!("iOptron RX: {:?}", reply[0] as char);
         match reply[0] {
             b'1' => Ok(true),
@@ -115,15 +158,20 @@ impl IoptronMount {
     }
 
     fn read_equatorial_jnow(&mut self) -> IoResult<(f64, f64)> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         match self.dialect {
             IoptronDialect::V25 => {
                 send_raw(&mut self.stream, b":GEC#")?;
-                let payload = read_until_hash(&mut self.stream)?;
+                let payload =
+                    read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
                 parse_gec_v25(&payload)
             }
             IoptronDialect::V310 => {
                 send_raw(&mut self.stream, b":GEP#")?;
-                let payload = read_until_hash(&mut self.stream)?;
+                let payload =
+                    read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
                 parse_gep_v310(&payload)
             }
         }
@@ -139,8 +187,13 @@ impl IoptronMount {
     }
 
     fn stop_manual_axes(&mut self) -> IoResult<()> {
+        let cancel = self.cancel.clone();
+        self.stop_manual_axes_with(MOUNT_IO_TIMEOUT, &cancel)
+    }
+
+    fn stop_manual_axes_with(&mut self, timeout: Duration, cancel: &MountCancel) -> IoResult<()> {
         if self.manual_axes != (0, 0) {
-            let _ = self.send_action(":q#")?;
+            let _ = self.send_action_with(":q#", timeout, cancel)?;
             self.manual_axes = (0, 0);
         }
         Ok(())
@@ -197,8 +250,11 @@ impl MountDriver for IoptronMount {
     }
 
     fn poll(&mut self) -> IoResult<MountRawStatus> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         send_raw(&mut self.stream, b":GLS#")?;
-        let gls = read_until_hash(&mut self.stream)?;
+        let gls = read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
         let (dialect, gps_locked, sys_status) = parse_gls(&gls)?;
         if dialect != self.dialect {
             return Err(invalid_data(format!(
@@ -263,17 +319,17 @@ impl MountDriver for IoptronMount {
     }
 
     fn abort(&mut self) -> IoResult<()> {
-        // Bound dead-Wi-Fi abort() to <= 1.0 s (matching MOUNT_SHUTDOWN_GRACE) and skip `:q#`
-        // if `:Q#` already errored, restoring normal 3.0 s I/O timeouts before returning.
-        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        // Bound dead-Wi-Fi abort() to <= 1.0 s (within MOUNT_SHUTDOWN_GRACE) and bypass cancellation
+        // so motor halts always execute, restoring normal timeouts before returning.
         let _ = self
             .stream
             .set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        let no_cancel = MountCancel::never();
         let res = (|| -> IoResult<()> {
-            let _ = self.send_action(":Q#")?;
-            self.stop_manual_axes()
+            let _ = self.send_action_with(":Q#", MOUNT_IO_ATTEMPT_TIMEOUT, &no_cancel)?;
+            self.stop_manual_axes_with(MOUNT_IO_ATTEMPT_TIMEOUT, &no_cancel)
         })();
-        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_TIMEOUT));
+        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
         let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
         self.manual_axes = (0, 0);
         res
@@ -334,19 +390,107 @@ fn send_raw(stream: &mut TcpStream, bytes: &[u8]) -> IoResult<()> {
     stream.flush()
 }
 
-fn read_until_hash<R: Read>(reader: &mut R) -> IoResult<Vec<u8>> {
+fn read_exact_cancellable(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    total_timeout: Duration,
+    cancel: &MountCancel,
+) -> IoResult<()> {
+    let deadline = Instant::now() + total_timeout;
+    let mut read_so_far = 0usize;
+    let mut shrunk_timeout = false;
+    let res = (|| -> IoResult<()> {
+        while read_so_far < buf.len() {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "iOptron fixed-length reply timed out",
+                ));
+            }
+            if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
+                stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
+                shrunk_timeout = true;
+            }
+            match stream.read(&mut buf[read_so_far..]) {
+                Ok(0) => {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "iOptron peer closed connection",
+                    ));
+                }
+                Ok(n) => read_so_far += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })();
+    if shrunk_timeout {
+        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+    }
+    res
+}
+
+fn read_until_hash_cancellable(
+    stream: &mut TcpStream,
+    total_timeout: Duration,
+    cancel: &MountCancel,
+) -> IoResult<Vec<u8>> {
+    let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(32);
     let mut byte = [0u8; 1];
-    loop {
-        reader.read_exact(&mut byte)?;
-        if byte[0] == b'#' {
-            return Ok(buf);
+    let mut shrunk_timeout = false;
+    let res = (|| -> IoResult<Vec<u8>> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "iOptron '#' reply timed out",
+                ));
+            }
+            if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
+                stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
+                shrunk_timeout = true;
+            }
+            match stream.read(&mut byte) {
+                Ok(0) => {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "iOptron peer closed connection",
+                    ));
+                }
+                Ok(_) => {
+                    if byte[0] == b'#' {
+                        return Ok(buf);
+                    }
+                    if buf.len() >= MAX_HASH_REPLY_LEN {
+                        return Err(invalid_data("iOptron '#' reply exceeded maximum length"));
+                    }
+                    buf.push(byte[0]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        if buf.len() >= MAX_HASH_REPLY_LEN {
-            return Err(invalid_data("iOptron '#' reply exceeded maximum length"));
-        }
-        buf.push(byte[0]);
+    })();
+    if shrunk_timeout {
+        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
     }
+    res
 }
 
 fn identify_model(code: &str) -> (String, bool) {
@@ -558,10 +702,12 @@ fn format_utc_v25(utc_ms: i64) -> IoResult<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::CancelSignal;
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
-    use std::thread::spawn;
+    use std::thread::{sleep, spawn};
 
     fn format_mock_equatorial(dialect: IoptronDialect, ra_deg: f64, dec_deg: f64) -> String {
         let (sign, dec_c) = format_signed_scaled(dec_deg, 90.0, CENTI_ARCSEC_PER_DEG).unwrap();
@@ -763,7 +909,7 @@ mod tests {
     #[test]
     fn test_tcp_roundtrip_v310_haz31() {
         let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V310, b"0035", b'1', b'1');
-        let mut m = IoptronMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert_eq!(m.dialect, IoptronDialect::V310);
         assert_eq!(m.model_name(), "HAZ31");
         assert!(m.is_alt_az());
@@ -793,7 +939,7 @@ mod tests {
     #[test]
     fn test_tcp_roundtrip_v25_az_mount_pro() {
         let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V25, b"5035", b'2', b'6');
-        let mut m = IoptronMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert_eq!(m.dialect, IoptronDialect::V25);
         assert_eq!(m.model_name(), "AZ Mount Pro");
         assert!(m.is_alt_az());
@@ -814,13 +960,13 @@ mod tests {
     #[test]
     fn test_rejects_non_numeric_mount_info() {
         let (port, _) = spawn_mock_ioptron_server(IoptronDialect::V310, b"1#\r\n", b'2', b'1');
-        assert!(IoptronMount::connect("127.0.0.1", port, None).is_err());
+        assert!(IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).is_err());
     }
 
     #[test]
     fn test_manual_slew_protocol_reversals_speed_change_and_abort() {
         let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V310, b"0035", b'1', b'7');
-        let mut m = IoptronMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
 
         // Start East at speed 5 -> :SR5# then :me# (no reply).
         m.manual_slew(1, 0, 5).unwrap();
@@ -850,6 +996,51 @@ mod tests {
                 ":SR5#", ":me#", ":qR#", ":mw#", ":q#", ":SR9#", ":mw#", ":mn#", ":qD#", ":Q#",
                 ":q#",
             ]
+        );
+    }
+
+    #[test]
+    fn test_ioptron_partial_read_across_slices_and_cancel() {
+        // 1) Partial reply split across > 500 ms (slice boundary) must preserve initial bytes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 64];
+            let _ = sock.read(&mut req);
+            sock.write_all(b"00").unwrap();
+            sleep(Duration::from_millis(620));
+            sock.write_all(b"35").unwrap();
+            let _ = sock.read(&mut req);
+            let gls = b"+12345678+1234567812101#";
+            sock.write_all(&gls[..10]).unwrap();
+            sleep(Duration::from_millis(620));
+            sock.write_all(&gls[10..]).unwrap();
+        });
+        let m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
+        assert_eq!(m.model_name(), "HAZ31");
+        assert_eq!(m.dialect, IoptronDialect::V310);
+
+        // 2) Cancellation aborts a stalled read within one 500 ms slice (well below 3.0 s).
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        spawn(move || {
+            let (_sock, _) = silent.accept().unwrap();
+            sleep(Duration::from_secs(3));
+        });
+        let signal = Arc::new(CancelSignal::default());
+        let cancel = MountCancel::from_signal(&signal);
+        let signal_t = signal.clone();
+        spawn(move || {
+            sleep(Duration::from_millis(120));
+            signal_t.shutdown_requested.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        assert!(IoptronMount::connect("127.0.0.1", silent_port, None, cancel).is_err());
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "Cancelled iOptron handshake took too long: {:?}",
+            t0.elapsed()
         );
     }
 }

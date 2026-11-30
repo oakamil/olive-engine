@@ -18,7 +18,8 @@ use log::{debug, info, trace};
 use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS,
-    TcpConnector, connect_tcp_stream, invalid_data,
+    MountCancel, TCP_DRAIN_BUF_SIZE, TcpConnector, cancelled_err, close_tcp_cleanly,
+    connect_tcp_stream, invalid_data,
 };
 
 const SLOW_GOTO_THRESHOLD_RAD: f64 = PI / 180.0;
@@ -28,6 +29,7 @@ const MANUAL_DECEL_POLL_DELAY: Duration = Duration::from_millis(50);
 const MANUAL_HIGH_SPEED_SETTLE_MIN: u8 = 6;
 const MAX_SKIPPED_PACKETS: usize = 32;
 const MAX_PREAMBLE_NOISE_BYTES: usize = 128;
+const AUX_DRAIN_MAX_CHUNKS: usize = 8;
 const AUX_MIN_PACKET_LEN: usize = 3;
 const AUX_MAX_PACKET_LEN: usize = 32;
 const AUX_SLEW_DONE_BYTE: u8 = 0xFF;
@@ -56,10 +58,17 @@ const RATE_LSB_PER_ARCSEC_S: f64 = 1024.0;
 /// Blocking TCP client for Celestron NexStar AUX Wi-Fi mounts (Evolution, SkyPortal WiFi).
 pub(super) struct CelestronAuxMount {
     stream: TcpStream,
+    cancel: MountCancel,
     model_name: String,
     unwrappers: [AxisUnwrapper; 2],
     last_rates: [Option<i32>; 2],
     manual_state: [(i8, u8); 2],
+}
+
+impl Drop for CelestronAuxMount {
+    fn drop(&mut self) {
+        close_tcp_cleanly(&mut self.stream);
+    }
 }
 
 impl CelestronAuxMount {
@@ -68,29 +77,42 @@ impl CelestronAuxMount {
         host: &str,
         port: u16,
         connector: Option<&TcpConnector>,
+        cancel: MountCancel,
     ) -> IoResult<Self> {
-        let stream = connect_tcp_stream(host, port, connector)?;
-        Self::from_stream(stream)
+        let stream = connect_tcp_stream(host, port, connector, &cancel)?;
+        Self::from_stream(stream, cancel)
     }
 
-    fn from_stream(mut stream: TcpStream) -> IoResult<Self> {
-        stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
-        stream.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
+    fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
+        let init_res = (|| -> IoResult<(String, u32, u32)> {
+            stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
+            stream.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 
-        let ver = exchange_aux(&mut stream, DEV_AZM, CMD_GET_VER, &[])?;
-        let model_name = if ver.len() >= 2 {
-            format!("Celestron AUX (MC v{}.{})", ver[0], ver[1])
-        } else {
-            "Celestron AUX".to_string()
+            let ver = exchange_aux(&mut stream, DEV_AZM, CMD_GET_VER, &[], &cancel)?;
+            let model_name = if ver.len() >= 2 {
+                format!("Celestron AUX (MC v{}.{})", ver[0], ver[1])
+            } else {
+                "Celestron AUX".to_string()
+            };
+
+            let raw1 = query_raw_position(&mut stream, DEV_AZM, &cancel)?;
+            let raw2 = query_raw_position(&mut stream, DEV_ALT, &cancel)?;
+            Ok((model_name, raw1, raw2))
+        })();
+
+        let (model_name, raw1, raw2) = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                close_tcp_cleanly(&mut stream);
+                return Err(e);
+            }
         };
-
-        let raw1 = query_raw_position(&mut stream, DEV_AZM)?;
-        let raw2 = query_raw_position(&mut stream, DEV_ALT)?;
 
         info!("Celestron AUX handshake OK: {}", model_name);
 
         Ok(Self {
             stream,
+            cancel,
             model_name,
             unwrappers: [AxisUnwrapper::new(raw1, 0), AxisUnwrapper::new(raw2, 0)],
             last_rates: [None, None],
@@ -117,7 +139,9 @@ impl CelestronAuxMount {
         let mag = rate_lsb.unsigned_abs().min(0xFF_FFFF);
         let data = encode_be24(mag);
         let attempts = if retry { MOUNT_IO_MAX_ATTEMPTS } else { 1 };
-        exchange_aux_attempts(&mut self.stream, dev, cmd, &data, attempts)?;
+        let no_cancel = MountCancel::never();
+        let cancel = if retry { &self.cancel } else { &no_cancel };
+        exchange_aux_attempts(&mut self.stream, dev, cmd, &data, attempts, cancel)?;
         self.last_rates[idx] = Some(rate_lsb);
         Ok(())
     }
@@ -129,13 +153,22 @@ impl CelestronAuxMount {
             CMD_MOVE_POS
         };
         let attempts = if retry { MOUNT_IO_MAX_ATTEMPTS } else { 1 };
-        exchange_aux_attempts(&mut self.stream, axis_dev(idx), cmd, &[0x00], attempts)?;
+        let no_cancel = MountCancel::never();
+        let cancel = if retry { &self.cancel } else { &no_cancel };
+        exchange_aux_attempts(
+            &mut self.stream,
+            axis_dev(idx),
+            cmd,
+            &[0x00],
+            attempts,
+            cancel,
+        )?;
         self.manual_state[idx] = (0, 0);
         Ok(())
     }
 
     fn read_axis_steps(&mut self, idx: usize) -> IoResult<i64> {
-        let raw = query_raw_position(&mut self.stream, axis_dev(idx))?;
+        let raw = query_raw_position(&mut self.stream, axis_dev(idx), &self.cancel)?;
         Ok(self.unwrappers[idx].update(raw))
     }
 
@@ -167,7 +200,7 @@ impl CelestronAuxMount {
             CMD_GOTO_FAST
         };
         let data = encode_be24(raw_target);
-        exchange_aux(&mut self.stream, axis_dev(idx), cmd, &data)?;
+        exchange_aux(&mut self.stream, axis_dev(idx), cmd, &data, &self.cancel)?;
         Ok(())
     }
 
@@ -204,7 +237,13 @@ impl CelestronAuxMount {
         } else {
             CMD_MOVE_NEG
         };
-        exchange_aux(&mut self.stream, axis_dev(idx), cmd, &[target.1])?;
+        exchange_aux(
+            &mut self.stream,
+            axis_dev(idx),
+            cmd,
+            &[target.1],
+            &self.cancel,
+        )?;
         self.manual_state[idx] = target;
         Ok(false)
     }
@@ -212,6 +251,9 @@ impl CelestronAuxMount {
     fn wait_for_manual_settle(&mut self) -> IoResult<()> {
         let mut prev = (self.read_axis_steps(0)?, self.read_axis_steps(1)?);
         for _ in 0..MANUAL_DECEL_POLL_MAX {
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
             sleep(MANUAL_DECEL_POLL_DELAY);
             let cur = (self.read_axis_steps(0)?, self.read_axis_steps(1)?);
             if cur == prev {
@@ -259,8 +301,8 @@ impl RawAxisMount for CelestronAuxMount {
     }
 
     fn is_slewing(&mut self) -> IoResult<bool> {
-        let d1 = exchange_aux(&mut self.stream, DEV_AZM, CMD_SLEW_DONE, &[])?;
-        let d2 = exchange_aux(&mut self.stream, DEV_ALT, CMD_SLEW_DONE, &[])?;
+        let d1 = exchange_aux(&mut self.stream, DEV_AZM, CMD_SLEW_DONE, &[], &self.cancel)?;
+        let d2 = exchange_aux(&mut self.stream, DEV_ALT, CMD_SLEW_DONE, &[], &self.cancel)?;
         let Some(&b1) = d1.first() else {
             return Err(invalid_data("Empty AZM MC_SLEW_DONE reply"));
         };
@@ -422,8 +464,8 @@ fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, 
 fn drain_pending_bytes(stream: &mut TcpStream) -> IoResult<()> {
     stream.set_nonblocking(true)?;
     let res = (|| -> IoResult<()> {
-        let mut discard = [0u8; 256];
-        for _ in 0..8 {
+        let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
+        for _ in 0..AUX_DRAIN_MAX_CHUNKS {
             match stream.read(&mut discard) {
                 Ok(0) => {
                     return Err(Error::new(
@@ -443,8 +485,14 @@ fn drain_pending_bytes(stream: &mut TcpStream) -> IoResult<()> {
     res.and(restore)
 }
 
-fn exchange_aux(stream: &mut TcpStream, dst: u8, cmd: u8, data: &[u8]) -> IoResult<Vec<u8>> {
-    exchange_aux_attempts(stream, dst, cmd, data, MOUNT_IO_MAX_ATTEMPTS)
+fn exchange_aux(
+    stream: &mut TcpStream,
+    dst: u8,
+    cmd: u8,
+    data: &[u8],
+    cancel: &MountCancel,
+) -> IoResult<Vec<u8>> {
+    exchange_aux_attempts(stream, dst, cmd, data, MOUNT_IO_MAX_ATTEMPTS, cancel)
 }
 
 fn exchange_aux_attempts(
@@ -453,12 +501,16 @@ fn exchange_aux_attempts(
     cmd: u8,
     data: &[u8],
     max_attempts: usize,
+    cancel: &MountCancel,
 ) -> IoResult<Vec<u8>> {
     let pkt = build_aux_packet(DEV_APP, dst, cmd, data);
     let attempts = max_attempts.max(1);
 
     let mut attempt = 0usize;
     loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
         drain_pending_bytes(stream)?;
         trace!("AUX TX (attempt {}): {:02X?}", attempt + 1, pkt);
         stream.write_all(&pkt)?;
@@ -467,6 +519,9 @@ fn exchange_aux_attempts(
         let deadline = Instant::now() + MOUNT_IO_ATTEMPT_TIMEOUT;
         let attempt_res = (|| -> IoResult<Vec<u8>> {
             for _ in 0..MAX_SKIPPED_PACKETS {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_err());
+                }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     return Err(Error::new(ErrorKind::TimedOut, "AUX reply deadline"));
@@ -502,7 +557,8 @@ fn exchange_aux_attempts(
             Ok(rx_data) => return Ok(rx_data),
             Err(e)
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && attempt + 1 < attempts =>
+                    && attempt + 1 < attempts
+                    && !cancel.is_cancelled() =>
             {
                 debug!(
                     "AUX cmd 0x{:02X} to 0x{:02X} timed out on attempt {}/{}; retrying",
@@ -518,8 +574,8 @@ fn exchange_aux_attempts(
     }
 }
 
-fn query_raw_position(stream: &mut TcpStream, dev: u8) -> IoResult<u32> {
-    let data = exchange_aux(stream, dev, CMD_GET_POSITION, &[])?;
+fn query_raw_position(stream: &mut TcpStream, dev: u8, cancel: &MountCancel) -> IoResult<u32> {
+    let data = exchange_aux(stream, dev, CMD_GET_POSITION, &[], cancel)?;
     decode_be24(&data)
 }
 
@@ -586,7 +642,8 @@ mod tests {
             }
         });
 
-        let mut m = CelestronAuxMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m =
+            CelestronAuxMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert_eq!(m.model_name(), "Celestron AUX (MC v7.17)");
         assert!(m.goto_axes_rad(f64::NAN, 0.0).is_err());
 
@@ -682,7 +739,8 @@ mod tests {
             }
         });
 
-        let mut m = CelestronAuxMount::connect("127.0.0.1", port, None).unwrap();
+        let mut m =
+            CelestronAuxMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert!(!m.is_slewing().unwrap());
         assert!(m.axis_goto_timing(0).is_some());
 
@@ -712,7 +770,7 @@ mod tests {
             drop(sock);
         });
         let t_eof = Instant::now();
-        let err = CelestronAuxMount::connect("127.0.0.1", eof_port, None)
+        let err = CelestronAuxMount::connect("127.0.0.1", eof_port, None, MountCancel::never())
             .err()
             .unwrap();
         assert!(matches!(
@@ -740,7 +798,8 @@ mod tests {
             // Go silent to simulate dead Wi-Fi during abort().
             sleep(Duration::from_secs(3));
         });
-        let mut dead_m = CelestronAuxMount::connect("127.0.0.1", dead_port, None).unwrap();
+        let mut dead_m =
+            CelestronAuxMount::connect("127.0.0.1", dead_port, None, MountCancel::never()).unwrap();
         let t_abort = Instant::now();
         assert!(dead_m.abort().is_err());
         assert!(
