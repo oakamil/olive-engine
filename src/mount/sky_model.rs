@@ -16,13 +16,16 @@ use nalgebra::{Matrix3, Vector3};
 use starfield::time::Timescale;
 
 const MAX_SAMPLES: usize = 6;
-const MIN_ENCODER_SEPARATION_RAD: f64 = 0.035; // ~2.0 deg
+const MIN_ENCODER_SEPARATION_RAD: f64 = 2.0 * PI / 180.0;
 const MIN_ENCODER_AREA_RAD2: f64 = 1e-3;
+const MIN_SKY_AREA_RAD2: f64 = 2e-4;
 const WIDE_BASELINE_SPAN_RAD: f64 = 15.0 * PI / 180.0;
-const MAX_FIT_RMS_RAD: f64 = 0.035; // ~2.0 deg sanity ceiling
-const MAX_AXIS2_ELEVATION_RAD: f64 = 85.0 * PI / 180.0;
+const MAX_FIT_RMS_RAD: f64 = 2.0 * PI / 180.0;
 const MERIDIAN_GOTO_HYSTERESIS_RAD: f64 = 2.0 * PI / 180.0;
 const MAX_MERIDIAN_PAST_RAD: f64 = 10.0 * PI / 180.0;
+const AXIS_POLE_PROJ_EPS: f64 = 1e-7;
+const TRACKING_RATE_DT_MS: i64 = 50;
+const TRACKING_RATE_INV_DT_SECS: f64 = 1000.0 / TRACKING_RATE_DT_MS as f64;
 const COARSE_THETA2_STEPS: usize = 72;
 const GOLDEN_ITERS: usize = 28;
 const GOLDEN_RATIO_INV: f64 = 0.618_033_988_749_894_9;
@@ -125,6 +128,36 @@ fn align_hemisphere(mut sol: FitSolution, prev: &FitSolution) -> FitSolution {
     sol
 }
 
+/// Converts spherical `(lon_rad, lat_rad)` angles into a 3D unit vector.
+pub(super) fn sph_to_unit_vec(lon_rad: f64, lat_rad: f64) -> Vector3<f64> {
+    let (slat, clat) = lat_rad.sin_cos();
+    let (slon, clon) = lon_rad.sin_cos();
+    Vector3::new(clat * clon, clat * slon, slat)
+}
+
+/// Converts a 3D unit vector into spherical `(lon_deg in 0..360, lat_deg in -90..=90)`.
+pub(super) fn unit_vec_to_sph_deg(u: Vector3<f64>) -> (f64, f64) {
+    let lon_deg = u.y.atan2(u.x).to_degrees().rem_euclid(360.0);
+    let lat_deg = u.z.clamp(-1.0, 1.0).asin().to_degrees();
+    (lon_deg, lat_deg)
+}
+
+/// Returns the minimum-angle `SO(3)` rotation matrix carrying unit vector `from` onto `to`.
+pub(super) fn rotation_between_unit_vecs(from: Vector3<f64>, to: Vector3<f64>) -> Matrix3<f64> {
+    let axis = from.cross(&to);
+    let sin_a = axis.norm();
+    let cos_a = from.dot(&to).clamp(-1.0, 1.0);
+    let (k, angle) = if sin_a > 1e-12 {
+        (axis / sin_a, sin_a.atan2(cos_a))
+    } else if cos_a < 0.0 {
+        (basis_from_z(from).column(0).into_owned(), PI)
+    } else {
+        return Matrix3::identity();
+    };
+    let k_mat = Matrix3::new(0.0, -k.z, k.y, k.z, 0.0, -k.x, -k.y, k.x, 0.0);
+    Matrix3::identity() + k_mat * angle.sin() + k_mat * k_mat * (1.0 - angle.cos())
+}
+
 fn jnow_to_earth_vec(
     ra_jnow_deg: f64,
     dec_jnow_deg: f64,
@@ -132,12 +165,9 @@ fn jnow_to_earth_vec(
     ts: &Timescale,
 ) -> Vector3<f64> {
     let gast_deg = ts.from_datetime(time).gast() * 15.0;
-    let lon_rad = (ra_jnow_deg - gast_deg).to_radians();
-    let dec_rad = dec_jnow_deg.to_radians();
-    Vector3::new(
-        dec_rad.cos() * lon_rad.cos(),
-        dec_rad.cos() * lon_rad.sin(),
-        dec_rad.sin(),
+    sph_to_unit_vec(
+        (ra_jnow_deg - gast_deg).to_radians(),
+        dec_jnow_deg.to_radians(),
     )
 }
 
@@ -147,10 +177,8 @@ pub(super) fn earth_vec_to_jnow(
     ts: &Timescale,
 ) -> (f64, f64) {
     let gast_deg = ts.from_datetime(time).gast() * 15.0;
-    let lon_deg = u.y.atan2(u.x).to_degrees();
-    let ra_deg = (lon_deg + gast_deg).rem_euclid(360.0);
-    let dec_deg = u.z.clamp(-1.0, 1.0).asin().to_degrees();
-    (ra_deg, dec_deg)
+    let (lon_deg, dec_deg) = unit_vec_to_sph_deg(u);
+    ((lon_deg + gast_deg).rem_euclid(360.0), dec_deg)
 }
 
 /// Wraps an angle delta into `(-PI, PI]`.
@@ -163,9 +191,7 @@ pub(super) fn wrap_pi(angle: f64) -> f64 {
 }
 
 fn mount_vec(ax1: f64, ax2: f64, theta2_0: f64, s1: f64, s2: f64) -> Vector3<f64> {
-    let phi1 = s1 * ax1;
-    let phi2 = s2 * (ax2 - theta2_0);
-    Vector3::new(phi2.cos() * phi1.cos(), phi2.cos() * phi1.sin(), phi2.sin())
+    sph_to_unit_vec(s1 * ax1, s2 * (ax2 - theta2_0))
 }
 
 /// Exact Kabsch SVD solver finding optimal `R in SO(3)` minimizing `sum ||R * m_i - u_i||^2`.
@@ -211,7 +237,7 @@ fn has_non_collinear_geometry(samples: &[Sample]) -> bool {
                 let d2_k = wrap_pi(samples[k].ax2 - si.ax2);
                 let enc_area = (d1_j * d2_k - d2_j * d1_k).abs();
                 let sky_area = e1.cross(&(samples[k].u_earth - si.u_earth)).norm();
-                if enc_area > MIN_ENCODER_AREA_RAD2 && sky_area > 2e-4 {
+                if enc_area > MIN_ENCODER_AREA_RAD2 && sky_area > MIN_SKY_AREA_RAD2 {
                     return true;
                 }
             }
@@ -270,9 +296,7 @@ fn solve_samples(samples: &[Sample]) -> Option<FitSolution> {
 }
 
 fn zenith_earth_vec(lat_deg: f64, lon_deg: f64) -> Vector3<f64> {
-    let (sl, cl) = lat_deg.to_radians().sin_cos();
-    let (so, co) = lon_deg.to_radians().sin_cos();
-    Vector3::new(cl * co, cl * so, sl)
+    sph_to_unit_vec(lon_deg.to_radians(), lat_deg.to_radians())
 }
 
 fn basis_from_z(z: Vector3<f64>) -> Matrix3<f64> {
@@ -405,7 +429,7 @@ fn choose_eviction_index(samples: &[Sample], new_sample: Sample) -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrackingHaltReason {
-    GimbalCone,
+    InvalidState,
     MeridianLimit,
 }
 
@@ -551,6 +575,21 @@ impl GimbalSkyModel {
         self.gem_state = None;
     }
 
+    /// Restores a previously calibrated model while preserving the current site and GEM flip config.
+    pub(super) fn restore_from(&mut self, saved: GimbalSkyModel) {
+        let site = self.site.or(saved.site);
+        let gem_meridian_flip = self.gem_meridian_flip;
+        *self = saved;
+        self.site = site;
+        self.gem_meridian_flip = gem_meridian_flip;
+        self.refresh_gem_state();
+    }
+
+    /// Returns `|cos(phi2)|` at encoder angle `ax2` for sky-space Axis-1 rate scaling.
+    pub(super) fn cos_elevation(&self, ax2: f64) -> Option<f64> {
+        Some((ax2 - self.solution?.theta2_0).cos().abs())
+    }
+
     /// Records a plate-solved `(ax1, ax2) <-> (ra_jnow, dec_jnow)` observation and refits when
     /// at least 3 non-collinear samples exist. Returns `true` if calibrated after the update.
     pub(super) fn add_observation(
@@ -660,24 +699,10 @@ impl GimbalSkyModel {
         };
         let target_u = jnow_to_earth_vec(ra_jnow_deg, dec_jnow_deg, time, ts);
         let pred_u = sol.rot * mount_vec(ax1, ax2, sol.theta2_0, sol.s1, sol.s2);
-        let axis = pred_u.cross(&target_u);
-        let sin_a = axis.norm();
-        let cos_a = pred_u.dot(&target_u).clamp(-1.0, 1.0);
-        let rot_params = if sin_a > 1e-12 {
-            Some((axis / sin_a, sin_a.atan2(cos_a)))
-        } else if cos_a < 0.0 {
-            Some((basis_from_z(pred_u).column(0).into_owned(), PI))
-        } else {
-            None
-        };
-        if let Some((k, angle)) = rot_params {
-            let k_mat = Matrix3::new(0.0, -k.z, k.y, k.z, 0.0, -k.x, -k.y, k.x, 0.0);
-            let delta_r =
-                Matrix3::identity() + k_mat * angle.sin() + k_mat * k_mat * (1.0 - angle.cos());
-            sol.rot = delta_r * sol.rot;
-            self.solution = Some(sol);
-            self.refresh_gem_state();
-        }
+        let delta_r = rotation_between_unit_vecs(pred_u, target_u);
+        sol.rot = delta_r * sol.rot;
+        self.solution = Some(sol);
+        self.refresh_gem_state();
         true
     }
 
@@ -694,36 +719,36 @@ impl GimbalSkyModel {
         Some(earth_vec_to_jnow(u, time, ts))
     }
 
-    fn jnow_to_axes_inner(
+    /// Resolves `(want_branch_a, use_flip_anchor)` once at slew start so `now + lead_ms`
+    /// replays the exact pier side and over-pole unwrap rule without meridian hysteresis flips.
+    fn resolve_goto_branch(
         &self,
-        ra_jnow_deg: f64,
-        dec_jnow_deg: f64,
-        cur_ax1: f64,
+        sol: FitSolution,
+        u: Vector3<f64>,
         cur_ax2: f64,
-        time: DateTime<Utc>,
-        ts: &Timescale,
-        allow_meridian_flip: bool,
-    ) -> Option<(f64, f64)> {
-        if !(ra_jnow_deg.is_finite()
-            && dec_jnow_deg.is_finite()
-            && cur_ax1.is_finite()
-            && cur_ax2.is_finite())
-        {
-            return None;
-        }
-        let sol = self.solution?;
-        let u = jnow_to_earth_vec(ra_jnow_deg, dec_jnow_deg, time, ts);
-        let m = sol.rot.transpose() * u;
-        let phi2_a = m.z.clamp(-1.0, 1.0).asin();
-        if !(phi2_a.abs() <= MAX_AXIS2_ELEVATION_RAD) {
-            return None;
-        }
-        let phi1_a = m.y.atan2(m.x);
-
+        centering: bool,
+    ) -> (bool, bool) {
         let cur_on_branch_a = wrap_pi(sol.s2 * (cur_ax2 - sol.theta2_0)).abs() <= FRAC_PI_2;
-        let (phi1, phi2, gem_flip_anchor) = match (self.gem_state, self.site) {
+        let m = sol.rot.transpose() * u;
+        if m.x.hypot(m.y) <= AXIS_POLE_PROJ_EPS {
+            return (cur_on_branch_a, false);
+        }
+        match (self.gem_state, self.site) {
             (Some(gem), Some((_, lon))) => {
-                let (want_a, anchor) = if allow_meridian_flip {
+                if centering {
+                    let phi1_a = m.y.atan2(m.x);
+                    let phi1_cur = if cur_on_branch_a {
+                        phi1_a
+                    } else {
+                        wrap_pi(phi1_a + PI)
+                    };
+                    let cw_up_angle = wrap_pi(sol.s1 * phi1_cur - gem.ax1_cw_down).abs();
+                    if cw_up_angle > FRAC_PI_2 + MAX_MERIDIAN_PAST_RAD {
+                        (!cur_on_branch_a, true)
+                    } else {
+                        (cur_on_branch_a, false)
+                    }
+                } else {
                     let ha = ha_earth_rad(u, lon);
                     let near_meridian = ha.abs() < MERIDIAN_GOTO_HYSTERESIS_RAD
                         || (PI - ha.abs()) < MERIDIAN_GOTO_HYSTERESIS_RAD;
@@ -732,10 +757,30 @@ impl GimbalSkyModel {
                     } else {
                         (ha < 0.0) == gem.branch_a_is_east
                     };
-                    (want_a, Some(gem))
-                } else {
-                    (cur_on_branch_a, None)
-                };
+                    (want_a, true)
+                }
+            }
+            _ => (true, false),
+        }
+    }
+
+    fn jnow_to_axes_on_branch(
+        &self,
+        sol: FitSolution,
+        u: Vector3<f64>,
+        cur_ax1: f64,
+        cur_ax2: f64,
+        want_a: bool,
+        use_anchor: bool,
+    ) -> (f64, f64) {
+        let m = sol.rot.transpose() * u;
+        let phi2_a = m.z.clamp(-1.0, 1.0).asin();
+        let on_axis_pole = m.x.hypot(m.y) <= AXIS_POLE_PROJ_EPS;
+        let phi1_a = if on_axis_pole { 0.0 } else { m.y.atan2(m.x) };
+
+        let (mut phi1, phi2, gem_flip_anchor) = match self.gem_state {
+            Some(gem) => {
+                let anchor = use_anchor.then_some(gem);
                 if want_a {
                     (phi1_a, phi2_a, anchor)
                 } else {
@@ -747,8 +792,12 @@ impl GimbalSkyModel {
                     (wrap_pi(phi1_a + PI), phi2_b, anchor)
                 }
             }
-            _ => (phi1_a, phi2_a, None),
+            None => (phi1_a, phi2_a, None),
         };
+        // Lock Axis 1 after Branch A/B selection so West pier side never spins 180° at |phi2| = 90°.
+        if on_axis_pole {
+            phi1 = wrap_pi(sol.s1 * cur_ax1);
+        }
 
         if let Some(gem) = gem_flip_anchor {
             // Align both anchors to the current TAU revolution so full-turn manual slews or
@@ -763,16 +812,57 @@ impl GimbalSkyModel {
                 phi2 + FRAC_PI_2
             };
             let target_ax2 = ax2_pole + sol.s2 * pole_offset;
-            return Some((target_ax1, target_ax2));
+            return (target_ax1, target_ax2);
         }
 
         let target_ax1 = cur_ax1 + wrap_pi(sol.s1 * phi1 - cur_ax1);
         let target_ax2 = cur_ax2 + wrap_pi((sol.theta2_0 + sol.s2 * phi2) - cur_ax2);
-        Some((target_ax1, target_ax2))
+        (target_ax1, target_ax2)
     }
 
-    /// Inverse kinematics for GoTo: enforces the `±85°` gimbal cone and (for Class B GEMs)
-    /// selects the counterweight-down pier side with safe over-pole / CW-down unwrapping.
+    /// Inverse kinematics for GoTo / Centering with optional slew-duration sidereal lead.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn jnow_to_axes_with_lead(
+        &self,
+        ra_jnow_deg: f64,
+        dec_jnow_deg: f64,
+        cur_ax1: f64,
+        cur_ax2: f64,
+        time: DateTime<Utc>,
+        ts: &Timescale,
+        centering: bool,
+        lead_ms_fn: impl FnOnce(f64, f64) -> i64,
+    ) -> Option<(f64, f64)> {
+        if !(ra_jnow_deg.is_finite()
+            && dec_jnow_deg.is_finite()
+            && cur_ax1.is_finite()
+            && cur_ax2.is_finite())
+        {
+            return None;
+        }
+        let sol = self.solution?;
+        let u0 = jnow_to_earth_vec(ra_jnow_deg, dec_jnow_deg, time, ts);
+        let (want_a, use_anchor) = self.resolve_goto_branch(sol, u0, cur_ax2, centering);
+        let (t1_0, t2_0) =
+            self.jnow_to_axes_on_branch(sol, u0, cur_ax1, cur_ax2, want_a, use_anchor);
+        let lead_ms = lead_ms_fn(t1_0 - cur_ax1, t2_0 - cur_ax2);
+        if lead_ms > 0 {
+            let u_lead = jnow_to_earth_vec(
+                ra_jnow_deg,
+                dec_jnow_deg,
+                time + TimeDelta::milliseconds(lead_ms),
+                ts,
+            );
+            return Some(
+                self.jnow_to_axes_on_branch(sol, u_lead, cur_ax1, cur_ax2, want_a, use_anchor),
+            );
+        }
+        Some((t1_0, t2_0))
+    }
+
+    /// Inverse kinematics for GoTo across the full `0°–90°` sky, selecting the
+    /// counterweight-down GEM pier side with safe over-pole / CW-down unwrapping.
+    #[cfg(test)]
     pub(super) fn jnow_to_axes(
         &self,
         ra_jnow_deg: f64,
@@ -782,11 +872,20 @@ impl GimbalSkyModel {
         time: DateTime<Utc>,
         ts: &Timescale,
     ) -> Option<(f64, f64)> {
-        self.jnow_to_axes_inner(ra_jnow_deg, dec_jnow_deg, cur_ax1, cur_ax2, time, ts, true)
+        self.jnow_to_axes_with_lead(
+            ra_jnow_deg,
+            dec_jnow_deg,
+            cur_ax1,
+            cur_ax2,
+            time,
+            ts,
+            false,
+            |_, _| 0,
+        )
     }
 
-    /// Computes target axes at `time` AND instantaneous dual-axis tracking rates `(rad/s)`
-    /// on the current pier side, halting cleanly at the `85°` gimbal cone or `10°` GEM meridian limit.
+    /// Computes target axes at `time` and instantaneous dual-axis tracking rates `(rad/s)`
+    /// on the current pier side, halting cleanly at the `+10°` GEM meridian safety limit.
     pub(super) fn tracking_target_and_rates(
         &self,
         ra_jnow_deg: f64,
@@ -796,9 +895,18 @@ impl GimbalSkyModel {
         time: DateTime<Utc>,
         ts: &Timescale,
     ) -> Result<((f64, f64), (f64, f64)), TrackingHaltReason> {
-        let (a1_now, a2_now) = self
-            .jnow_to_axes_inner(ra_jnow_deg, dec_jnow_deg, cur_ax1, cur_ax2, time, ts, false)
-            .ok_or(TrackingHaltReason::GimbalCone)?;
+        if !(ra_jnow_deg.is_finite()
+            && dec_jnow_deg.is_finite()
+            && cur_ax1.is_finite()
+            && cur_ax2.is_finite())
+        {
+            return Err(TrackingHaltReason::InvalidState);
+        }
+        let sol = self.solution.ok_or(TrackingHaltReason::InvalidState)?;
+        let cur_on_branch_a = wrap_pi(sol.s2 * (cur_ax2 - sol.theta2_0)).abs() <= FRAC_PI_2;
+        let u_now = jnow_to_earth_vec(ra_jnow_deg, dec_jnow_deg, time, ts);
+        let (a1_now, a2_now) =
+            self.jnow_to_axes_on_branch(sol, u_now, cur_ax1, cur_ax2, cur_on_branch_a, false);
 
         if let Some(gem) = self.gem_state {
             let cw_up_angle = wrap_pi(a1_now - gem.ax1_cw_down).abs();
@@ -807,21 +915,21 @@ impl GimbalSkyModel {
             }
         }
 
-        let next_time = time + TimeDelta::seconds(1);
-        let (a1_next, a2_next) = self
-            .jnow_to_axes_inner(
-                ra_jnow_deg,
-                dec_jnow_deg,
-                a1_now,
-                a2_now,
-                next_time,
-                ts,
-                false,
-            )
-            .ok_or(TrackingHaltReason::GimbalCone)?;
+        // 50 ms step avoids >180° azimuth wrap artifacts inside the <0.1° zenith keyhole.
+        let u_next = jnow_to_earth_vec(
+            ra_jnow_deg,
+            dec_jnow_deg,
+            time + TimeDelta::milliseconds(TRACKING_RATE_DT_MS),
+            ts,
+        );
+        let (a1_next, a2_next) =
+            self.jnow_to_axes_on_branch(sol, u_next, a1_now, a2_now, cur_on_branch_a, false);
         Ok((
             (a1_now, a2_now),
-            (wrap_pi(a1_next - a1_now), wrap_pi(a2_next - a2_now)),
+            (
+                wrap_pi(a1_next - a1_now) * TRACKING_RATE_INV_DT_SECS,
+                wrap_pi(a2_next - a2_now) * TRACKING_RATE_INV_DT_SECS,
+            ),
         ))
     }
 }
@@ -917,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn test_equatorial_mount_nan_rejection_and_gimbal_cap() {
+    fn test_equatorial_mount_nan_rejection_and_full_pole_continuity() {
         let ts = Timescale::default();
         let t0 = Utc::now();
         let true_rot = *Rotation3::from_euler_angles(0.05, -0.04, 0.2).matrix();
@@ -935,7 +1043,15 @@ mod tests {
                 .jnow_to_axes(f64::NAN, 10.0, 0.2, 0.6, t0, &ts)
                 .is_none()
         );
-        let (pole_ra, pole_dec) = simulate_mount_sky(
+        assert_eq!(
+            model
+                .tracking_target_and_rates(f64::NAN, 10.0, 0.2, 0.6, t0, &ts)
+                .unwrap_err(),
+            TrackingHaltReason::InvalidState
+        );
+
+        // Full 0°–90° coverage including 89.0° and exact 90.0° mount pole with no Axis-1 spin.
+        let (near_ra, near_dec) = simulate_mount_sky(
             &true_rot,
             0.0,
             1.0,
@@ -945,11 +1061,117 @@ mod tests {
             t0,
             &ts,
         );
-        assert!(
-            model
-                .jnow_to_axes(pole_ra, pole_dec, 0.2, 0.6, t0, &ts)
-                .is_none()
+        let (n1, n2) = model
+            .jnow_to_axes(near_ra, near_dec, 0.2, 0.6, t0, &ts)
+            .unwrap();
+        let (rb_ra, rb_dec) = simulate_mount_sky(&true_rot, 0.0, 1.0, 1.0, n1, n2, t0, &ts);
+        assert!(angular_separation_deg(near_ra, near_dec, rb_ra, rb_dec) < 0.01);
+
+        let (pole_ra, pole_dec) = simulate_mount_sky(
+            &true_rot,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            90.0_f64.to_radians(),
+            t0,
+            &ts,
         );
+        for cur_ax2 in [0.6, 2.4] {
+            for centering in [false, true] {
+                let (p1, p2) = model
+                    .jnow_to_axes_with_lead(
+                        pole_ra,
+                        pole_dec,
+                        0.45,
+                        cur_ax2,
+                        t0,
+                        &ts,
+                        centering,
+                        |_, _| 0,
+                    )
+                    .unwrap();
+                assert!(
+                    (p1 - 0.45).abs() < 1e-6,
+                    "Exact pole spun Axis 1 (cur_ax2={cur_ax2}, centering={centering}): {p1}"
+                );
+                assert!((p2 - FRAC_PI_2).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zenith_keyhole_50ms_rate_and_lead_hysteresis_lock() {
+        let ts = Timescale::default();
+        let t0 = Utc::now();
+        let (lat, lon) = (38.0, -122.0);
+        let lst0_deg = (ts.from_datetime(t0).gast() * 15.0 + lon).rem_euclid(360.0);
+
+        // 1) Alt-Az mount tracking a star at 89.95° altitude near zenith must produce finite,
+        //    high-rate azimuth velocity without 1-second wrap aliasing.
+        let mut aa_model = GimbalSkyModel::default();
+        aa_model.set_site(lat, lon);
+        let aa_rot = basis_from_z(zenith_earth_vec(lat, lon));
+        let step = 5.0_f64.to_radians();
+        for (a1, a2) in [(0.3, 0.7), (0.3, 0.7 + step), (0.3 + step, 0.7 + step)] {
+            let (ra, dec) = simulate_mount_sky(&aa_rot, 0.0, 1.0, 1.0, a1, a2, t0, &ts);
+            aa_model.add_observation(a1, a2, ra, dec, t0, &ts);
+        }
+        // Star at HA = 0, Dec = lat - 0.05° -> altitude = 89.95°!
+        let (z1, z2) = aa_model
+            .jnow_to_axes(lst0_deg, lat - 0.05, 0.3, 0.7, t0, &ts)
+            .unwrap();
+        let ((_, _), (r1, r2)) = aa_model
+            .tracking_target_and_rates(lst0_deg, lat - 0.05, z1, z2, t0, &ts)
+            .unwrap();
+        assert!(r1.is_finite() && r2.is_finite());
+        assert!(
+            r1.abs() > 0.05,
+            "Expected rapid zenith keyhole azimuth rate, got {r1}"
+        );
+        assert!(aa_model.cos_elevation(z2).unwrap() < 0.01);
+
+        // 2) GEM lead compensation near meridian hysteresis (-2.1° -> -1.85° over +60s) must keep
+        //    the initial East branch and over-pole flip anchor chosen at t0.
+        let mut gem_model = GimbalSkyModel::default();
+        gem_model.set_site(lat, lon);
+        gem_model.set_gem_meridian_flip(true);
+        let eq_rot = Matrix3::identity();
+        let east_ax1 = (lon + 45.0).to_radians();
+        let east_ax2 = 30.0_f64.to_radians();
+        for (a1, a2) in [
+            (east_ax1, east_ax2),
+            (east_ax1, east_ax2 + step),
+            (east_ax1 + step, east_ax2 + step),
+        ] {
+            let (ra, dec) = simulate_mount_sky(&eq_rot, 0.0, 1.0, 1.0, a1, a2, t0, &ts);
+            gem_model.add_observation(a1, a2, ra, dec, t0, &ts);
+        }
+        // Currently on West pier side (ax2 ≈ 150°), targeting HA = -2.1° (just East of ±2° hysteresis).
+        let west_ra = (lst0_deg - 45.0).rem_euclid(360.0);
+        let (w1, w2) = gem_model
+            .jnow_to_axes(west_ra, 30.0, east_ax1, east_ax2, t0, &ts)
+            .unwrap();
+        let edge_ra = (lst0_deg + 2.1).rem_euclid(360.0);
+        let (lead1, lead2) = gem_model
+            .jnow_to_axes_with_lead(edge_ra, -20.0, w1, w2, t0, &ts, false, |_, _| 60_000)
+            .unwrap();
+        assert!(
+            (lead2.to_degrees() - (-20.0)).abs() < 1.0,
+            "60s lead across meridian hysteresis flipped back to West or underground: ax2={:.1}°",
+            lead2.to_degrees()
+        );
+        let (sky_ra, sky_dec) = simulate_mount_sky(
+            &eq_rot,
+            0.0,
+            1.0,
+            1.0,
+            lead1,
+            lead2,
+            t0 + TimeDelta::seconds(60),
+            &ts,
+        );
+        assert!(angular_separation_deg(edge_ra, -20.0, sky_ra, sky_dec) < 0.01);
     }
 
     #[test]

@@ -134,13 +134,17 @@ impl AtomicTargetOp {
         }
     }
 
-    pub fn load(&self, order: Ordering) -> Option<TargetOp> {
-        match self.0.load(order) {
+    fn from_u8(raw: u8) -> Option<TargetOp> {
+        match raw {
             1 => Some(TargetOp::Sync),
             2 => Some(TargetOp::Slew),
             3 => Some(TargetOp::Abort),
             _ => None,
         }
+    }
+
+    pub fn load(&self, order: Ordering) -> Option<TargetOp> {
+        Self::from_u8(self.0.load(order))
     }
 
     pub fn store(&self, val: Option<TargetOp>, order: Ordering) {
@@ -157,12 +161,7 @@ impl AtomicTargetOp {
         self.0
             .compare_exchange(Self::to_u8(current), Self::to_u8(new), success, failure)
             .map(|_| ())
-            .map_err(|actual| match actual {
-                1 => Some(TargetOp::Sync),
-                2 => Some(TargetOp::Slew),
-                3 => Some(TargetOp::Abort),
-                _ => None,
-            })
+            .map_err(Self::from_u8)
     }
 }
 

@@ -6,14 +6,13 @@ use log::{error, info};
 use std::net::{IpAddr, SocketAddr};
 use std::process::exit;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::sleep;
 
 use olive_engine::CameraTrait;
 use olive_engine::camera::Camera as LibCamera;
 use olive_engine::control_server;
 use olive_engine::engine::{Engine, EngineConfig};
-use olive_engine::mount::{MountConfig, MountProtocol};
+use olive_engine::mount::{MOUNT_SHUTDOWN_GRACE, MountConfig, MountProtocol};
 use olive_engine::uvc_camera::Camera as UvcCamera;
 
 #[derive(Parser, Debug)]
@@ -222,6 +221,6 @@ async fn main() {
     info!("Received Ctrl-C, shutting down...");
     mount_handle.shutdown();
     // Allow the non-blocking MountController thread to send abort/halt commands before exit.
-    sleep(Duration::from_millis(500)).await;
+    sleep(MOUNT_SHUTDOWN_GRACE).await;
     exit(0);
 }

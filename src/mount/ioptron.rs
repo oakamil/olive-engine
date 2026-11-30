@@ -14,13 +14,18 @@ use chrono::{DateTime, Datelike, Timelike};
 use log::{info, trace};
 
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MountDriver, MountRawStatus,
-    StartTrackingOutcome, TcpConnector, angular_separation_deg, connect_tcp_stream, invalid_data,
+    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
+    MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, StartTrackingOutcome, TcpConnector,
+    angular_separation_deg, connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
-const SYNC_READBACK_MAX_ERROR_DEG: f64 = 0.25;
 const MAX_HASH_REPLY_LEN: usize = 64;
+const GPS_LOCKED_BYTE: u8 = b'2';
+const CENTI_ARCSEC_PER_DEG: f64 = 360_000.0;
+const RA_MS_PER_DEG: f64 = 240_000.0;
+const MS_PER_DAY: u64 = 86_400_000;
+const ARCSEC_PER_DEG: f64 = 3_600.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoptronDialect {
@@ -215,7 +220,7 @@ impl MountDriver for IoptronMount {
         })
     }
 
-    fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<bool> {
+    fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, _centering: bool) -> IoResult<bool> {
         self.stop_manual_axes()?;
         if !self.set_target_ra_dec_jnow(ra_deg, dec_deg)? {
             return Ok(false);
@@ -258,9 +263,20 @@ impl MountDriver for IoptronMount {
     }
 
     fn abort(&mut self) -> IoResult<()> {
-        let q_res = self.send_action(":Q#");
-        let m_res = self.stop_manual_axes();
-        q_res.map(|_| ()).and(m_res)
+        // Bound dead-Wi-Fi abort() to <= 1.0 s (matching MOUNT_SHUTDOWN_GRACE) and skip `:q#`
+        // if `:Q#` already errored, restoring normal 3.0 s I/O timeouts before returning.
+        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        let _ = self
+            .stream
+            .set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        let res = (|| -> IoResult<()> {
+            let _ = self.send_action(":Q#")?;
+            self.stop_manual_axes()
+        })();
+        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_TIMEOUT));
+        let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
+        self.manual_axes = (0, 0);
+        res
     }
 
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()> {
@@ -386,12 +402,12 @@ fn parse_gls(payload: &[u8]) -> IoResult<(IoptronDialect, bool, u8)> {
         19 => {
             let (gps, sys) = (payload[13], payload[14]);
             validate_sys_status(sys)?;
-            Ok((IoptronDialect::V25, gps == b'2', sys))
+            Ok((IoptronDialect::V25, gps == GPS_LOCKED_BYTE, sys))
         }
         23 => {
             let (gps, sys) = (payload[17], payload[18]);
             validate_sys_status(sys)?;
-            Ok((IoptronDialect::V310, gps == b'2', sys))
+            Ok((IoptronDialect::V310, gps == GPS_LOCKED_BYTE, sys))
         }
         len => Err(invalid_data(format!(
             "Unexpected :GLS# payload length {} (expected 19 or 23)",
@@ -413,7 +429,7 @@ fn validate_sys_status(sys: u8) -> IoResult<()> {
 
 fn parse_dec_centi_arcsec(bytes: &[u8]) -> IoResult<f64> {
     let dec_centi = parse_signed_ascii_i64(bytes)?;
-    Ok((dec_centi as f64 / 360_000.0).clamp(-90.0, 90.0))
+    Ok((dec_centi as f64 / CENTI_ARCSEC_PER_DEG).clamp(-90.0, 90.0))
 }
 
 fn parse_gec_v25(payload: &[u8]) -> IoResult<(f64, f64)> {
@@ -425,7 +441,7 @@ fn parse_gec_v25(payload: &[u8]) -> IoResult<(f64, f64)> {
     }
     let dec_deg = parse_dec_centi_arcsec(&payload[0..9])?;
     let ra_ms = parse_unsigned_ascii_u64(&payload[9..17])?;
-    let ra_deg = (ra_ms as f64 / 240_000.0).rem_euclid(360.0);
+    let ra_deg = (ra_ms as f64 / RA_MS_PER_DEG).rem_euclid(360.0);
     Ok((ra_deg, dec_deg))
 }
 
@@ -438,7 +454,7 @@ fn parse_gep_v310(payload: &[u8]) -> IoResult<(f64, f64)> {
     }
     let dec_deg = parse_dec_centi_arcsec(&payload[0..9])?;
     let ra_centi = parse_unsigned_ascii_u64(&payload[9..18])?;
-    let ra_deg = (ra_centi as f64 / 360_000.0).rem_euclid(360.0);
+    let ra_deg = (ra_centi as f64 / CENTI_ARCSEC_PER_DEG).rem_euclid(360.0);
     Ok((ra_deg, dec_deg))
 }
 
@@ -460,12 +476,13 @@ fn parse_unsigned_ascii_u64(bytes: &[u8]) -> IoResult<u64> {
         .map_err(|_| invalid_data(format!("Invalid unsigned field {:?}", s)))
 }
 
-fn format_signed_scaled(deg: f64, limit: f64, scale: f64, max_mag: u64) -> IoResult<(char, u64)> {
+fn format_signed_scaled(deg: f64, limit: f64, scale: f64) -> IoResult<(char, u64)> {
     if !deg.is_finite() {
         return Err(invalid_input("Coordinate must be finite"));
     }
     let clamped = deg.clamp(-limit, limit);
     let sign = if clamped < 0.0 { '-' } else { '+' };
+    let max_mag = (limit * scale).round() as u64;
     let mag = ((clamped.abs() * scale).round() as u64).min(max_mag);
     Ok((sign, mag))
 }
@@ -477,18 +494,19 @@ fn format_set_ra(dialect: IoptronDialect, ra_deg: f64) -> IoResult<String> {
     let ra_norm = ra_deg.rem_euclid(360.0);
     Ok(match dialect {
         IoptronDialect::V25 => {
-            let ms = ((ra_norm * 240_000.0).round() as u64) % 86_400_000;
+            let ms = ((ra_norm * RA_MS_PER_DEG).round() as u64) % MS_PER_DAY;
             format!(":Sr{:08}#", ms)
         }
         IoptronDialect::V310 => {
-            let centi = ((ra_norm * 360_000.0).round() as u64) % 129_600_000;
+            let max_centi = (360.0 * CENTI_ARCSEC_PER_DEG) as u64;
+            let centi = ((ra_norm * CENTI_ARCSEC_PER_DEG).round() as u64) % max_centi;
             format!(":SRA{:09}#", centi)
         }
     })
 }
 
 fn format_set_dec(dec_deg: f64) -> IoResult<String> {
-    let (sign, centi) = format_signed_scaled(dec_deg, 90.0, 360_000.0, 32_400_000)?;
+    let (sign, centi) = format_signed_scaled(dec_deg, 90.0, CENTI_ARCSEC_PER_DEG)?;
     Ok(format!(":Sd{}{:08}#", sign, centi))
 }
 
@@ -499,16 +517,16 @@ fn format_site_commands(
 ) -> IoResult<(String, String)> {
     match dialect {
         IoptronDialect::V25 => {
-            let (lon_sign, lon_as) = format_signed_scaled(lon_deg, 180.0, 3_600.0, 648_000)?;
-            let (lat_sign, lat_as) = format_signed_scaled(lat_deg, 90.0, 3_600.0, 324_000)?;
+            let (lon_sign, lon_as) = format_signed_scaled(lon_deg, 180.0, ARCSEC_PER_DEG)?;
+            let (lat_sign, lat_as) = format_signed_scaled(lat_deg, 90.0, ARCSEC_PER_DEG)?;
             Ok((
                 format!(":Sg{}{:06}#", lon_sign, lon_as),
                 format!(":St{}{:06}#", lat_sign, lat_as),
             ))
         }
         IoptronDialect::V310 => {
-            let (lon_sign, lon_c) = format_signed_scaled(lon_deg, 180.0, 360_000.0, 64_800_000)?;
-            let (lat_sign, lat_c) = format_signed_scaled(lat_deg, 90.0, 360_000.0, 32_400_000)?;
+            let (lon_sign, lon_c) = format_signed_scaled(lon_deg, 180.0, CENTI_ARCSEC_PER_DEG)?;
+            let (lat_sign, lat_c) = format_signed_scaled(lat_deg, 90.0, CENTI_ARCSEC_PER_DEG)?;
             Ok((
                 format!(":SLO{}{:08}#", lon_sign, lon_c),
                 format!(":SLA{}{:08}#", lat_sign, lat_c),
@@ -546,14 +564,17 @@ mod tests {
     use std::thread::spawn;
 
     fn format_mock_equatorial(dialect: IoptronDialect, ra_deg: f64, dec_deg: f64) -> String {
-        let (sign, dec_c) = format_signed_scaled(dec_deg, 90.0, 360_000.0, 32_400_000).unwrap();
+        let (sign, dec_c) = format_signed_scaled(dec_deg, 90.0, CENTI_ARCSEC_PER_DEG).unwrap();
         match dialect {
             IoptronDialect::V25 => {
-                let ra_ms = ((ra_deg.rem_euclid(360.0) * 240_000.0).round() as u64) % 86_400_000;
+                let ra_ms =
+                    ((ra_deg.rem_euclid(360.0) * RA_MS_PER_DEG).round() as u64) % MS_PER_DAY;
                 format!("{}{:08}{:08}#", sign, dec_c, ra_ms)
             }
             IoptronDialect::V310 => {
-                let ra_c = ((ra_deg.rem_euclid(360.0) * 360_000.0).round() as u64) % 129_600_000;
+                let max_centi = (360.0 * CENTI_ARCSEC_PER_DEG) as u64;
+                let ra_c =
+                    ((ra_deg.rem_euclid(360.0) * CENTI_ARCSEC_PER_DEG).round() as u64) % max_centi;
                 format!("{}{:08}{:09}10#", sign, dec_c, ra_c)
             }
         }
@@ -755,7 +776,7 @@ mod tests {
         m.sync_site_time(37.75, -122.5, J2000_NOON_UNIX_MS + 1000)
             .unwrap();
         assert!(m.sync_jnow(120.5, 33.25).unwrap().is_ok());
-        assert!(m.goto_jnow(125.0, 35.0).unwrap());
+        assert!(m.goto_jnow(125.0, 35.0, false).unwrap());
         assert!(m.stop_tracking().unwrap());
         m.abort().unwrap();
 
@@ -782,7 +803,7 @@ mod tests {
         assert!(st.gps_locked);
         assert!(m.unpark().unwrap());
         assert!(m.sync_jnow(210.25, -15.5).unwrap().is_ok());
-        assert!(m.goto_jnow(215.0, -10.0).unwrap());
+        assert!(m.goto_jnow(215.0, -10.0, false).unwrap());
 
         let cmds = log.lock().unwrap();
         assert!(cmds.iter().any(|c| c == ":GEC#"));

@@ -9,6 +9,7 @@
 
 use std::f64::consts::PI;
 use std::io::Result as IoResult;
+use std::mem::take;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,15 +19,20 @@ use starfield::time::Timescale;
 
 use super::sky_model::{GimbalSkyModel, TrackingHaltReason, wrap_pi};
 use super::{
-    MountDriver, MountRawStatus, SafetyEvent, StartTrackingOutcome, angular_separation_deg,
+    MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, SafetyEvent, StartTrackingOutcome,
+    angular_separation_deg,
 };
 
+/// Sidereal angular rate (rad/s). Shared with `SkyWatcherMount`.
+pub(super) const SIDEREAL_RAD_PER_SEC: f64 = 7.292_115_855_3e-5;
 /// Minimum non-zero tracking velocity below which axes are commanded to halt (rad/s).
 pub(super) const MIN_RATE_RAD_PER_SEC: f64 = 1e-7;
-/// Maximum closed-loop encoder phase-lock trim added to tracking velocity (10 arcsec/sec).
-const MAX_TRACK_TRIM_RAD_PER_SEC: f64 = (10.0 / 3600.0) * PI / 180.0;
+/// Combined tracking + trim shaft ceiling (`100x` sidereal, below Sky-Watcher's `128x` `:G1` cap).
+const MAX_TRACK_RATE_RAD_PER_SEC: f64 = 100.0 * SIDEREAL_RAD_PER_SEC;
+/// Minimum `|cos(phi2)|` denominator so Axis-1 sky trim saturates smoothly at `MAX_TRACK_RATE_RAD_PER_SEC`.
+const TRACK_TRIM_COS_FLOOR: f64 = SIDEREAL_RAD_PER_SEC / MAX_TRACK_RATE_RAD_PER_SEC;
 const TRACK_TRIM_GAIN: f64 = 0.2;
-const SYNC_VERIFY_MAX_ERR_DEG: f64 = 0.25;
+const RECONNECT_VERIFY_MAX_ERR_DEG: f64 = 2.0;
 const SLEW_START_GRACE: Duration = Duration::from_millis(350);
 const MAX_GOTO_CONTINUATION_LEGS: u8 = 4;
 const MIN_GOTO_LEG_PROGRESS_RAD: f64 = PI / 180.0;
@@ -74,6 +80,10 @@ pub(super) trait RawAxisMount: Send {
     fn max_goto_step_rad(&self) -> Option<f64> {
         None
     }
+    /// Optional `(min_step_rad, slow_threshold_rad)` per axis for physical slew-time lead estimation.
+    fn axis_goto_timing(&self, _idx: usize) -> Option<(f64, f64)> {
+        None
+    }
     /// Sets continuous tracking velocities `(rad/sec, rad/sec)` on both axes.
     fn set_rates_rad_per_sec(&mut self, rate1: f64, rate2: f64) -> IoResult<()>;
     /// Commands continuous manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
@@ -96,6 +106,7 @@ pub(super) struct KinematicMount<M: RawAxisMount> {
     raw: M,
     timescale: Arc<Timescale>,
     model: GimbalSkyModel,
+    restored_unverified: bool,
     tracking: bool,
     manual_moving: bool,
     pending_goto: Option<PendingGoto>,
@@ -113,6 +124,7 @@ impl<M: RawAxisMount> KinematicMount<M> {
             raw,
             timescale,
             model,
+            restored_unverified: false,
             tracking: false,
             manual_moving: false,
             pending_goto: None,
@@ -121,6 +133,32 @@ impl<M: RawAxisMount> KinematicMount<M> {
             our_slew_seen: false,
             track_target_jnow: None,
         }
+    }
+
+    fn estimate_lead_ms(&self, d1_rad: f64, d2_rad: f64) -> i64 {
+        const SLOW_GOTO_SPEED_DEG_PER_SEC: f64 = 0.5;
+        const SLOW_GOTO_OVERHEAD_SECS: f64 = 0.15;
+        const FAST_GOTO_SPEED_DEG_PER_SEC: f64 = 3.0;
+        const FAST_GOTO_OVERHEAD_SECS: f64 = 1.0;
+        const MAX_GOTO_LEAD_SECS: f64 = 60.0;
+
+        let axis_secs = |idx: usize, d_rad: f64| -> f64 {
+            let Some((min_step, slow_thresh)) = self.raw.axis_goto_timing(idx) else {
+                return 0.0;
+            };
+            let abs_rad = d_rad.abs();
+            if abs_rad < 0.5 * min_step {
+                0.0
+            } else if abs_rad <= slow_thresh {
+                abs_rad.to_degrees() / SLOW_GOTO_SPEED_DEG_PER_SEC + SLOW_GOTO_OVERHEAD_SECS
+            } else {
+                abs_rad.to_degrees() / FAST_GOTO_SPEED_DEG_PER_SEC + FAST_GOTO_OVERHEAD_SECS
+            }
+        };
+        let secs = axis_secs(0, d1_rad)
+            .max(axis_secs(1, d2_rad))
+            .clamp(0.0, MAX_GOTO_LEAD_SECS);
+        (secs * 1000.0).round() as i64
     }
 
     fn clear_motion_state(&mut self) {
@@ -191,11 +229,9 @@ impl<M: RawAxisMount> KinematicMount<M> {
             Ok(res) => res,
             Err(reason) => {
                 let notice = match reason {
-                    TrackingHaltReason::GimbalCone => {
-                        warn!(
-                            "Tracked target entered 85° gimbal cone; halting tracking for safety"
-                        );
-                        "Tracking stopped — 85° zenith/pole limit reached"
+                    TrackingHaltReason::InvalidState => {
+                        warn!("Tracking state invalid or uncalibrated; halting tracking");
+                        "Tracking stopped — calibration required"
                     }
                     TrackingHaltReason::MeridianLimit => {
                         warn!(
@@ -211,12 +247,21 @@ impl<M: RawAxisMount> KinematicMount<M> {
             }
         };
 
-        let trim1 = (wrap_pi(t1 - cur_ax1) * TRACK_TRIM_GAIN)
-            .clamp(-MAX_TRACK_TRIM_RAD_PER_SEC, MAX_TRACK_TRIM_RAD_PER_SEC);
+        // Clamp trim in sky space (~15"/s) so centering exposures never streak, while Axis-1
+        // shaft trim opens to 100x sidereal inside the >89° zenith keyhole where cos(phi2) is tiny.
+        let cos_elev = self
+            .model
+            .cos_elevation(cur_ax2)
+            .unwrap_or(1.0)
+            .max(TRACK_TRIM_COS_FLOOR);
+        let max_trim1 = SIDEREAL_RAD_PER_SEC / cos_elev;
+        let trim1 = (wrap_pi(t1 - cur_ax1) * TRACK_TRIM_GAIN).clamp(-max_trim1, max_trim1);
         let trim2 = (wrap_pi(t2 - cur_ax2) * TRACK_TRIM_GAIN)
-            .clamp(-MAX_TRACK_TRIM_RAD_PER_SEC, MAX_TRACK_TRIM_RAD_PER_SEC);
+            .clamp(-SIDEREAL_RAD_PER_SEC, SIDEREAL_RAD_PER_SEC);
+        let rate1 = (v1 + trim1).clamp(-MAX_TRACK_RATE_RAD_PER_SEC, MAX_TRACK_RATE_RAD_PER_SEC);
+        let rate2 = (v2 + trim2).clamp(-MAX_TRACK_RATE_RAD_PER_SEC, MAX_TRACK_RATE_RAD_PER_SEC);
 
-        self.raw.set_rates_rad_per_sec(v1 + trim1, v2 + trim2)?;
+        self.raw.set_rates_rad_per_sec(rate1, rate2)?;
         Ok(None)
     }
 }
@@ -233,11 +278,11 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     }
 
     fn is_calibrated(&self) -> bool {
-        self.model.is_calibrated()
+        !self.restored_unverified && self.model.is_calibrated()
     }
 
     fn is_goto_ready(&self) -> bool {
-        self.model.is_calibrated() || self.model.sample_count() > 0
+        !self.restored_unverified && (self.model.is_calibrated() || self.model.sample_count() > 0)
     }
 
     fn requires_host_tracking(&self) -> bool {
@@ -249,8 +294,20 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     }
 
     fn reset_calibration(&mut self) {
+        self.restored_unverified = false;
         self.model.reset();
         self.clear_motion_state();
+    }
+
+    fn take_saved_sky_model(&mut self) -> Option<GimbalSkyModel> {
+        // Check `self.model.is_calibrated()` directly so a second Wi-Fi drop before the first
+        // verification solve still preserves the restored sky model.
+        self.model.is_calibrated().then(|| take(&mut self.model))
+    }
+
+    fn restore_sky_model(&mut self, saved: GimbalSkyModel) {
+        self.model.restore_from(saved);
+        self.restored_unverified = self.model.is_calibrated();
     }
 
     fn poll(&mut self) -> IoResult<MountRawStatus> {
@@ -330,7 +387,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 } else {
                     self.our_slew_started_at = None;
                     self.our_slew_seen = false;
-                    if self.tracking && self.model.is_calibrated() {
+                    if self.tracking && self.is_calibrated() {
                         safety_notice = self
                             .refresh_tracking(ax1, ax2, now)?
                             .map(SafetyEvent::Tracking);
@@ -356,21 +413,23 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         })
     }
 
-    fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<bool> {
-        if !self.model.is_calibrated() {
+    fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool> {
+        if !self.is_calibrated() {
             return Ok(false);
         }
         let (cur_ax1, cur_ax2) = self.raw.read_axes_rad()?;
-        let Some((t1, t2)) = self.model.jnow_to_axes(
+        let Some((t1, t2)) = self.model.jnow_to_axes_with_lead(
             ra_deg,
             dec_deg,
             cur_ax1,
             cur_ax2,
             Utc::now(),
             &self.timescale,
+            centering,
+            |d1, d2| self.estimate_lead_ms(d1, d2),
         ) else {
             warn!(
-                "KinematicMount rejected GoTo ({:.3}, {:.3}): inside 85° gimbal cone",
+                "KinematicMount rejected GoTo ({:.3}, {:.3}): invalid coordinate or uncalibrated",
                 ra_deg, dec_deg
             );
             return Ok(false);
@@ -386,6 +445,39 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>> {
         let (ax1, ax2) = self.raw.read_axes_rad()?;
         let now = Utc::now();
+
+        if self.restored_unverified {
+            self.restored_unverified = false;
+            let verify_err = self
+                .model
+                .axes_to_jnow(ax1, ax2, now, &self.timescale)
+                .map_or(180.0, |(pred_ra, pred_dec)| {
+                    angular_separation_deg(ra_deg, dec_deg, pred_ra, pred_dec)
+                });
+            if verify_err <= RECONNECT_VERIFY_MAX_ERR_DEG
+                && self
+                    .model
+                    .sync_local(ax1, ax2, ra_deg, dec_deg, now, &self.timescale)
+            {
+                info!(
+                    "Restored Class B sky model verified on reconnect (residual {:.2}°)",
+                    verify_err
+                );
+                if self.tracking {
+                    self.track_target_jnow = Some((ra_deg, dec_deg));
+                }
+                return Ok(Ok(()));
+            }
+            info!(
+                "Restored Class B sky model invalid after reconnect (offset {:.1}°); resetting calibration",
+                verify_err
+            );
+            self.reset_calibration();
+            self.model
+                .add_observation(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
+            return Ok(Ok(()));
+        }
+
         let was_cal = self.model.is_calibrated();
         let was_samples = self.model.sample_count();
 
@@ -398,7 +490,12 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 return Ok(Err(180.0));
             };
             let err = angular_separation_deg(ra_deg, dec_deg, rb_ra, rb_dec);
-            if !accepted || err >= SYNC_VERIFY_MAX_ERR_DEG {
+            if !accepted || err >= SYNC_READBACK_MAX_ERROR_DEG {
+                // Snap tracking target to current encoders so refresh_tracking never drives
+                // saturated trim chasing an unreachable GoTo target after a rejected sync.
+                if self.tracking {
+                    self.track_target_jnow = Some((rb_ra, rb_dec));
+                }
                 return Ok(Err(err));
             }
             // Update track target only while actively tracking so paused syncs don't leave a stale target.
@@ -428,7 +525,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     }
 
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome> {
-        if !self.model.is_calibrated() {
+        if !self.is_calibrated() {
             return Ok(StartTrackingOutcome::Refused);
         }
         if self.manual_moving {
@@ -493,9 +590,8 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::Vector3;
 
-    use super::super::sky_model::earth_vec_to_jnow;
+    use super::super::sky_model::{earth_vec_to_jnow, sph_to_unit_vec};
 
     struct LegSimMount {
         ax1: f64,
@@ -504,6 +600,7 @@ mod tests {
         slewing_polls: usize,
         stalled: bool,
         legs: Vec<(f64, f64)>,
+        last_rates: Option<(f64, f64)>,
     }
 
     impl RawAxisMount for LegSimMount {
@@ -547,7 +644,8 @@ mod tests {
         fn max_goto_step_rad(&self) -> Option<f64> {
             Some(0.75 * PI)
         }
-        fn set_rates_rad_per_sec(&mut self, _r1: f64, _r2: f64) -> IoResult<()> {
+        fn set_rates_rad_per_sec(&mut self, r1: f64, r2: f64) -> IoResult<()> {
+            self.last_rates = Some((r1, r2));
             Ok(())
         }
         fn manual_slew(&mut self, _a1: i8, _a2: i8, _speed: u8) -> IoResult<()> {
@@ -566,11 +664,7 @@ mod tests {
         let lat = 37.75_f64;
         let lon = -122.5_f64;
         let now = Utc::now();
-        let (lst_deg, _) = earth_vec_to_jnow(
-            Vector3::new(lon.to_radians().cos(), lon.to_radians().sin(), 0.0),
-            now,
-            &ts,
-        );
+        let (lst_deg, _) = earth_vec_to_jnow(sph_to_unit_vec(lon.to_radians(), 0.0), now, &ts);
 
         let east_ax1 = (lon + 40.0).to_radians();
         let east_ax2 = -20.0_f64.to_radians();
@@ -581,6 +675,7 @@ mod tests {
             slewing_polls: 0,
             stalled: false,
             legs: Vec::new(),
+            last_rates: None,
         };
         let mut km = KinematicMount::new(raw, ts.clone(), true);
         km.sync_site_time(lat, lon, 0).unwrap();
@@ -594,8 +689,7 @@ mod tests {
         ] {
             km.raw.ax1 = a1;
             km.raw.ax2 = a2;
-            let u = Vector3::new(a2.cos() * a1.cos(), a2.cos() * a1.sin(), a2.sin());
-            let (ra, dec) = earth_vec_to_jnow(u, Utc::now(), &ts);
+            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
             assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
         }
         assert!(km.is_calibrated());
@@ -604,7 +698,7 @@ mod tests {
 
         // 1) GoTo West sky Dec = -20° requires a +220° over-the-North-Pole Dec flip (-20° -> +90° -> +200°).
         let west_ra = (lst_deg - 40.0).rem_euclid(360.0);
-        assert!(km.goto_jnow(west_ra, -20.0).unwrap());
+        assert!(km.goto_jnow(west_ra, -20.0, false).unwrap());
         assert_eq!(km.raw.legs.len(), 1);
         assert!(km.pending_goto.is_some());
 
@@ -634,7 +728,7 @@ mod tests {
         km.raw.ax2 = east_ax2;
         km.raw.stalled = true;
         km.raw.legs.clear();
-        assert!(km.goto_jnow(west_ra, -20.0).unwrap());
+        assert!(km.goto_jnow(west_ra, -20.0, false).unwrap());
         assert!(km.poll().unwrap().is_slewing);
         let stalled_st = km.poll().unwrap();
         assert!(!stalled_st.is_slewing);
@@ -642,5 +736,68 @@ mod tests {
         assert!(stalled_st.safety_notice.is_some());
         assert!(km.pending_goto.is_none());
         assert_eq!(km.raw.legs.len(), 1);
+    }
+
+    #[test]
+    fn test_sky_space_trim_clamp_and_rejected_sync_target_snap() {
+        let ts = Arc::new(Timescale::default());
+        let raw = LegSimMount {
+            ax1: 0.2,
+            ax2: 0.0,
+            start_delay_polls: 0,
+            slewing_polls: 0,
+            stalled: false,
+            legs: Vec::new(),
+            last_rates: None,
+        };
+        let mut km = KinematicMount::new(raw, ts.clone(), false);
+        let step = 5.0_f64.to_radians();
+        for (a1, a2) in [(0.2, 0.0), (0.2, step), (0.2 + step, step)] {
+            km.raw.ax1 = a1;
+            km.raw.ax2 = a2;
+            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
+            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
+        }
+
+        // At equator (cos_elev = 1.0), a 1.0° lag must clamp trim to 1x sidereal (total <= 2x sidereal),
+        // never smearing centering exposures.
+        let (target_ra, target_dec) = earth_vec_to_jnow(sph_to_unit_vec(0.2, 0.0), Utc::now(), &ts);
+        km.raw.ax1 = 0.2 - 1.0_f64.to_radians();
+        km.raw.ax2 = 0.0;
+        km.tracking = true;
+        km.track_target_jnow = Some((target_ra, target_dec));
+        km.refresh_tracking(km.raw.ax1, km.raw.ax2, Utc::now())
+            .unwrap();
+        let (r1_eq, r2_eq) = km.raw.last_rates.unwrap();
+        assert!(r1_eq.abs() <= 2.1 * SIDEREAL_RAD_PER_SEC);
+        assert!(r2_eq.abs() <= 1.1 * SIDEREAL_RAD_PER_SEC);
+
+        // Near pole (89.5°, cos_elev < 0.01), Axis-1 shaft trim opens up to 100x sidereal ceiling!
+        let (pole_ra, pole_dec) =
+            earth_vec_to_jnow(sph_to_unit_vec(1.5, 89.5_f64.to_radians()), Utc::now(), &ts);
+        km.raw.ax1 = 0.5;
+        km.raw.ax2 = 89.5_f64.to_radians();
+        km.track_target_jnow = Some((pole_ra, pole_dec));
+        km.refresh_tracking(km.raw.ax1, km.raw.ax2, Utc::now())
+            .unwrap();
+        let (r1_pole, _) = km.raw.last_rates.unwrap();
+        assert!(
+            r1_pole > 50.0 * SIDEREAL_RAD_PER_SEC && r1_pole <= MAX_TRACK_RATE_RAD_PER_SEC + 1e-12,
+            "Expected high-speed pole keyhole catch-up within 100x cap, got {r1_pole}"
+        );
+
+        // Rejected outlier sync while tracking snaps track_target_jnow to current encoders (zero trim).
+        let (far_ra, far_dec) =
+            earth_vec_to_jnow(sph_to_unit_vec(2.5, 10.0_f64.to_radians()), Utc::now(), &ts);
+        km.raw.ax1 = 0.2;
+        km.raw.ax2 = 0.2;
+        km.track_target_jnow = Some((target_ra, target_dec));
+        assert!(km.sync_jnow(far_ra, far_dec).unwrap().is_err());
+        let (cur_ra, cur_dec) = km
+            .model
+            .axes_to_jnow(km.raw.ax1, km.raw.ax2, Utc::now(), &ts)
+            .unwrap();
+        let (snapped_ra, snapped_dec) = km.track_target_jnow.unwrap();
+        assert!(angular_separation_deg(cur_ra, cur_dec, snapped_ra, snapped_dec) < 0.01);
     }
 }
