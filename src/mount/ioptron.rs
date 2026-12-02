@@ -44,6 +44,7 @@ pub(super) struct IoptronMount {
     dialect: IoptronDialect,
     model_name: String,
     is_alt_az: bool,
+    has_home_sensor: bool,
     manual_axes: (i8, i8),
     last_manual_speed: Option<u8>,
 }
@@ -67,7 +68,7 @@ impl IoptronMount {
     }
 
     fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
-        let init_res = (|| -> IoResult<(IoptronDialect, String, bool, String)> {
+        let init_res = (|| -> IoResult<(IoptronDialect, String)> {
             stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
             if cancel.is_cancelled() {
@@ -79,9 +80,9 @@ impl IoptronMount {
             if !info_buf.iter().all(u8::is_ascii_digit) {
                 return Err(invalid_data("Non-numeric :MountInfo# reply"));
             }
-            let code =
-                from_utf8(&info_buf).map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?;
-            let (model_name, is_alt_az) = identify_model(code);
+            let code = from_utf8(&info_buf)
+                .map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?
+                .to_string();
 
             // `:GLS#` returns 19 bytes + `#` (V2.5) or 23 bytes + `#` (V3.10).
             if cancel.is_cancelled() {
@@ -90,20 +91,21 @@ impl IoptronMount {
             send_raw(&mut stream, b":GLS#")?;
             let gls = read_until_hash_cancellable(&mut stream, MOUNT_IO_TIMEOUT, &cancel)?;
             let (dialect, _gps, _sys) = parse_gls(&gls)?;
-            Ok((dialect, model_name, is_alt_az, code.to_string()))
+            Ok((dialect, code))
         })();
 
-        let (dialect, model_name, is_alt_az, code) = match init_res {
+        let (dialect, code) = match init_res {
             Ok(v) => v,
             Err(e) => {
                 close_tcp_cleanly(&mut stream);
                 return Err(e);
             }
         };
+        let (model_name, is_alt_az, has_home_sensor) = identify_model(&code);
 
         info!(
-            "iOptron handshake OK: {} (code={}, alt_az={}, dialect={:?})",
-            model_name, code, is_alt_az, dialect
+            "iOptron handshake OK: {} (code={}, alt_az={}, home_sensor={}, dialect={:?})",
+            model_name, code, is_alt_az, has_home_sensor, dialect
         );
 
         Ok(Self {
@@ -112,6 +114,7 @@ impl IoptronMount {
             dialect,
             model_name,
             is_alt_az,
+            has_home_sensor,
             manual_axes: (0, 0),
             last_manual_speed: None,
         })
@@ -247,6 +250,29 @@ impl MountDriver for IoptronMount {
 
     fn is_alt_az(&self) -> bool {
         self.is_alt_az
+    }
+
+    fn can_zero_position(&self) -> bool {
+        true
+    }
+
+    fn can_search_zero(&self) -> bool {
+        self.has_home_sensor
+    }
+
+    fn set_zero_position(&mut self) -> IoResult<bool> {
+        self.stop_manual_axes()?;
+        self.send_action(":SZP#")
+    }
+
+    fn goto_zero_position(&mut self) -> IoResult<bool> {
+        self.stop_manual_axes()?;
+        self.send_action(":MH#")
+    }
+
+    fn search_zero_position(&mut self) -> IoResult<bool> {
+        self.stop_manual_axes()?;
+        self.send_action(":MSH#")
     }
 
     fn poll(&mut self) -> IoResult<MountRawStatus> {
@@ -493,51 +519,54 @@ fn read_until_hash_cancellable(
     res
 }
 
-fn identify_model(code: &str) -> (String, bool) {
+fn identify_model(code: &str) -> (String, bool, bool) {
     match code {
-        "0035" => ("HAZ31".to_string(), true),
-        "8035" => ("HAZ31SM".to_string(), true),
-        "0052" => ("HAZ46".to_string(), true),
-        "8052" => ("HAZ46SM".to_string(), true),
-        "0073" => ("HAZ71".to_string(), true),
-        "0123" => ("HAZ130".to_string(), true),
-        "5035" => ("AZ Mount Pro".to_string(), true),
-        "9035" => ("AZ Mount Pro SM".to_string(), true),
-        "8033" => ("HAE29 AA".to_string(), true),
-        "8034" => ("HAE29EC AA".to_string(), true),
-        "8050" => ("HAE43 AA".to_string(), true),
-        "8051" => ("HAE43EC AA".to_string(), true),
-        "8068" => ("HAE69 AA".to_string(), true),
-        "8069" => ("HAE69EC AA".to_string(), true),
-        "0046" | "5045" => ("iEQ45 Pro AA".to_string(), true),
+        "0035" => ("HAZ31".to_string(), true, true),
+        "8035" => ("HAZ31SM".to_string(), true, true),
+        "0052" => ("HAZ46".to_string(), true, true),
+        "8052" => ("HAZ46SM".to_string(), true, true),
+        "0073" => ("HAZ71".to_string(), true, true),
+        "0123" => ("HAZ130".to_string(), true, true),
+        "5035" => ("AZ Mount Pro".to_string(), true, true),
+        "9035" => ("AZ Mount Pro SM".to_string(), true, true),
+        "8033" => ("HAE29 AA".to_string(), true, false),
+        "8034" => ("HAE29EC AA".to_string(), true, false),
+        "8050" => ("HAE43 AA".to_string(), true, true),
+        "8051" => ("HAE43EC AA".to_string(), true, true),
+        "8068" => ("HAE69 AA".to_string(), true, true),
+        "8069" => ("HAE69EC AA".to_string(), true, true),
+        "0046" | "5045" => ("iEQ45 Pro AA".to_string(), true, false),
         "0013" | "0022" | "0032" | "0038" | "0055" | "0056" | "0064" | "0065" | "5010" => {
-            (format!("iOptron AA ({})", code), true)
+            (format!("iOptron AA ({})", code), true, false)
         }
-        "0011" => ("SmartEQ Pro+".to_string(), false),
-        "0015" => ("HEM15".to_string(), false),
-        "0025" => ("CEM25".to_string(), false),
-        "0026" => ("CEM26".to_string(), false),
-        "0027" => ("HEM27".to_string(), false),
-        "0028" => ("GEM28".to_string(), false),
-        "0029" => ("GEM28EC".to_string(), false),
-        "0030" => ("iEQ30 Pro".to_string(), false),
-        "0033" => ("HAE29".to_string(), false),
-        "0034" => ("HAE29EC".to_string(), false),
-        "0040" => ("CEM40".to_string(), false),
-        "0041" => ("CEM40EC".to_string(), false),
-        "0043" => ("GEM45".to_string(), false),
-        "0044" => ("GEM45EC".to_string(), false),
-        "0045" => ("iEQ45 Pro".to_string(), false),
-        "0050" => ("HAE43".to_string(), false),
-        "0051" => ("HAE43EC".to_string(), false),
-        "0060" => ("CEM60".to_string(), false),
-        "0061" => ("CEM60EC".to_string(), false),
-        "0068" => ("HAE69".to_string(), false),
-        "0069" => ("HAE69EC".to_string(), false),
-        "0070" => ("CEM70".to_string(), false),
-        "0071" => ("CEM70G".to_string(), false),
-        "0120" => ("CEM120".to_string(), false),
-        _ => (format!("iOptron ({})", code), false),
+        "0011" => ("SmartEQ Pro+".to_string(), false, false),
+        "0015" => ("HEM15".to_string(), false, false),
+        "0025" => ("CEM25".to_string(), false, false),
+        "0026" => ("CEM26".to_string(), false, false),
+        "0027" => ("HEM27".to_string(), false, true),
+        "0028" => ("GEM28".to_string(), false, false),
+        "0029" => ("GEM28EC".to_string(), false, false),
+        "0030" => ("iEQ30 Pro".to_string(), false, false),
+        "0033" => ("HAE29".to_string(), false, false),
+        "0034" => ("HAE29EC".to_string(), false, false),
+        "0040" => ("CEM40".to_string(), false, true),
+        "0041" => ("CEM40EC".to_string(), false, true),
+        "0043" => ("GEM45".to_string(), false, true),
+        "0044" => ("GEM45EC".to_string(), false, true),
+        "0045" => ("iEQ45 Pro".to_string(), false, false),
+        "0050" => ("HAE43".to_string(), false, true),
+        "0051" => ("HAE43EC".to_string(), false, true),
+        "0060" => ("CEM60".to_string(), false, true),
+        "0061" => ("CEM60EC".to_string(), false, true),
+        "0068" => ("HAE69".to_string(), false, true),
+        "0069" => ("HAE69EC".to_string(), false, true),
+        "0070" => ("CEM70".to_string(), false, true),
+        "0071" => ("CEM70G".to_string(), false, true),
+        "0072" => ("CEM70EC".to_string(), false, true),
+        "0120" => ("CEM120".to_string(), false, true),
+        "0121" => ("CEM120EC".to_string(), false, true),
+        "0122" => ("CEM120EC2".to_string(), false, true),
+        _ => (format!("iOptron ({})", code), false, false),
     }
 }
 
@@ -728,17 +757,35 @@ mod tests {
 
     #[test]
     fn test_identify_model_alt_az_and_eq() {
-        assert_eq!(identify_model("0035"), ("HAZ31".to_string(), true));
-        assert_eq!(identify_model("8035"), ("HAZ31SM".to_string(), true));
-        assert_eq!(identify_model("5035"), ("AZ Mount Pro".to_string(), true));
-        assert_eq!(identify_model("8033"), ("HAE29 AA".to_string(), true));
-        assert_eq!(identify_model("0033"), ("HAE29".to_string(), false));
-        assert_eq!(identify_model("0011"), ("SmartEQ Pro+".to_string(), false));
-        assert_eq!(identify_model("0027"), ("HEM27".to_string(), false));
-        assert_eq!(identify_model("0040"), ("CEM40".to_string(), false));
+        assert_eq!(identify_model("0035"), ("HAZ31".to_string(), true, true));
+        assert_eq!(identify_model("8035"), ("HAZ31SM".to_string(), true, true));
+        assert_eq!(
+            identify_model("5035"),
+            ("AZ Mount Pro".to_string(), true, true)
+        );
+        assert_eq!(
+            identify_model("8033"),
+            ("HAE29 AA".to_string(), true, false)
+        );
+        assert_eq!(identify_model("0033"), ("HAE29".to_string(), false, false));
+        assert_eq!(
+            identify_model("0011"),
+            ("SmartEQ Pro+".to_string(), false, false)
+        );
+        assert_eq!(identify_model("0027"), ("HEM27".to_string(), false, true));
+        assert_eq!(identify_model("0040"), ("CEM40".to_string(), false, true));
+        assert_eq!(identify_model("0072"), ("CEM70EC".to_string(), false, true));
+        assert_eq!(
+            identify_model("0121"),
+            ("CEM120EC".to_string(), false, true)
+        );
+        assert_eq!(
+            identify_model("0122"),
+            ("CEM120EC2".to_string(), false, true)
+        );
         assert_eq!(
             identify_model("9999"),
-            ("iOptron (9999)".to_string(), false)
+            ("iOptron (9999)".to_string(), false, false)
         );
     }
 
@@ -1042,5 +1089,70 @@ mod tests {
             "Cancelled iOptron handshake took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn test_zero_position_capabilities_and_commands() {
+        // Sensor-equipped HAZ31 supports both zero position and sensor search.
+        let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V310, b"0035", b'2', b'7');
+        let mut haz = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
+        assert!(haz.can_zero_position());
+        assert!(haz.can_search_zero());
+        assert!(haz.set_zero_position().unwrap());
+        assert!(haz.goto_zero_position().unwrap());
+        assert!(haz.search_zero_position().unwrap());
+        let cmds = log.lock().unwrap();
+        assert!(cmds.iter().any(|c| c == ":SZP#"));
+        assert!(cmds.iter().any(|c| c == ":MH#"));
+        assert!(cmds.iter().any(|c| c == ":MSH#"));
+
+        // Sensorless HAE29 supports Set/Go to Zero but hides Search Zero Position.
+        let (port_hae, _) = spawn_mock_ioptron_server(IoptronDialect::V310, b"0033", b'1', b'7');
+        let hae = IoptronMount::connect("127.0.0.1", port_hae, None, MountCancel::never()).unwrap();
+        assert!(hae.can_zero_position());
+        assert!(!hae.can_search_zero());
+
+        // Rejection ('0') returns Ok(false) cleanly without disconnecting.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rej_port = listener.local_addr().unwrap().port();
+        spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 64];
+            let _ = sock.read(&mut req);
+            sock.write_all(b"0035").unwrap();
+            let _ = sock.read(&mut req);
+            sock.write_all(b"+12345678+1234567812101#").unwrap();
+            for _ in 0..3 {
+                let _ = sock.read(&mut req);
+                sock.write_all(b"0").unwrap();
+            }
+        });
+        let mut rej =
+            IoptronMount::connect("127.0.0.1", rej_port, None, MountCancel::never()).unwrap();
+        assert!(!rej.set_zero_position().unwrap());
+        assert!(!rej.goto_zero_position().unwrap());
+        assert!(!rej.search_zero_position().unwrap());
+
+        // Verify capability table across representative models.
+        for code in [
+            "0035", "8035", "0052", "0073", "0123", "5035", "0027", "0040", "0043", "0050", "8050",
+            "0060", "0068", "8068", "0070", "0120",
+        ] {
+            assert!(
+                identify_model(code).2,
+                "Expected has_home_sensor=true for {}",
+                code
+            );
+        }
+        for code in [
+            "0011", "0015", "0025", "0026", "0028", "0029", "0030", "0033", "0034", "8033", "8034",
+            "0045", "0046", "5045", "9999",
+        ] {
+            assert!(
+                !identify_model(code).2,
+                "Expected has_home_sensor=false for {}",
+                code
+            );
+        }
     }
 }

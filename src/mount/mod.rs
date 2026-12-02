@@ -41,8 +41,15 @@ use kinematic::KinematicMount;
 use sky_model::{GimbalSkyModel, rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 use skywatcher::SkyWatcherMount;
 
-const GOTO_CENTERING_TOLERANCE_DEG: f64 = 1.0 / 60.0; // 1.0 arcmin active GoTo convergence
-const BG_SYNC_TOLERANCE_DEG: f64 = 0.05; // 3.0 arcmin passive background sync deadband
+const GOTO_CENTERING_TOLERANCE_DEG: f64 = 1.0 / 60.0;
+const BG_SYNC_TOLERANCE_DEG: f64 = 3.0 / 60.0;
+const TARGET_LOCK_DRIFT_THRESHOLD_DEG: f64 = 3.0 / 60.0;
+const TARGET_LOCK_MAX_DRIFT_DEG: f64 = 2.0; // Disarm Target Lock on >2° manual clutch move
+const TARGET_LOCK_CONFIRM_SOLVES: u8 = 3;
+const TARGET_LOCK_MIN_RECENTER_INTERVAL: Duration = Duration::from_secs(20);
+const HOMING_START_GRACE: Duration = Duration::from_millis(1_500);
+const HOMING_AT_ZERO_CONFIRM_POLLS: u8 = 2;
+const HOMING_NONZERO_STOP_POLLS: u8 = 8;
 const SYNC_READBACK_MAX_ERROR_DEG: f64 = 0.25;
 const MAX_CENTERING_PASSES: u8 = 3;
 const CENTERING_STALL_GUARD_MIN_PASS: u8 = 2;
@@ -179,8 +186,9 @@ pub struct MountConfig {
     pub protocol: MountProtocol,
     pub host: String,
     pub port: u16,
-    /// When `true`, performs iterative post-slew plate solve + sync + fine centering passes.
-    pub closed_loop_goto: bool,
+    /// When `true` (default), automatically re-centers the GoTo target if it drifts while tracking.
+    #[serde(default = "default_true")]
+    pub keep_target_centered: bool,
     /// When `true` (default), enforces counterweight-down pier-side meridian flips on GoTo
     /// and a `+10°` past-meridian tracking safety halt for Class B German Equatorial mounts.
     #[serde(default = "default_true")]
@@ -203,13 +211,13 @@ impl MountConfig {
         Self::new(MountProtocol::CelestronAux, host, port)
     }
 
-    /// Constructs a mount config with closed-loop GoTo and GEM meridian safety enabled.
+    /// Constructs a mount config with Target Lock (`keep_target_centered`) and GEM meridian safety enabled.
     pub fn new(protocol: MountProtocol, host: impl Into<String>, port: u16) -> Self {
         Self {
             protocol,
             host: host.into(),
             port,
-            closed_loop_goto: true,
+            keep_target_centered: true,
             gem_meridian_flip: true,
         }
     }
@@ -242,6 +250,10 @@ pub struct MountTelemetry {
     /// `true` when the mount is ready to accept GoTo commands (always `true` when connected
     /// for Class A mounts; `true` after the first stationary plate solve for Class B mounts).
     pub goto_ready: bool,
+    /// `true` when the connected mount supports Set Zero Position (`:SZP#`) and Go to Zero (`:MH#`).
+    pub can_zero_position: bool,
+    /// `true` when the connected mount has mechanical home sensors supporting Search Zero (`:MSH#`).
+    pub can_search_zero: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +313,10 @@ impl MountRawStatus {
             self.ui_state()
         }
     }
+
+    fn is_actively_tracking_sky(&self) -> bool {
+        self.is_tracking && !self.is_slewing && !self.is_parked && !self.at_zero
+    }
 }
 
 trait MountDriver: Send {
@@ -321,6 +337,23 @@ trait MountDriver: Send {
     /// syncs without hardware tracking active).
     fn requires_host_tracking(&self) -> bool {
         false
+    }
+    /// Returns `true` if the mount supports Set Zero Position and Go to Zero Position.
+    fn can_zero_position(&self) -> bool {
+        false
+    }
+    /// Returns `true` if the mount has home sensors supporting Search Zero Position.
+    fn can_search_zero(&self) -> bool {
+        false
+    }
+    fn set_zero_position(&mut self) -> IoResult<bool> {
+        Ok(false)
+    }
+    fn goto_zero_position(&mut self) -> IoResult<bool> {
+        Ok(false)
+    }
+    fn search_zero_position(&mut self) -> IoResult<bool> {
+        Ok(false)
     }
     /// Enables or disables counterweight-down GEM meridian safety for Class B EQ mounts.
     fn set_gem_meridian_flip(&mut self, _enabled: bool) {}
@@ -584,6 +617,21 @@ fn calibration_ax1_step_deg(dec_jnow_deg: f64, alt_deg: Option<f64>) -> f64 {
     (CALIBRATION_STEP_DEG / cos_min).clamp(CALIBRATION_STEP_DEG, CALIBRATION_MAX_AX1_STEP_DEG)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroAction {
+    Goto,
+    Search,
+}
+
+impl ZeroAction {
+    fn label(self) -> &'static str {
+        match self {
+            ZeroAction::Goto => "Go to Zero Position",
+            ZeroAction::Search => "Search Zero Position",
+        }
+    }
+}
+
 enum MountCmd {
     Configure(Option<MountConfig>),
     Reconnect,
@@ -594,11 +642,21 @@ enum MountCmd {
         dec_j2000: f64,
         seq: u64,
     },
+    ClearTarget {
+        seq: u64,
+    },
     Calibrate {
         seq: u64,
     },
     SetTracking {
         enabled: bool,
+        seq: u64,
+    },
+    SetZeroPosition {
+        seq: u64,
+    },
+    ZeroSlew {
+        action: ZeroAction,
         seq: u64,
     },
     Wake,
@@ -651,7 +709,7 @@ enum CalStep {
 enum CalPostAction {
     TrackInPlace,
     ReturnToInitialAndTrack,
-    GoTo(f64, f64),
+    GoTo(f64, f64, u64),
 }
 
 impl CalPostAction {
@@ -691,6 +749,9 @@ impl ManualSlewGoal {
 struct ManualSlewSlot {
     goal: ManualSlewGoal,
     expires_at: Option<Instant>,
+    /// Sequence bumped by `manual_slew()` on a fresh press, consumed by `sync_manual_slew()`
+    /// so a tap-and-release before `sync_manual_slew()` preserves any active GoTo / Target Lock.
+    pending_start_seq: Option<u64>,
 }
 
 enum ControllerState {
@@ -700,12 +761,19 @@ enum ControllerState {
         step: CalStep,
         post_action: CalPostAction,
     },
+    Homing {
+        started_at: Instant,
+        slew_seen: bool,
+        stop_confirm_polls: u8,
+        action: ZeroAction,
+    },
     ManualSlewing {
         applied: ManualSlewGoal,
         was_tracking: bool,
     },
     Slewing {
         target_j2000: (f64, f64),
+        seq: u64,
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
         started_at: Instant,
@@ -713,6 +781,7 @@ enum ControllerState {
     },
     WaitingPostStopSolve {
         target_j2000: (f64, f64),
+        seq: u64,
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
         epoch: u64,
@@ -726,6 +795,8 @@ struct ControllerTimings {
     poll_interval_idle: Duration,
     coarse_start_grace: Duration,
     fine_start_grace: Duration,
+    homing_start_grace: Duration,
+    target_lock_cooldown: Duration,
     reconnect_backoff: Duration,
     min_solve_timeout: Duration,
     max_solve_timeout: Duration,
@@ -739,6 +810,8 @@ impl Default for ControllerTimings {
             poll_interval_idle: Duration::from_millis(500),
             coarse_start_grace: Duration::from_millis(400),
             fine_start_grace: Duration::from_millis(400),
+            homing_start_grace: HOMING_START_GRACE,
+            target_lock_cooldown: TARGET_LOCK_MIN_RECENTER_INTERVAL,
             reconnect_backoff: Duration::from_secs(2),
             min_solve_timeout: Duration::from_secs(8),
             max_solve_timeout: Duration::from_secs(20),
@@ -824,17 +897,17 @@ pub struct MountHandle {
     cmd_tx: Sender<MountCmd>,
     enabled: AtomicBool,
     connected: AtomicBool,
-    /// Monotonic command sequence bumped on control commands (GoTo, Calibrate, SetTracking,
-    /// manual slew start, Abort, disable/shutdown).
-    /// Kept separate from `FenceState.slew_epoch` so polls/reconnects never drop valid GoTos.
+    /// Monotonic sequence bumped on control commands; kept separate from `slew_epoch`
+    /// so polls and reconnects never invalidate active commands.
     cmd_seq: AtomicU64,
     abort_flag: AtomicBool,
     goto_active: AtomicBool,
+    target_lock_armed: AtomicBool,
     wants_solve: AtomicBool,
     cancel_signal: Arc<CancelSignal>,
     lifecycle: Mutex<LifecycleState>,
     lifecycle_cv: Condvar,
-    // Lock order: `manual_slew` -> `fence` (never acquire `manual_slew` while holding `fence`).
+    // Lock order: `manual_slew` -> `fence` -> `telemetry` (never invert).
     fence: Mutex<FenceState>,
     manual_slew: Mutex<ManualSlewSlot>,
     manual_deadman_timeout: Duration,
@@ -873,6 +946,7 @@ impl MountHandle {
             cmd_seq: AtomicU64::new(0),
             abort_flag: AtomicBool::new(false),
             goto_active: AtomicBool::new(false),
+            target_lock_armed: AtomicBool::new(false),
             wants_solve: AtomicBool::new(false),
             cancel_signal: Arc::new(CancelSignal::default()),
             lifecycle: Mutex::new(LifecycleState::default()),
@@ -925,11 +999,15 @@ impl MountHandle {
 
     /// Enables/updates motorized mount control, or disables and disconnects when `None`.
     pub fn configure(&self, config: Option<MountConfig>) {
+        let mut slot = self.manual_slew.lock().unwrap();
         if config.is_some() {
-            self.clear_manual_slew_slot();
-            self.enabled.store(true, Ordering::SeqCst);
+            // Preserve any active manual slew across same-endpoint live config updates (e.g. toggling Target Lock).
+            if !self.enabled.swap(true, Ordering::SeqCst) {
+                slot.goal = ManualSlewGoal::default();
+                slot.expires_at = None;
+            }
         } else {
-            self.reset_disabled_state();
+            self.reset_disabled_state_locked(&mut slot);
         }
         let _ = self.cmd_tx.send(MountCmd::Configure(config));
     }
@@ -979,33 +1057,45 @@ impl MountHandle {
         (false, f.slew_epoch)
     }
 
-    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
-    pub fn goto(&self, ra_j2000: f64, dec_j2000: f64) {
+    fn enqueue_cmd(
+        &self,
+        mark_slew: bool,
+        goto_active: Option<bool>,
+        make_cmd: impl FnOnce(u64) -> MountCmd,
+    ) {
+        let _slot = self.manual_slew.lock().unwrap();
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        // Serialize cmd_seq/fence updates with `manual_slew()`/`abort()` so concurrent calls never desynchronize state.
-        let seq = {
-            let _slot = self.manual_slew.lock().unwrap();
-            let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.target_lock_armed.store(false, Ordering::Release);
+        if mark_slew {
             self.mark_slew_started();
-            self.goto_active.store(true, Ordering::Release);
-            seq
-        };
-        let _ = self.cmd_tx.send(MountCmd::GoTo {
+        }
+        if let Some(active) = goto_active {
+            self.goto_active.store(active, Ordering::Release);
+        }
+        let _ = self.cmd_tx.send(make_cmd(seq));
+    }
+
+    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
+    pub fn goto(&self, ra_j2000: f64, dec_j2000: f64) {
+        self.enqueue_cmd(true, Some(true), |seq| MountCmd::GoTo {
             ra_j2000,
             dec_j2000,
             seq,
         });
     }
 
+    /// Disarms Target Lock (and halts any active GoTo/centering slew while keeping sidereal tracking)
+    /// without interrupting physical Zero-Position homing or manual slewing.
+    pub fn clear_target(&self) {
+        self.enqueue_cmd(false, Some(false), |seq| MountCmd::ClearTarget { seq });
+    }
+
     /// Initiates a safe 2-step mini-calibration (Axis 2 first, then adaptive Axis 1) for Class B mounts.
     pub fn calibrate(&self) {
-        if !self.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.cmd_tx.send(MountCmd::Calibrate { seq });
+        self.enqueue_cmd(false, None, |seq| MountCmd::Calibrate { seq });
     }
 
     /// Starts or stops sidereal tracking on the mount.
@@ -1013,11 +1103,28 @@ impl MountHandle {
     /// For an uncalibrated Class B mount with at least one plate solve, enabling tracking
     /// automatically runs the 2-step alignment probe and returns to track the aimed position.
     pub fn set_tracking(&self, enabled: bool) {
-        if !self.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.cmd_tx.send(MountCmd::SetTracking { enabled, seq });
+        self.enqueue_cmd(false, None, |seq| MountCmd::SetTracking { enabled, seq });
+    }
+
+    /// Registers the mount's current physical orientation as its Zero Position (`:SZP#`).
+    pub fn set_zero_position(&self) {
+        self.enqueue_cmd(false, None, |seq| MountCmd::SetZeroPosition { seq });
+    }
+
+    /// Slews open-loop back to the mount's stored Zero Position (`:MH#`).
+    pub fn goto_zero_position(&self) {
+        self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
+            action: ZeroAction::Goto,
+            seq,
+        });
+    }
+
+    /// Initiates a hardware home-sensor search to find mechanical Zero Position (`:MSH#`).
+    pub fn search_zero_position(&self) {
+        self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
+            action: ZeroAction::Search,
+            seq,
+        });
     }
 
     /// Commands continuous directional manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
@@ -1036,22 +1143,21 @@ impl MountHandle {
             return;
         }
 
-        let changed = {
-            let mut slot = self.manual_slew.lock().unwrap();
-            if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
-                return;
-            }
-            let was_active = slot.goal.is_active();
-            let changed = slot.goal != goal;
-            slot.goal = goal;
-            slot.expires_at = Some(Instant::now() + self.manual_deadman_timeout);
-            if !was_active {
-                self.cmd_seq.fetch_add(1, Ordering::SeqCst);
-                self.goto_active.store(false, Ordering::Release);
-                self.mark_slew_started();
-            }
-            changed
-        };
+        let mut slot = self.manual_slew.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let was_active = slot.goal.is_active();
+        let changed = slot.goal != goal;
+        slot.goal = goal;
+        slot.expires_at = Some(Instant::now() + self.manual_deadman_timeout);
+        if !was_active {
+            let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            slot.pending_start_seq = Some(seq);
+            self.target_lock_armed.store(false, Ordering::Release);
+            self.goto_active.store(false, Ordering::Release);
+            self.mark_slew_started();
+        }
         if changed {
             let _ = self.cmd_tx.send(MountCmd::Wake);
         }
@@ -1066,25 +1172,28 @@ impl MountHandle {
 
     /// Requests immediate slew abort (`:Q#` / `:q#` / axis halt). Safe to call from any thread.
     pub fn abort(&self) {
+        let mut slot = self.manual_slew.lock().unwrap();
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        {
-            let mut slot = self.manual_slew.lock().unwrap();
-            slot.goal = ManualSlewGoal::default();
-            slot.expires_at = None;
-            self.cmd_seq.fetch_add(1, Ordering::SeqCst);
-            self.goto_active.store(false, Ordering::Release);
-            self.abort_flag.store(true, Ordering::SeqCst);
-        }
+        slot.goal = ManualSlewGoal::default();
+        slot.expires_at = None;
+        slot.pending_start_seq = None;
+        self.cmd_seq.fetch_add(1, Ordering::SeqCst);
+        self.target_lock_armed.store(false, Ordering::Release);
+        self.goto_active.store(false, Ordering::Release);
+        self.abort_flag.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(MountCmd::Wake);
     }
 
-    /// Aborts only if the mount is enabled, actively slewing or running a GoTo, and no abort is pending.
+    /// Aborts only if the mount is enabled, actively slewing, running a GoTo, or Target Lock is armed,
+    /// and no abort is pending.
     pub fn abort_if_active(&self) {
         if self.is_enabled()
             && !self.is_abort_pending()
-            && (self.is_goto_active() || self.is_physically_slewing())
+            && (self.is_goto_active()
+                || self.is_physically_slewing()
+                || self.target_lock_armed.load(Ordering::Acquire))
         {
             self.abort();
         }
@@ -1156,7 +1265,8 @@ impl MountHandle {
         self.cancel_signal
             .shutdown_requested
             .store(true, Ordering::Release);
-        self.reset_disabled_state();
+        let mut slot = self.manual_slew.lock().unwrap();
+        self.reset_disabled_state_locked(&mut slot);
         let _ = self.cmd_tx.send(MountCmd::Shutdown);
     }
 
@@ -1291,12 +1401,15 @@ impl MountHandle {
         was_active
     }
 
-    fn reset_disabled_state(&self) {
+    fn reset_disabled_state_locked(&self, slot: &mut ManualSlewSlot) {
+        slot.goal = ManualSlewGoal::default();
+        slot.expires_at = None;
+        slot.pending_start_seq = None;
         self.enabled.store(false, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         self.cancel_signal.config_gen.fetch_add(1, Ordering::SeqCst);
-        self.clear_manual_slew_slot();
         self.cmd_seq.fetch_add(1, Ordering::SeqCst);
+        self.target_lock_armed.store(false, Ordering::SeqCst);
         self.goto_active.store(false, Ordering::SeqCst);
         self.wants_solve.store(false, Ordering::SeqCst);
         self.abort_flag.store(false, Ordering::SeqCst);
@@ -1325,13 +1438,21 @@ impl MountHandle {
         guard.1 += 1;
     }
 
-    fn set_connected_model(&self, model: Option<String>, goto_ready: bool) {
+    fn set_connected_model(
+        &self,
+        model: Option<String>,
+        goto_ready: bool,
+        can_zero_position: bool,
+        can_search_zero: bool,
+    ) {
         let mut guard = self.telemetry.lock().unwrap();
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         guard.0.model = model;
         guard.0.goto_ready = goto_ready;
+        guard.0.can_zero_position = can_zero_position;
+        guard.0.can_search_zero = can_search_zero;
         guard.1 += 1;
     }
 
@@ -1392,6 +1513,10 @@ struct MountController {
     needs_bg_sync: bool,
     sync_rejected: bool,
     tracking_paused: bool,
+    locked_target: Option<((f64, f64), u64)>,
+    last_lock_recenter_at: Option<Instant>,
+    lock_drift_confirmations: u8,
+    lock_jump_confirmations: u8,
     last_passive_sample: Option<(Instant, f64, f64)>,
     next_poll_at: Instant,
     next_reconnect_at: Option<Instant>,
@@ -1424,6 +1549,10 @@ impl MountController {
             needs_bg_sync: false,
             sync_rejected: false,
             tracking_paused: false,
+            locked_target: None,
+            last_lock_recenter_at: None,
+            lock_drift_confirmations: 0,
+            lock_jump_confirmations: 0,
             last_passive_sample: None,
             next_poll_at: Instant::now(),
             next_reconnect_at: None,
@@ -1437,6 +1566,7 @@ impl MountController {
         matches!(
             self.state,
             ControllerState::Slewing { .. }
+                | ControllerState::Homing { .. }
                 | ControllerState::ManualSlewing { .. }
                 | ControllerState::Calibrating {
                     step: CalStep::SlewAx1 { .. } | CalStep::SlewAx2 { .. },
@@ -1452,6 +1582,94 @@ impl MountController {
                 self.state,
                 ControllerState::WaitingPostStopSolve { .. } | ControllerState::Calibrating { .. }
             )
+    }
+
+    fn keep_target_centered_enabled(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.keep_target_centered)
+    }
+
+    fn is_target_lock_active(&self) -> bool {
+        self.locked_target.is_some() && !self.tracking_paused && self.keep_target_centered_enabled()
+    }
+
+    fn arm_target_lock(&mut self, target_j2000: (f64, f64), seq: u64) {
+        let updated = {
+            let _slot = self.handle.manual_slew.lock().unwrap();
+            if self.is_stale_command(seq) {
+                false
+            } else {
+                let enabled = self.keep_target_centered_enabled();
+                self.locked_target = Some((target_j2000, seq));
+                self.last_lock_recenter_at = Some(Instant::now());
+                self.lock_drift_confirmations = 0;
+                self.lock_jump_confirmations = 0;
+                self.handle
+                    .target_lock_armed
+                    .store(enabled, Ordering::Release);
+                true
+            }
+        };
+        if updated {
+            self.update_wants_solve();
+        }
+    }
+
+    fn clear_target_lock(&mut self) {
+        self.locked_target = None;
+        self.lock_drift_confirmations = 0;
+        self.lock_jump_confirmations = 0;
+        self.handle
+            .target_lock_armed
+            .store(false, Ordering::Release);
+        self.update_wants_solve();
+    }
+
+    /// Adopts `incoming_seq` onto preserved active GoTo / Target Lock state whenever a newer
+    /// command is rejected or ignored without disturbing the ongoing operation.
+    fn preserve_active_seq(&mut self, incoming_seq: u64) {
+        let keep_centered = self.keep_target_centered_enabled();
+        let _slot = self.handle.manual_slew.lock().unwrap();
+        if self.is_stale_command(incoming_seq) {
+            return;
+        }
+        match &mut self.state {
+            ControllerState::Slewing { seq, .. }
+            | ControllerState::WaitingPostStopSolve { seq, .. } => *seq = incoming_seq,
+            ControllerState::Calibrating {
+                post_action: CalPostAction::GoTo(_, _, seq),
+                ..
+            } => *seq = incoming_seq,
+            _ => {}
+        }
+        if let Some((_, seq)) = self.locked_target.as_mut() {
+            *seq = incoming_seq;
+            self.handle
+                .target_lock_armed
+                .store(keep_centered, Ordering::Release);
+        }
+    }
+
+    /// Stops Class A hardware tracking (`:ST0#`) on non-resuming aborts/stops so firmware cannot
+    /// revert to pre-slew tracking. Returns `false` if I/O error triggered disconnect.
+    fn stop_class_a_tracking_if_needed(&mut self) -> bool {
+        let needs_explicit_stop = self
+            .driver
+            .as_ref()
+            .is_some_and(|d| !d.requires_host_tracking());
+        if !needs_explicit_stop {
+            return true;
+        }
+        if let Some(driver) = self.driver.as_mut() {
+            if let Err(e) = driver.stop_tracking() {
+                warn!("Mount stop tracking failed: {}", e);
+                self.disconnect_on_io_error();
+                return false;
+            }
+        }
+        if let Some(st) = self.last_status.as_mut() {
+            st.is_tracking = false;
+        }
+        true
     }
 
     fn run(&mut self) {
@@ -1513,6 +1731,7 @@ impl MountController {
                 .min(deadline)
                 .saturating_duration_since(now),
             ControllerState::Slewing { .. }
+            | ControllerState::Homing { .. }
             | ControllerState::Calibrating {
                 step: CalStep::SlewAx1 { .. } | CalStep::SlewAx2 { .. },
                 ..
@@ -1543,8 +1762,11 @@ impl MountController {
                 dec_j2000,
                 seq,
             } => self.handle_goto(ra_j2000, dec_j2000, seq),
+            MountCmd::ClearTarget { seq } => self.handle_clear_target(seq),
             MountCmd::Calibrate { seq } => self.handle_calibrate(seq),
             MountCmd::SetTracking { enabled, seq } => self.handle_set_tracking(enabled, seq),
+            MountCmd::SetZeroPosition { seq } => self.handle_set_zero_position(seq),
+            MountCmd::ZeroSlew { action, seq } => self.handle_homing_command(seq, action),
             MountCmd::Wake => {
                 if self.handle.abort_flag.swap(false, Ordering::SeqCst) {
                     self.handle_abort();
@@ -1556,6 +1778,7 @@ impl MountController {
                 epoch,
             } => self.handle_solved(ra_j2000, dec_j2000, epoch),
             MountCmd::TargetPixelChanged => {
+                self.clear_target_lock();
                 self.needs_bg_sync = true;
                 self.sync_rejected = false;
                 self.update_wants_solve();
@@ -1590,7 +1813,7 @@ impl MountController {
         self.reconnect_failures = 0;
         self.last_connect_err = None;
         if self.config.is_some() {
-            self.handle.set_connected_model(None, false);
+            self.handle.set_connected_model(None, false, false, false);
             self.handle
                 .set_state_and_notice(MountUiState::Connecting, None);
             self.next_reconnect_at = Some(Instant::now());
@@ -1605,6 +1828,7 @@ impl MountController {
                 if old.protocol == new.protocol && old.host == new.host && old.port == new.port =>
             {
                 let gem_flip = new.gem_meridian_flip;
+                let keep_centered = new.keep_target_centered;
                 self.config = new_cfg;
                 self.reconnect_failures = 0;
                 if paused {
@@ -1614,6 +1838,27 @@ impl MountController {
                     );
                 } else if let Some(driver) = self.driver.as_mut() {
                     driver.set_gem_meridian_flip(gem_flip);
+                    if !keep_centered {
+                        self.lock_drift_confirmations = 0;
+                        self.lock_jump_confirmations = 0;
+                        self.handle
+                            .target_lock_armed
+                            .store(false, Ordering::Release);
+                        self.update_wants_solve();
+                    } else if let Some((tgt, seq)) = self.locked_target {
+                        if !self.handle.target_lock_armed.load(Ordering::Acquire) {
+                            let tracking_idle = matches!(self.state, ControllerState::Idle)
+                                && !self.tracking_paused
+                                && self
+                                    .last_status
+                                    .is_some_and(|s| s.is_actively_tracking_sky());
+                            if tracking_idle {
+                                self.arm_target_lock(tgt, seq);
+                            } else {
+                                self.clear_target_lock();
+                            }
+                        }
+                    }
                 } else {
                     self.next_reconnect_at = Some(Instant::now());
                     self.try_connect();
@@ -1628,7 +1873,7 @@ impl MountController {
         self.last_connect_err = None;
         self.config = new_cfg;
         if self.config.is_some() {
-            self.handle.set_connected_model(None, false);
+            self.handle.set_connected_model(None, false, false, false);
             if paused {
                 self.suspended = true;
                 self.next_reconnect_at = None;
@@ -1648,7 +1893,7 @@ impl MountController {
     }
 
     fn sync_manual_slew(&mut self) {
-        let (goal, expired) = {
+        let (goal, expired, pending_start_seq) = {
             let mut slot = self.handle.manual_slew.lock().unwrap();
             let expired =
                 slot.goal.is_active() && slot.expires_at.is_some_and(|exp| Instant::now() >= exp);
@@ -1656,7 +1901,7 @@ impl MountController {
                 slot.goal = ManualSlewGoal::default();
                 slot.expires_at = None;
             }
-            (slot.goal, expired)
+            (slot.goal, expired, slot.pending_start_seq.take())
         };
         if expired {
             warn!("Manual slew dead-man timeout reached; stopping motors");
@@ -1688,8 +1933,14 @@ impl MountController {
                 return;
             }
 
-            let was_tracking = matches!(self.state, ControllerState::Idle)
-                && self.last_status.is_some_and(|s| s.is_tracking);
+            let was_tracking = match self.state {
+                ControllerState::Idle => self.last_status.is_some_and(|s| s.is_tracking),
+                ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => {
+                    true
+                }
+                _ => false,
+            };
+            self.clear_target_lock();
             let mut aborted_prior_motion = false;
             if self.is_actively_moving() {
                 let Some(was_slewing) = self.abort_driver_motion("Abort before manual slew failed")
@@ -1755,26 +2006,19 @@ impl MountController {
                 self.tracking_paused = false;
                 self.finish_goto_tracking(MountUiState::Tracking, None);
             } else {
-                // Ensure Class A mounts stay stopped even if manual slew interrupted an active GoTo.
-                let needs_explicit_stop = self
-                    .driver
-                    .as_ref()
-                    .is_some_and(|d| !d.requires_host_tracking());
-                if needs_explicit_stop {
-                    if let Some(driver) = self.driver.as_mut() {
-                        if let Err(e) = driver.stop_tracking() {
-                            warn!("Mount stop tracking after manual slew failed: {}", e);
-                            self.disconnect_on_io_error();
-                            return;
-                        }
-                    }
+                if !self.stop_class_a_tracking_if_needed() {
+                    return;
                 }
                 self.tracking_paused = true;
                 let ui_state = self.ready_idle_ui_state();
                 self.finish_goto_idle(false, false, ui_state, None);
             }
         } else {
-            // Clear any orphaned optimistic fence from a tap-and-release during a blocking poll.
+            // Clear any orphaned optimistic fence/seq from a tap-and-release or deadman expiry
+            // that completed before `sync_manual_slew()` entered `ManualSlewing`.
+            if let Some(orphan_seq) = pending_start_seq {
+                self.preserve_active_seq(orphan_seq);
+            }
             self.reconcile_fence_with_state();
         }
     }
@@ -1800,6 +2044,7 @@ impl MountController {
         match self.state {
             ControllerState::WaitingPostStopSolve { deadline, .. } if now >= deadline => {
                 warn!("Mount centering timed out waiting for plate solve; tracking open-loop");
+                self.clear_target_lock();
                 self.finish_goto_tracking(
                     MountUiState::TrackingNoSolve,
                     Some("Centering timed out (no plate solve) — tracking open-loop".to_string()),
@@ -1833,6 +2078,7 @@ impl MountController {
         }
         let interval = match self.state {
             ControllerState::Slewing { .. }
+            | ControllerState::Homing { .. }
             | ControllerState::WaitingPostStopSolve { .. }
             | ControllerState::Calibrating { .. } => self.timings.poll_interval_slewing,
             ControllerState::Idle | ControllerState::Disconnected => {
@@ -1865,6 +2111,7 @@ impl MountController {
 
         if let Some(ev) = raw.safety_notice {
             if matches!(self.state, ControllerState::Idle) {
+                self.clear_target_lock();
                 self.tracking_paused = true;
                 self.update_wants_solve();
                 let goto_ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
@@ -1928,8 +2175,45 @@ impl MountController {
                     );
                 }
             }
+            ControllerState::Homing {
+                started_at,
+                ref mut slew_seen,
+                ref mut stop_confirm_polls,
+                action,
+            } => {
+                if raw.is_slewing {
+                    *slew_seen = true;
+                    *stop_confirm_polls = 0;
+                } else if *slew_seen || started_at.elapsed() >= self.timings.homing_start_grace {
+                    let done = if *slew_seen {
+                        *stop_confirm_polls = stop_confirm_polls.saturating_add(1);
+                        let needed = if raw.at_zero {
+                            HOMING_AT_ZERO_CONFIRM_POLLS
+                        } else {
+                            HOMING_NONZERO_STOP_POLLS
+                        };
+                        *stop_confirm_polls >= needed
+                    } else {
+                        true
+                    };
+                    if done {
+                        let record_stop = *slew_seen;
+                        info!(
+                            "Mount {} finished (at_zero={}, ui={:?})",
+                            action.label(),
+                            raw.at_zero,
+                            raw.ui_state()
+                        );
+                        self.tracking_paused = true;
+                        self.needs_bg_sync = true;
+                        self.sync_rejected = false;
+                        self.finish_goto_idle(true, record_stop, raw.ui_state(), None);
+                    }
+                }
+            }
             ControllerState::Slewing {
                 target_j2000,
+                seq,
                 fine_passes_done,
                 prev_err_deg,
                 started_at,
@@ -1946,14 +2230,13 @@ impl MountController {
                 };
                 if *slew_seen || started_at.elapsed() >= grace {
                     let post_stop_epoch = self.handle.clear_slewing(true);
-                    let closed_loop = self.config.as_ref().is_some_and(|c| c.closed_loop_goto);
 
                     if let Some(SafetyEvent::Slew(msg)) = raw.safety_notice {
+                        self.clear_target_lock();
                         self.tracking_paused = true;
                         let fallback = self.ready_idle_ui_state();
                         self.finish_goto_idle(false, false, fallback, Some(msg.to_string()));
-                    } else if closed_loop
-                        && fine_passes_done <= MAX_CENTERING_PASSES
+                    } else if fine_passes_done <= MAX_CENTERING_PASSES
                         && (fine_passes_done == 0 || raw.safety_notice.is_none())
                     {
                         let timeout = self.compute_solve_timeout();
@@ -1963,6 +2246,7 @@ impl MountController {
                         );
                         self.state = ControllerState::WaitingPostStopSolve {
                             target_j2000,
+                            seq,
                             fine_passes_done,
                             prev_err_deg,
                             epoch: post_stop_epoch,
@@ -1972,6 +2256,7 @@ impl MountController {
                         self.handle
                             .set_state_and_notice(MountUiState::Centering, None);
                     } else if let Some(ev) = raw.safety_notice {
+                        self.clear_target_lock();
                         self.tracking_paused = true;
                         let fallback = self.ready_idle_ui_state();
                         self.finish_goto_idle(
@@ -1993,6 +2278,10 @@ impl MountController {
                 }
             }
             ControllerState::Idle => {
+                if self.locked_target.is_some() && !raw.is_actively_tracking_sky() {
+                    self.clear_target_lock();
+                }
+
                 let goto_ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
                 self.handle.set_goto_ready(goto_ready);
 
@@ -2084,6 +2373,8 @@ impl MountController {
                             self.tracking_paused = false;
                         }
                         let goto_ready = driver.is_goto_ready();
+                        let can_zero_position = driver.can_zero_position();
+                        let can_search_zero = driver.can_search_zero();
                         let ui_state = status.effective_ui_state(goto_ready);
                         self.driver = Some(driver);
                         self.last_status = Some(status);
@@ -2101,7 +2392,12 @@ impl MountController {
                         self.handle.clear_manual_slew_slot();
                         self.handle.connected.store(true, Ordering::Release);
                         self.update_wants_solve();
-                        self.handle.set_connected_model(Some(model), goto_ready);
+                        self.handle.set_connected_model(
+                            Some(model),
+                            goto_ready,
+                            can_zero_position,
+                            can_search_zero,
+                        );
                         self.handle.set_state_and_notice(ui_state, None);
                     }
                     Err(e) => {
@@ -2190,28 +2486,70 @@ impl MountController {
     }
 
     fn finish_goto_tracking(&mut self, ui_state: MountUiState, notice: Option<String>) {
-        let clear_fence = self.handle.is_physically_slewing();
+        self.finish_goto_tracking_settled(ui_state, notice, false);
+    }
+
+    fn finish_goto_tracking_settled(
+        &mut self,
+        ui_state: MountUiState,
+        notice: Option<String>,
+        record_stop: bool,
+    ) {
+        let clear_fence = record_stop || self.handle.is_physically_slewing();
         match self.ensure_tracking() {
             Ok(StartTrackingOutcome::Started) => {
-                self.finish_goto_idle(clear_fence, false, ui_state, notice);
+                self.finish_goto_idle(clear_fence, record_stop, ui_state, notice);
             }
             Ok(StartTrackingOutcome::Refused) => {
+                self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
                 self.finish_goto_idle(
                     clear_fence,
-                    false,
+                    record_stop,
                     fallback,
                     Some("Mount refused to start tracking".to_string()),
                 );
             }
             Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+                self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
-                self.finish_goto_idle(clear_fence, false, fallback, Some(msg.to_string()));
+                self.finish_goto_idle(clear_fence, record_stop, fallback, Some(msg.to_string()));
             }
             Err(e) => {
+                self.clear_target_lock();
                 warn!("Start tracking after GoTo failed: {}", e);
                 self.disconnect_on_io_error();
             }
+        }
+    }
+
+    /// Aborts active driver motion and settles into sidereal tracking (when `resume_tracking && calibrated`)
+    /// or stopped idle, keeping `frame_fence` raised until Class B `wait_until_stopped()` completes.
+    fn abort_motion_and_settle(
+        &mut self,
+        resume_tracking: bool,
+        notice: Option<String>,
+        err_context: &str,
+    ) {
+        let Some(motors_moving) = self.abort_driver_motion(err_context) else {
+            return;
+        };
+        self.needs_bg_sync = true;
+        self.sync_rejected = false;
+
+        let ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
+        self.handle.set_goto_ready(ready);
+        let is_calibrated = self.driver.as_ref().is_some_and(|d| d.is_calibrated());
+        if resume_tracking && is_calibrated {
+            self.tracking_paused = false;
+            self.finish_goto_tracking_settled(MountUiState::Tracking, notice, motors_moving);
+        } else {
+            if !self.stop_class_a_tracking_if_needed() {
+                return;
+            }
+            self.tracking_paused = true;
+            let idle_state = self.ready_idle_ui_state();
+            self.finish_goto_idle(true, motors_moving, idle_state, notice);
         }
     }
 
@@ -2252,6 +2590,7 @@ impl MountController {
                 true
             }
             Ok(false) => {
+                self.clear_target_lock();
                 self.finish_goto_idle(
                     true,
                     aborted_prior_motion,
@@ -2276,8 +2615,26 @@ impl MountController {
         }
     }
 
+    fn current_idle_ui_state(&self) -> MountUiState {
+        let goto_ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
+        self.last_status.map_or_else(
+            || self.ready_idle_ui_state(),
+            |s| s.effective_ui_state(goto_ready),
+        )
+    }
+
+    fn is_near_axis_pole(&self, is_alt_az: bool, ra_jnow: f64, dec_jnow: f64) -> bool {
+        if is_alt_az {
+            self.alt_az_now(ra_jnow, dec_jnow)
+                .is_some_and(|(alt, _)| alt > POLE_SINGULARITY_SKIP_DEG)
+        } else {
+            dec_jnow.abs() > POLE_SINGULARITY_SKIP_DEG
+        }
+    }
+
     fn handle_external_slew_interrupt(&mut self, reason: &str) {
         info!("{}", reason);
+        self.clear_target_lock();
         self.hc_slewing = true;
         self.handle.goto_active.store(false, Ordering::Release);
         self.handle.mark_slew_started();
@@ -2310,7 +2667,13 @@ impl MountController {
     }
 
     /// Clears `MountHandle::goto()`'s optimistic fence and resyncs wait epochs so active motion/solves aren't disrupted.
-    fn reject_goto_preserving_active_motion(&mut self, idle_state: MountUiState, notice: String) {
+    fn reject_goto_preserving_active_motion(
+        &mut self,
+        incoming_seq: u64,
+        idle_state: MountUiState,
+        notice: String,
+    ) {
+        self.preserve_active_seq(incoming_seq);
         match self.state {
             ControllerState::Calibrating { post_action, .. } => {
                 self.handle
@@ -2319,6 +2682,11 @@ impl MountController {
                 self.refresh_cal_wait_fence(None);
                 self.handle
                     .set_state_and_notice(MountUiState::Calibrating, Some(notice));
+            }
+            ControllerState::Homing { .. } => {
+                self.handle.goto_active.store(false, Ordering::Release);
+                self.handle
+                    .set_state_and_notice(MountUiState::Slewing, Some(notice));
             }
             ControllerState::Slewing {
                 fine_passes_done, ..
@@ -2356,12 +2724,14 @@ impl MountController {
     fn enter_slewing_state(
         &mut self,
         target_j2000: (f64, f64),
+        seq: u64,
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
         ui_state: MountUiState,
     ) {
         self.state = ControllerState::Slewing {
             target_j2000,
+            seq,
             fine_passes_done,
             prev_err_deg,
             started_at: Instant::now(),
@@ -2376,12 +2746,15 @@ impl MountController {
         &mut self,
         ra_j2000: f64,
         dec_j2000: f64,
+        seq: u64,
         aborted_prior_motion: bool,
         rejected_state: MountUiState,
     ) {
         let (ra_jnow, dec_jnow) = self.to_jnow(ra_j2000, dec_j2000);
         // Re-assert fence and active flags right before commanding motors so a concurrent
         // `tick()` slew-stop transition cannot clear them between `MountHandle::goto()` and here.
+        self.clear_target_lock();
+        self.last_lock_recenter_at = None;
         self.sync_rejected = false;
         self.tracking_paused = false;
         self.handle.mark_slew_started();
@@ -2395,7 +2768,13 @@ impl MountController {
                     "Mount coarse GoTo started -> J2000 ({:.4}, {:.4}) / JNow ({:.4}, {:.4})",
                     ra_j2000, dec_j2000, ra_jnow, dec_jnow
                 );
-                self.enter_slewing_state((ra_j2000, dec_j2000), 0, None, MountUiState::Slewing);
+                self.enter_slewing_state(
+                    (ra_j2000, dec_j2000),
+                    seq,
+                    0,
+                    None,
+                    MountUiState::Slewing,
+                );
             }
             Ok(false) => {
                 warn!("Mount rejected GoTo command");
@@ -2451,6 +2830,7 @@ impl MountController {
     }
 
     fn start_calibration(&mut self, post_action: CalPostAction) {
+        self.clear_target_lock();
         self.handle.clear_manual_slew_slot();
         self.tracking_paused = false;
         if self.is_actively_moving() {
@@ -2495,7 +2875,9 @@ impl MountController {
                 ControllerState::Idle | ControllerState::Disconnected => {
                     self.handle.clear_slewing(false);
                 }
-                ControllerState::Slewing { .. } | ControllerState::ManualSlewing { .. } => {
+                ControllerState::Slewing { .. }
+                | ControllerState::Homing { .. }
+                | ControllerState::ManualSlewing { .. } => {
                     unreachable!()
                 }
             }
@@ -2504,6 +2886,7 @@ impl MountController {
             ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => true,
             ControllerState::Calibrating { post_action, .. } => post_action.is_goto_active(),
             ControllerState::Idle
+            | ControllerState::Homing { .. }
             | ControllerState::ManualSlewing { .. }
             | ControllerState::Disconnected => false,
         };
@@ -2531,6 +2914,7 @@ impl MountController {
         if self.driver.as_ref().is_some_and(|d| !d.is_goto_ready()) {
             warn!("Rejected GoTo: initial plate solve required before moving Class B mount");
             self.reject_goto_preserving_active_motion(
+                cmd_seq,
                 MountUiState::NeedsCalibration,
                 "Initial plate solve required before GoTo".to_string(),
             );
@@ -2538,9 +2922,7 @@ impl MountController {
         }
 
         let (ra_jnow, dec_jnow) = self.to_jnow(ra_j2000, dec_j2000);
-        let idle_state = self
-            .last_status
-            .map_or(MountUiState::Connected, |s| s.ui_state());
+        let idle_state = self.current_idle_ui_state();
 
         if let Some((alt, _)) = self.alt_az_now(ra_jnow, dec_jnow) {
             let (min_alt, max_alt) = self.handle.slew_limits();
@@ -2550,7 +2932,7 @@ impl MountController {
                     ra_j2000, dec_j2000, alt, min_alt
                 );
                 let notice = format!("Target below horizon limit ({:.1}° < {:.1}°)", alt, min_alt);
-                self.reject_goto_preserving_active_motion(idle_state, notice);
+                self.reject_goto_preserving_active_motion(cmd_seq, idle_state, notice);
                 return;
             }
             if alt > max_alt {
@@ -2562,7 +2944,7 @@ impl MountController {
                     "Target above altitude limit ({:.1}° > {:.1}°)",
                     alt, max_alt
                 );
-                self.reject_goto_preserving_active_motion(idle_state, notice);
+                self.reject_goto_preserving_active_motion(cmd_seq, idle_state, notice);
                 return;
             }
         }
@@ -2576,12 +2958,12 @@ impl MountController {
             } = self.state
             {
                 self.handle.clear_manual_slew_slot();
-                *post_action = CalPostAction::GoTo(ra_j2000, dec_j2000);
+                *post_action = CalPostAction::GoTo(ra_j2000, dec_j2000, cmd_seq);
                 let new_deadline = Instant::now() + self.compute_solve_timeout();
                 self.refresh_cal_wait_fence(Some(new_deadline));
                 self.handle.goto_active.store(true, Ordering::Release);
             } else {
-                self.start_calibration(CalPostAction::GoTo(ra_j2000, dec_j2000));
+                self.start_calibration(CalPostAction::GoTo(ra_j2000, dec_j2000, cmd_seq));
             }
             return;
         }
@@ -2600,10 +2982,47 @@ impl MountController {
         }
 
         // Recompute post-abort/post-unpark state so a rejected GoTo never reports Slewing/Parked.
-        let rejected_state = self
-            .last_status
-            .map_or_else(|| self.ready_idle_ui_state(), |s| s.ui_state());
-        self.start_coarse_goto(ra_j2000, dec_j2000, aborted_prior_motion, rejected_state);
+        let rejected_state = self.current_idle_ui_state();
+        self.start_coarse_goto(
+            ra_j2000,
+            dec_j2000,
+            cmd_seq,
+            aborted_prior_motion,
+            rejected_state,
+        );
+    }
+
+    fn handle_clear_target(&mut self, cmd_seq: u64) {
+        if self.locked_target.is_some_and(|(_, lseq)| lseq <= cmd_seq) {
+            self.clear_target_lock();
+        }
+        if self.is_stale_command(cmd_seq) {
+            return;
+        }
+
+        match self.state {
+            ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => {
+                self.abort_motion_and_settle(
+                    true,
+                    Some("Slew aborted".to_string()),
+                    "Mount abort on clear target failed",
+                );
+            }
+            ControllerState::Calibrating { post_action, .. } if post_action.is_goto_active() => {
+                self.abort_motion_and_settle(
+                    false,
+                    Some("Calibration aborted".to_string()),
+                    "Mount calibration abort on clear target failed",
+                );
+            }
+            ControllerState::Idle
+            | ControllerState::Homing { .. }
+            | ControllerState::ManualSlewing { .. }
+            | ControllerState::Calibrating { .. }
+            | ControllerState::Disconnected => {
+                self.reconcile_fence_with_state();
+            }
+        }
     }
 
     fn advance_cal_slew_to_wait(
@@ -2693,6 +3112,7 @@ impl MountController {
         if self.driver.as_ref().is_some_and(|d| d.is_calibrated())
             || matches!(self.state, ControllerState::Calibrating { .. })
         {
+            self.preserve_active_seq(cmd_seq);
             return;
         }
         self.start_calibration(CalPostAction::TrackInPlace);
@@ -2707,10 +3127,12 @@ impl MountController {
         }
         self.reconcile_fence_with_state();
         if self.is_actively_moving() {
+            self.preserve_active_seq(cmd_seq);
             return;
         }
 
         if !enabled {
+            self.clear_target_lock();
             let Some(driver) = self.driver.as_mut() else {
                 return;
             };
@@ -2759,7 +3181,176 @@ impl MountController {
             return;
         }
 
+        if self.last_status.is_some_and(|s| s.is_tracking) {
+            self.preserve_active_seq(cmd_seq);
+        } else {
+            self.clear_target_lock();
+        }
         self.finish_goto_tracking(MountUiState::Tracking, None);
+    }
+
+    fn handle_set_zero_position(&mut self, cmd_seq: u64) {
+        if self.is_stale_command(cmd_seq) {
+            return;
+        }
+        if !self.ensure_connected_or_notify() {
+            return;
+        }
+        self.reconcile_fence_with_state();
+        let can_zero = self.driver.as_ref().is_some_and(|d| d.can_zero_position());
+        if !can_zero {
+            self.preserve_active_seq(cmd_seq);
+            let cur = self.handle.telemetry().state;
+            self.handle.set_state_and_notice(
+                cur,
+                Some("Mount does not support Set Zero Position".to_string()),
+            );
+            return;
+        }
+        if self.is_actively_moving() {
+            self.preserve_active_seq(cmd_seq);
+            let cur = self.handle.telemetry().state;
+            self.handle.set_state_and_notice(
+                cur,
+                Some("Stop slewing before setting zero position".to_string()),
+            );
+            return;
+        }
+        if self.last_status.is_some_and(|s| s.is_parked) {
+            self.preserve_active_seq(cmd_seq);
+            self.handle.set_state_and_notice(
+                MountUiState::Parked,
+                Some("Unpark mount before setting zero position".to_string()),
+            );
+            return;
+        }
+
+        self.clear_target_lock();
+        if !self.stop_class_a_tracking_if_needed() {
+            return;
+        }
+        // Pause tracking unconditionally so stationary background solves never restart tracking off Zero.
+        self.tracking_paused = true;
+        self.update_wants_solve();
+
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        match driver.set_zero_position() {
+            Ok(true) => {
+                let mut raw = match driver.poll() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!("Mount poll after Set Zero Position failed: {}", e);
+                        self.disconnect_on_io_error();
+                        return;
+                    }
+                };
+                if !raw.is_slewing && !raw.is_parked {
+                    raw.is_tracking = false;
+                    raw.at_zero = true;
+                }
+                self.last_status = Some(raw);
+                self.needs_bg_sync = true;
+                self.sync_rejected = false;
+                self.update_wants_solve();
+                self.handle.set_state_and_notice(MountUiState::AtZero, None);
+            }
+            Ok(false) => {
+                let ui_state = self.current_idle_ui_state();
+                self.handle.set_state_and_notice(
+                    ui_state,
+                    Some("Mount refused to set zero position".to_string()),
+                );
+            }
+            Err(e) => {
+                warn!("Mount Set Zero Position I/O error: {}", e);
+                self.disconnect_on_io_error();
+            }
+        }
+    }
+
+    fn handle_homing_command(&mut self, cmd_seq: u64, action: ZeroAction) {
+        if self.is_stale_command(cmd_seq) {
+            return;
+        }
+        if !self.ensure_connected_or_notify() {
+            return;
+        }
+        let supported = self.driver.as_ref().is_some_and(|d| match action {
+            ZeroAction::Goto => d.can_zero_position(),
+            ZeroAction::Search => d.can_search_zero(),
+        });
+        let idle_state = self.current_idle_ui_state();
+        if !supported {
+            self.reject_goto_preserving_active_motion(
+                cmd_seq,
+                idle_state,
+                format!("Mount does not support {}", action.label()),
+            );
+            return;
+        }
+
+        self.clear_target_lock();
+        self.handle.clear_manual_slew_slot();
+        let aborted_active = self.is_actively_moving();
+        let mut aborted_prior_motion = false;
+        if aborted_active {
+            let Some(was_slewing) =
+                self.abort_driver_motion("Abort before zero-position slew failed")
+            else {
+                return;
+            };
+            aborted_prior_motion = was_slewing;
+        }
+        if !self.unpark_if_needed(aborted_prior_motion) {
+            return;
+        }
+
+        self.handle.mark_slew_started();
+        self.handle.goto_active.store(false, Ordering::Release);
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        let res = match action {
+            ZeroAction::Goto => driver.goto_zero_position(),
+            ZeroAction::Search => driver.search_zero_position(),
+        };
+        match res {
+            Ok(true) => {
+                info!("Mount {} started", action.label());
+                self.tracking_paused = true;
+                self.state = ControllerState::Homing {
+                    started_at: Instant::now(),
+                    slew_seen: false,
+                    stop_confirm_polls: 0,
+                    action,
+                };
+                self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
+                self.update_wants_solve();
+                self.handle
+                    .set_state_and_notice(MountUiState::Slewing, None);
+            }
+            Ok(false) => {
+                if aborted_active {
+                    if !self.stop_class_a_tracking_if_needed() {
+                        return;
+                    }
+                    self.tracking_paused = true;
+                }
+                let fallback = self.current_idle_ui_state();
+                self.finish_goto_idle(
+                    true,
+                    aborted_prior_motion,
+                    fallback,
+                    Some(format!("Mount refused {}", action.label())),
+                );
+            }
+            Err(e) => {
+                warn!("Mount zero-position slew I/O error: {}", e);
+                self.disconnect_on_io_error();
+            }
+        }
     }
 
     fn handle_calibration_solve(&mut self, ra_j2000: f64, dec_j2000: f64, solve_epoch: u64) {
@@ -2795,9 +3386,11 @@ impl MountController {
                     }
                 }
                 let next_action = match post_action {
-                    CalPostAction::ReturnToInitialAndTrack => {
-                        CalPostAction::GoTo(ra_j2000, dec_j2000)
-                    }
+                    CalPostAction::ReturnToInitialAndTrack => CalPostAction::GoTo(
+                        ra_j2000,
+                        dec_j2000,
+                        self.handle.cmd_seq.load(Ordering::Acquire),
+                    ),
                     other => other,
                 };
                 self.handle
@@ -2909,8 +3502,14 @@ impl MountController {
                     self.handle.set_goto_ready(driver.is_goto_ready());
                     self.needs_bg_sync = false;
                     match post_action {
-                        CalPostAction::GoTo(tgt_ra, tgt_dec) => {
-                            self.start_coarse_goto(tgt_ra, tgt_dec, false, MountUiState::Tracking);
+                        CalPostAction::GoTo(tgt_ra, tgt_dec, seq) => {
+                            self.start_coarse_goto(
+                                tgt_ra,
+                                tgt_dec,
+                                seq,
+                                false,
+                                MountUiState::Tracking,
+                            );
                         }
                         CalPostAction::TrackInPlace | CalPostAction::ReturnToInitialAndTrack => {
                             self.finish_goto_tracking(MountUiState::Tracking, None);
@@ -2933,6 +3532,7 @@ impl MountController {
     }
 
     fn handle_abort(&mut self) {
+        self.clear_target_lock();
         if !self.is_actively_moving() {
             self.handle.goto_active.store(false, Ordering::Release);
             // Clear optimistic fence if a queued GoTo or manual slew was superseded before running.
@@ -2942,25 +3542,28 @@ impl MountController {
             return;
         }
 
-        let ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
-        self.handle.set_goto_ready(ready);
-        let idle_state = self.ready_idle_ui_state();
-        let notice = if matches!(self.state, ControllerState::Calibrating { .. }) {
-            "Calibration aborted"
-        } else {
-            "Slew aborted"
+        let resume_tracking = match self.state {
+            ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => true,
+            ControllerState::ManualSlewing { was_tracking, .. } => was_tracking,
+            ControllerState::Calibrating { .. }
+            | ControllerState::Homing { .. }
+            | ControllerState::Idle
+            | ControllerState::Disconnected => false,
+        };
+        let notice = match self.state {
+            ControllerState::Calibrating { .. } => Some("Calibration aborted".to_string()),
+            ControllerState::ManualSlewing { .. } => None,
+            _ => Some("Slew aborted".to_string()),
         };
 
-        let Some(motors_moving) = self.abort_driver_motion("Mount abort I/O error") else {
-            return;
-        };
-        self.finish_goto_idle(true, motors_moving, idle_state, Some(notice.to_string()));
+        self.abort_motion_and_settle(resume_tracking, notice, "Mount abort I/O error");
     }
 
     fn handle_solved(&mut self, ra_j2000: f64, dec_j2000: f64, solve_epoch: u64) {
         match self.state {
             ControllerState::WaitingPostStopSolve {
                 target_j2000,
+                seq,
                 fine_passes_done,
                 prev_err_deg,
                 epoch,
@@ -2977,6 +3580,7 @@ impl MountController {
                     ra_j2000,
                     dec_j2000,
                     target_j2000,
+                    seq,
                     fine_passes_done,
                     prev_err_deg,
                 );
@@ -2985,17 +3589,22 @@ impl MountController {
                 self.handle_calibration_solve(ra_j2000, dec_j2000, solve_epoch);
             }
             ControllerState::Idle => {
+                if solve_epoch != self.handle.slew_epoch() {
+                    return;
+                }
+                if self.is_target_lock_active() {
+                    self.handle_target_lock_solve(ra_j2000, dec_j2000);
+                    return;
+                }
                 let needs_cal = self.driver.as_ref().is_some_and(|d| !d.is_calibrated());
                 if !needs_cal && (self.tracking_paused || !self.needs_bg_sync || self.sync_rejected)
                 {
                     return;
                 }
-                if solve_epoch != self.handle.slew_epoch() {
-                    return;
-                }
                 self.handle_background_sync(ra_j2000, dec_j2000);
             }
             ControllerState::Slewing { .. }
+            | ControllerState::Homing { .. }
             | ControllerState::ManualSlewing { .. }
             | ControllerState::Disconnected => {}
         }
@@ -3040,9 +3649,13 @@ impl MountController {
         solved_ra_j2000: f64,
         solved_dec_j2000: f64,
         target_j2000: (f64, f64),
+        seq: u64,
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
     ) {
+        if self.is_stale_command(seq) {
+            return;
+        }
         let Some(is_class_b) = self.driver.as_ref().map(|d| d.requires_host_tracking()) else {
             return;
         };
@@ -3089,6 +3702,11 @@ impl MountController {
                 }
             }
             self.needs_bg_sync = false;
+            if err_deg <= TARGET_LOCK_DRIFT_THRESHOLD_DEG {
+                self.arm_target_lock(target_j2000, seq);
+            } else {
+                self.clear_target_lock();
+            }
             self.finish_goto_tracking(MountUiState::Tracking, None);
             return;
         }
@@ -3097,6 +3715,29 @@ impl MountController {
             "Post-slew pass {} error {:.3}° > {:.3}°; syncing mount and issuing fine re-GoTo",
             fine_passes_done, err_deg, GOTO_CENTERING_TOLERANCE_DEG
         );
+        self.issue_fine_recenter(
+            (solved_ra_jnow, solved_dec_jnow),
+            target_j2000,
+            seq,
+            fine_passes_done,
+            err_deg,
+            false,
+        );
+    }
+
+    fn issue_fine_recenter(
+        &mut self,
+        solved_jnow: (f64, f64),
+        target_j2000: (f64, f64),
+        seq: u64,
+        fine_passes_done: u8,
+        err_deg: f64,
+        from_target_lock: bool,
+    ) {
+        let (solved_ra_jnow, solved_dec_jnow) = solved_jnow;
+        let Some(is_class_b) = self.driver.as_ref().map(|d| d.requires_host_tracking()) else {
+            return;
+        };
 
         // Class A mounts require tracking active before accepting `:CM#`; Class B mounts update
         // their internal sky model directly without moving motors.
@@ -3137,7 +3778,10 @@ impl MountController {
                     self.needs_bg_sync = false;
                 }
                 Ok(Err(offset_deg)) => {
-                    self.sync_rejected = true;
+                    // On Class B Target Lock outlier rejection, do not poison future background syncs.
+                    if !(from_target_lock && is_class_b) {
+                        self.sync_rejected = true;
+                    }
                     if is_class_b || offset_deg > CLASS_A_MAX_OFFSET_CENTER_DEG {
                         warn!(
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
@@ -3209,11 +3853,16 @@ impl MountController {
             (target_ra_jnow, target_dec_jnow)
         };
 
-        // Bail out if an abort arrived during any blocking tracking/sync/poll RTT above.
-        if self.handle.abort_flag.load(Ordering::Acquire) {
-            return;
+        // Atomically verify `seq` has not been superseded while blocking on sync/poll I/O;
+        // if stale, return without reconciling so a newly queued command keeps its fence.
+        {
+            let _slot = self.handle.manual_slew.lock().unwrap();
+            if self.is_stale_command(seq) {
+                return;
+            }
+            self.handle.goto_active.store(true, Ordering::Release);
+            self.handle.mark_slew_started();
         }
-        self.handle.mark_slew_started();
         let Some(driver) = self.driver.as_mut() else {
             return;
         };
@@ -3221,6 +3870,7 @@ impl MountController {
             Ok(true) => {
                 self.enter_slewing_state(
                     target_j2000,
+                    seq,
                     fine_passes_done + 1,
                     Some(err_deg),
                     MountUiState::Centering,
@@ -3238,6 +3888,109 @@ impl MountController {
                 self.disconnect_on_io_error();
             }
         }
+    }
+
+    fn handle_target_lock_solve(&mut self, solved_ra_j2000: f64, solved_dec_j2000: f64) {
+        let Some((target, seq)) = self.locked_target else {
+            return;
+        };
+        if self.is_stale_command(seq) || !self.is_target_lock_active() {
+            return;
+        }
+        if !self
+            .last_status
+            .is_some_and(|s| s.is_actively_tracking_sky())
+        {
+            return;
+        }
+
+        let err_deg = angular_separation_deg(solved_ra_j2000, solved_dec_j2000, target.0, target.1);
+        if err_deg <= TARGET_LOCK_DRIFT_THRESHOLD_DEG {
+            self.lock_drift_confirmations = 0;
+            self.lock_jump_confirmations = 0;
+            return;
+        }
+
+        if err_deg > TARGET_LOCK_MAX_DRIFT_DEG {
+            self.lock_drift_confirmations = 0;
+            self.lock_jump_confirmations = self.lock_jump_confirmations.saturating_add(1);
+            if self.lock_jump_confirmations >= TARGET_LOCK_CONFIRM_SOLVES {
+                warn!(
+                    "Disarming Target Lock: mount jumped {:.2}° off target (> {:.1}°); syncing and continuing tracking",
+                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
+                );
+                self.needs_bg_sync = true;
+                self.sync_rejected = false;
+                self.clear_target_lock();
+                self.handle_background_sync(solved_ra_j2000, solved_dec_j2000);
+            }
+            return;
+        }
+
+        self.lock_jump_confirmations = 0;
+        self.lock_drift_confirmations = self.lock_drift_confirmations.saturating_add(1);
+        if self.lock_drift_confirmations < TARGET_LOCK_CONFIRM_SOLVES {
+            return;
+        }
+
+        let (target_ra_jnow, target_dec_jnow) = self.to_jnow(target.0, target.1);
+        let (solved_ra_jnow, solved_dec_jnow) = self.to_jnow(solved_ra_j2000, solved_dec_j2000);
+
+        if let Some((alt, _)) = self.alt_az_now(target_ra_jnow, target_dec_jnow) {
+            let (min_alt, max_alt) = self.handle.slew_limits();
+            if alt < min_alt || alt > max_alt {
+                info!(
+                    "Disarming Target Lock: target altitude {:.1}° outside limits ({:.1}°–{:.1}°)",
+                    alt, min_alt, max_alt
+                );
+                self.clear_target_lock();
+                return;
+            }
+        }
+
+        let Some(is_alt_az) = self.driver.as_ref().map(|d| d.is_alt_az()) else {
+            return;
+        };
+        if self.is_near_axis_pole(is_alt_az, solved_ra_jnow, solved_dec_jnow)
+            || self.is_near_axis_pole(is_alt_az, target_ra_jnow, target_dec_jnow)
+        {
+            return;
+        }
+
+        if self
+            .last_lock_recenter_at
+            .is_some_and(|t| t.elapsed() < self.timings.target_lock_cooldown)
+        {
+            return;
+        }
+
+        // Overlap `goto_active = true` before clearing `target_lock_armed` so `abort_if_active()`
+        // never observes a gap across blocking sync I/O.
+        {
+            let _slot = self.handle.manual_slew.lock().unwrap();
+            if self.is_stale_command(seq) {
+                return;
+            }
+            self.handle.goto_active.store(true, Ordering::Release);
+            self.handle
+                .target_lock_armed
+                .store(false, Ordering::Release);
+        }
+        self.clear_target_lock();
+        self.last_lock_recenter_at = Some(Instant::now());
+
+        info!(
+            "Target Lock drift {:.3}° > {:.3}°; syncing and issuing fine recenter",
+            err_deg, TARGET_LOCK_DRIFT_THRESHOLD_DEG
+        );
+        self.issue_fine_recenter(
+            (solved_ra_jnow, solved_dec_jnow),
+            target,
+            seq,
+            0,
+            err_deg,
+            true,
+        );
     }
 
     fn handle_background_sync(&mut self, solved_ra_j2000: f64, solved_dec_j2000: f64) {
@@ -3322,13 +4075,7 @@ impl MountController {
         }
 
         // Silent exact-axis-pole singularity guard (no user-facing banner).
-        if is_alt_az {
-            if let Some((alt, _)) = self.alt_az_now(solved_ra_jnow, solved_dec_jnow) {
-                if alt > POLE_SINGULARITY_SKIP_DEG {
-                    return;
-                }
-            }
-        } else if solved_dec_jnow.abs() > POLE_SINGULARITY_SKIP_DEG {
+        if self.is_near_axis_pole(is_alt_az, solved_ra_jnow, solved_dec_jnow) {
             return;
         }
 
@@ -3414,10 +4161,13 @@ impl MountController {
             } => true,
             ControllerState::Idle => {
                 let needs_cal = self.driver.as_ref().is_some_and(|d| !d.is_calibrated());
-                needs_cal || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
+                needs_cal
+                    || self.is_target_lock_active()
+                    || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
             }
             ControllerState::Disconnected
             | ControllerState::Slewing { .. }
+            | ControllerState::Homing { .. }
             | ControllerState::ManualSlewing { .. }
             | ControllerState::Calibrating {
                 step: CalStep::SlewAx1 { .. } | CalStep::SlewAx2 { .. },
@@ -3478,6 +4228,7 @@ impl MountController {
                 let aborted_active_motion = matches!(
                     self.state,
                     ControllerState::Slewing { .. }
+                        | ControllerState::Homing { .. }
                         | ControllerState::Calibrating { .. }
                         | ControllerState::ManualSlewing { .. }
                 ) || (needs_track_halt
@@ -3504,7 +4255,7 @@ impl MountController {
         self.site_synced = false;
         self.last_passive_sample = None;
         self.state = ControllerState::Disconnected;
-        self.update_wants_solve();
+        self.clear_target_lock();
         self.handle.connected.store(false, Ordering::Release);
         self.handle.clear_manual_slew_slot();
         self.handle.goto_active.store(false, Ordering::Release);
@@ -3517,7 +4268,7 @@ impl MountController {
             DisconnectMode::Suspend => {
                 self.suspended = true;
                 self.next_reconnect_at = None;
-                self.handle.set_connected_model(None, false);
+                self.handle.set_connected_model(None, false, false, false);
                 if self.config.is_some() {
                     self.handle.set_state_and_notice(
                         MountUiState::Reconnecting,
@@ -3527,7 +4278,7 @@ impl MountController {
                 self.handle.mark_suspended_current();
             }
             DisconnectMode::Teardown | DisconnectMode::Reconnect => {
-                self.handle.set_goto_ready(false);
+                self.handle.set_connected_model(None, false, false, false);
                 self.next_reconnect_at = None;
             }
         }
@@ -3541,7 +4292,7 @@ impl MountController {
             .min(RECONNECT_BACKOFF_MAX.max(base));
         self.reconnect_failures = self.reconnect_failures.saturating_add(1);
         self.next_reconnect_at = Some(Instant::now() + delay);
-        self.handle.set_connected_model(None, false);
+        self.handle.set_connected_model(None, false, false, false);
         self.handle
             .set_state_and_notice(MountUiState::Reconnecting, Some(notice));
     }
@@ -3565,6 +4316,10 @@ mod tests {
         goto_accepts: bool,
         sync_accepts: bool,
         sync_reject_offset: f64,
+        can_zero_position: bool,
+        can_search_zero: bool,
+        zero_accepts: bool,
+        homing_finishes_at_zero: bool,
         slew_polls_remaining: usize,
         poll_calls: usize,
         goto_calls: Vec<(f64, f64)>,
@@ -3572,8 +4327,12 @@ mod tests {
         abort_calls: usize,
         unpark_calls: usize,
         start_tracking_calls: usize,
+        start_tracking_delay: Duration,
         stop_tracking_calls: usize,
         site_sync_calls: usize,
+        set_zero_calls: usize,
+        goto_zero_calls: usize,
+        search_zero_calls: usize,
         manual_slew_calls: Vec<(i8, i8, u8)>,
     }
 
@@ -3594,6 +4353,10 @@ mod tests {
                 goto_accepts: true,
                 sync_accepts: true,
                 sync_reject_offset: 0.0,
+                can_zero_position: true,
+                can_search_zero: true,
+                zero_accepts: true,
+                homing_finishes_at_zero: true,
                 slew_polls_remaining: 0,
                 poll_calls: 0,
                 goto_calls: Vec::new(),
@@ -3601,8 +4364,12 @@ mod tests {
                 abort_calls: 0,
                 unpark_calls: 0,
                 start_tracking_calls: 0,
+                start_tracking_delay: Duration::ZERO,
                 stop_tracking_calls: 0,
                 site_sync_calls: 0,
+                set_zero_calls: 0,
+                goto_zero_calls: 0,
+                search_zero_calls: 0,
                 manual_slew_calls: Vec::new(),
             }))
         }
@@ -3621,6 +4388,49 @@ mod tests {
             self.shared.lock().unwrap().is_alt_az
         }
 
+        fn can_zero_position(&self) -> bool {
+            self.shared.lock().unwrap().can_zero_position
+        }
+
+        fn can_search_zero(&self) -> bool {
+            self.shared.lock().unwrap().can_search_zero
+        }
+
+        fn set_zero_position(&mut self) -> IoResult<bool> {
+            let mut st = self.shared.lock().unwrap();
+            st.set_zero_calls += 1;
+            if !st.zero_accepts {
+                return Ok(false);
+            }
+            st.status.is_tracking = false;
+            st.status.at_zero = true;
+            Ok(true)
+        }
+
+        fn goto_zero_position(&mut self) -> IoResult<bool> {
+            let mut st = self.shared.lock().unwrap();
+            st.goto_zero_calls += 1;
+            if !st.zero_accepts {
+                return Ok(false);
+            }
+            st.status.is_tracking = false;
+            st.status.at_zero = st.slew_polls_remaining == 0 && st.homing_finishes_at_zero;
+            st.status.is_slewing = st.slew_polls_remaining > 0;
+            Ok(true)
+        }
+
+        fn search_zero_position(&mut self) -> IoResult<bool> {
+            let mut st = self.shared.lock().unwrap();
+            st.search_zero_calls += 1;
+            if !st.zero_accepts {
+                return Ok(false);
+            }
+            st.status.is_tracking = false;
+            st.status.at_zero = st.slew_polls_remaining == 0 && st.homing_finishes_at_zero;
+            st.status.is_slewing = st.slew_polls_remaining > 0;
+            Ok(true)
+        }
+
         fn poll(&mut self) -> IoResult<MountRawStatus> {
             let mut st = self.shared.lock().unwrap();
             st.poll_calls += 1;
@@ -3628,6 +4438,9 @@ mod tests {
                 st.slew_polls_remaining -= 1;
                 st.status.is_slewing = true;
             } else {
+                if st.status.is_slewing && !st.status.is_tracking && st.homing_finishes_at_zero {
+                    st.status.at_zero = true;
+                }
                 st.status.is_slewing = false;
             }
             Ok(st.status)
@@ -3658,9 +4471,15 @@ mod tests {
         }
 
         fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome> {
-            let mut st = self.shared.lock().unwrap();
-            st.start_tracking_calls += 1;
-            st.status.is_tracking = true;
+            let delay = {
+                let mut st = self.shared.lock().unwrap();
+                st.start_tracking_calls += 1;
+                st.start_tracking_delay
+            };
+            if !delay.is_zero() {
+                sleep(delay);
+            }
+            self.shared.lock().unwrap().status.is_tracking = true;
             Ok(StartTrackingOutcome::Started)
         }
 
@@ -3730,6 +4549,8 @@ mod tests {
             poll_interval_idle: Duration::from_millis(15),
             coarse_start_grace: Duration::from_millis(10),
             fine_start_grace: Duration::from_millis(0),
+            homing_start_grace: Duration::from_millis(25),
+            target_lock_cooldown: Duration::from_millis(40),
             reconnect_backoff: Duration::from_millis(20),
             min_solve_timeout: Duration::from_millis(80),
             max_solve_timeout: Duration::from_millis(120),
@@ -4662,8 +5483,8 @@ mod tests {
         assert!(tm.handle.slew_epoch() > epoch_before);
 
         // Renewing the same hold past deadman (120ms) keeps slewing with ZERO extra wire calls!
-        for _ in 0..3 {
-            sleep(Duration::from_millis(60));
+        for _ in 0..5 {
+            sleep(Duration::from_millis(35));
             tm.handle.manual_slew(1, 0, 5);
         }
         assert_eq!(tm.handle.telemetry().state, MountUiState::Slewing);
@@ -4716,7 +5537,7 @@ mod tests {
         assert_eq!(mock.lock().unwrap().start_tracking_calls, 0);
         assert_eq!(tm.handle.telemetry().state, MountUiState::Connected);
 
-        // 3) Manual slew interrupting an active GoTo aborts the GoTo and ends stopped.
+        // 3) Manual slew interrupting an active GoTo aborts the GoTo and maintains sidereal tracking.
         {
             let mut st = mock.lock().unwrap();
             st.slew_polls_remaining = 50;
@@ -4736,12 +5557,12 @@ mod tests {
         tm.handle.stop_manual_slew();
         wait_until(
             || {
-                tm.handle.telemetry().state == MountUiState::Connected
+                tm.handle.telemetry().state == MountUiState::Tracking
                     && !tm.handle.is_physically_slewing()
             },
             Duration::from_secs(2),
         );
-        assert_eq!(mock.lock().unwrap().start_tracking_calls, 0);
+        assert!(mock.lock().unwrap().start_tracking_calls >= 1);
         tm.stop();
 
         // 4) Class B with ZERO plate solves (uncalibrated strain-wave mount pointing at a tree):
@@ -5446,6 +6267,465 @@ mod tests {
         assert!(
             t_resume.elapsed() < Duration::from_millis(120),
             "Resume should reconnect immediately without waiting for backed-off timer"
+        );
+
+        tm.stop();
+    }
+
+    #[test]
+    fn test_target_lock_drift_confirmations_cooldown_toggle_and_tracking_preservation() {
+        let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
+        let tm = start_mock_controller(mock.clone(), fast_timings());
+        let handle = &tm.handle;
+
+        // 1) Initial GoTo converges within 1' -> Target Lock arms and keeps wants_solve == true.
+        handle.goto(100.0, 20.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Centering,
+            Duration::from_secs(2),
+        );
+        handle.on_solved(100.0, 20.0, handle.slew_epoch());
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        assert!(handle.wants_solve.load(Ordering::Acquire));
+        assert!(handle.target_lock_armed.load(Ordering::Acquire));
+        let gotos_after_initial = mock.lock().unwrap().goto_calls.len();
+
+        // Wait past fast cooldown (40 ms).
+        sleep(Duration::from_millis(60));
+
+        // 2) Drift <= 3.0' is ignored; 2 solves > 3.0' are not enough (needs 3).
+        let ep = handle.slew_epoch();
+        handle.on_solved(100.04, 20.0, ep); // 2.4' <= 3.0'
+        handle.on_solved(100.12, 20.0, ep); // 7.2' (confirm 1/3)
+        handle.on_solved(100.12, 20.0, ep); // 7.2' (confirm 2/3)
+        sleep(Duration::from_millis(40));
+        assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_initial);
+
+        // 3) 3rd solve > 3.0' triggers fine recenter bump and re-arms on convergence.
+        handle.on_solved(100.12, 20.0, ep);
+        wait_until(
+            || {
+                mock.lock().unwrap().goto_calls.len() > gotos_after_initial
+                    && handle.telemetry().state == MountUiState::Centering
+                    && handle.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        handle.on_solved(100.0, 20.0, handle.slew_epoch());
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        assert!(handle.target_lock_armed.load(Ordering::Acquire));
+        let gotos_after_recenter = mock.lock().unwrap().goto_calls.len();
+
+        // 4) Live toggle keep_target_centered OFF -> disarms lock (keeps tracking); ON -> re-arms!
+        let mut cfg_off = MountConfig::ioptron("127.0.0.1", 8899);
+        cfg_off.keep_target_centered = false;
+        handle.configure(Some(cfg_off));
+        wait_until(
+            || !handle.target_lock_armed.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+        assert_eq!(handle.telemetry().state, MountUiState::Tracking);
+
+        handle.configure(Some(MountConfig::ioptron("127.0.0.1", 8899)));
+        wait_until(
+            || handle.target_lock_armed.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+
+        // 5) 3 consecutive > 2.0° solves (manual clutch push) disarm Target Lock without slewing,
+        //    syncing in background while keeping sidereal tracking.
+        sleep(Duration::from_millis(60));
+        let syncs_before_jump = mock.lock().unwrap().sync_calls.len();
+        let ep2 = handle.slew_epoch();
+        for _ in 0..3 {
+            handle.on_solved(105.0, 20.0, ep2);
+        }
+        wait_until(
+            || !handle.target_lock_armed.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+        wait_until(
+            || mock.lock().unwrap().sync_calls.len() > syncs_before_jump,
+            Duration::from_secs(2),
+        );
+        assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_recenter);
+        assert_eq!(handle.telemetry().state, MountUiState::Tracking);
+
+        // 6) Clear target during active GoTo slew aborts the slew AND maintains sidereal tracking.
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 50;
+            st.abort_calls = 0;
+        }
+        handle.goto(110.0, 25.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing && handle.is_goto_active(),
+            Duration::from_secs(2),
+        );
+        handle.clear_target();
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && !handle.is_goto_active()
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
+        );
+        assert!(mock.lock().unwrap().abort_calls >= 1);
+        assert!(!handle.target_lock_armed.load(Ordering::Acquire));
+
+        // 7) Abort during active GoTo slew also maintains sidereal tracking and disarms Target Lock.
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 50;
+            st.abort_calls = 0;
+        }
+        handle.goto(115.0, 30.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            Duration::from_secs(2),
+        );
+        handle.abort();
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && !handle.is_goto_active()
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
+        );
+        assert!(mock.lock().unwrap().abort_calls >= 1);
+        assert!(!handle.target_lock_armed.load(Ordering::Acquire));
+
+        // 8) TargetPixelChanged disarms Target Lock without moving motors.
+        handle.goto(120.0, 20.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Centering,
+            Duration::from_secs(2),
+        );
+        handle.on_solved(120.0, 20.0, handle.slew_epoch());
+        wait_until(
+            || handle.target_lock_armed.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+        handle.notify_target_pixel_changed();
+        wait_until(
+            || !handle.target_lock_armed.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+        assert_eq!(handle.telemetry().state, MountUiState::Tracking);
+
+        tm.stop();
+    }
+
+    #[test]
+    fn test_target_lock_stall_no_loop_and_syncless_fallback() {
+        // 1) Stalled GoTo finishing > 3.0' must NOT arm Target Lock (prevents 20s infinite loop).
+        let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
+        let tm = start_mock_controller(mock.clone(), fast_timings());
+        let handle = &tm.handle;
+        handle.goto(100.0, 20.0);
+        for _ in 0..=MAX_CENTERING_PASSES {
+            wait_until(
+                || {
+                    handle.telemetry().state == MountUiState::Tracking
+                        || (handle.telemetry().state == MountUiState::Centering
+                            && handle.wants_solve.load(Ordering::Acquire))
+                },
+                Duration::from_secs(2),
+            );
+            if handle.telemetry().state == MountUiState::Tracking {
+                break;
+            }
+            let prev_gotos = mock.lock().unwrap().goto_calls.len();
+            handle.on_solved(100.1, 20.0, handle.slew_epoch()); // 6' stuck error
+            wait_until(
+                || {
+                    handle.telemetry().state == MountUiState::Tracking
+                        || mock.lock().unwrap().goto_calls.len() > prev_gotos
+                },
+                Duration::from_secs(2),
+            );
+            if handle.telemetry().state == MountUiState::Tracking {
+                break;
+            }
+        }
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        assert!(!handle.target_lock_armed.load(Ordering::Acquire));
+        tm.stop();
+
+        // 2) Syncless Class A offset fallback works during Target Lock even when sync_rejected == true.
+        let mock2 = MockMountState::idle_tracking(true, 100.0, 20.0);
+        {
+            let mut st = mock2.lock().unwrap();
+            st.sync_accepts = false;
+            st.sync_reject_offset = 0.5;
+        }
+        let tm2 = start_mock_controller(mock2.clone(), fast_timings());
+        let h2 = &tm2.handle;
+        h2.goto(100.0, 20.0);
+        wait_until(
+            || {
+                h2.telemetry().state == MountUiState::Centering
+                    && h2.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        // Pass 0 off by 0.2° triggers sync rejection + syncless offset fine GoTo.
+        h2.on_solved(100.2, 20.0, h2.slew_epoch());
+        wait_until(
+            || {
+                mock2.lock().unwrap().goto_calls.len() >= 2
+                    && h2.telemetry().state == MountUiState::Centering
+                    && h2.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        // Converge -> Target Lock arms despite sync_rejected == true.
+        h2.on_solved(100.0, 20.0, h2.slew_epoch());
+        wait_until(
+            || h2.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        assert!(h2.target_lock_armed.load(Ordering::Acquire));
+        let gotos_before = mock2.lock().unwrap().goto_calls.len();
+
+        sleep(Duration::from_millis(60));
+        let ep = h2.slew_epoch();
+        for _ in 0..3 {
+            h2.on_solved(100.12, 20.0, ep);
+        }
+        wait_until(
+            || mock2.lock().unwrap().goto_calls.len() > gotos_before,
+            Duration::from_secs(2),
+        );
+        tm2.stop();
+    }
+
+    #[test]
+    fn test_zero_position_set_goto_search_and_homing_abort() {
+        let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
+        let tm = start_mock_controller(mock.clone(), fast_timings());
+        let handle = &tm.handle;
+
+        // Capabilities published in telemetry.
+        let tel = handle.telemetry();
+        assert!(tel.can_zero_position);
+        assert!(tel.can_search_zero);
+
+        // 1) Set Zero Position stops tracking, pauses tracking unconditionally, and settles at AtZero with notice=None.
+        handle.set_zero_position();
+        wait_until(
+            || handle.telemetry().state == MountUiState::AtZero,
+            Duration::from_secs(2),
+        );
+        assert_eq!(handle.telemetry().notice, None);
+        assert_eq!(mock.lock().unwrap().set_zero_calls, 1);
+        assert!(mock.lock().unwrap().stop_tracking_calls >= 1);
+
+        // 2) Search Zero Position started while already AtZero slews and finishes cleanly at AtZero (goto_active=false).
+        mock.lock().unwrap().slew_polls_remaining = 4;
+        handle.search_zero_position();
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            Duration::from_secs(2),
+        );
+        assert!(!handle.is_goto_active());
+        // Clearing celestial target while Homing must NOT abort Homing.
+        handle.clear_target();
+        wait_until(
+            || handle.telemetry().state == MountUiState::AtZero && !handle.is_physically_slewing(),
+            Duration::from_secs(2),
+        );
+        assert_eq!(handle.telemetry().notice, None);
+        assert_eq!(mock.lock().unwrap().search_zero_calls, 1);
+        assert_eq!(mock.lock().unwrap().abort_calls, 0);
+
+        // 3) Go to Zero Position aborted mid-slew leaves motors stopped (tracking_paused=true, no tracking).
+        {
+            let mut st = mock.lock().unwrap();
+            st.status.at_zero = false;
+            st.homing_finishes_at_zero = false;
+            st.slew_polls_remaining = 50;
+            st.start_tracking_calls = 0;
+            st.stop_tracking_calls = 0;
+        }
+        handle.goto_zero_position();
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            Duration::from_secs(2),
+        );
+        handle.abort();
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Connected
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
+        );
+        assert_eq!(mock.lock().unwrap().start_tracking_calls, 0);
+        assert!(mock.lock().unwrap().stop_tracking_calls >= 1);
+
+        // 4) Parked mount refuses Set Zero Position with clear notice.
+        mock.lock().unwrap().status.is_parked = true;
+        wait_until(
+            || handle.telemetry().state == MountUiState::Parked,
+            Duration::from_secs(2),
+        );
+        handle.set_zero_position();
+        wait_until(
+            || {
+                handle
+                    .telemetry()
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Unpark"))
+            },
+            Duration::from_secs(2),
+        );
+
+        // 5) Sensorless mount rejects Search Zero Position while preserving telemetry capabilities.
+        mock.lock().unwrap().status.is_parked = false;
+        mock.lock().unwrap().can_search_zero = false;
+        wait_until(
+            || handle.telemetry().state != MountUiState::Parked,
+            Duration::from_secs(2),
+        );
+        let search_before = mock.lock().unwrap().search_zero_calls;
+        handle.search_zero_position();
+        wait_until(
+            || {
+                handle
+                    .telemetry()
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("does not support Search Zero Position"))
+            },
+            Duration::from_secs(2),
+        );
+        assert_eq!(mock.lock().unwrap().search_zero_calls, search_before);
+
+        tm.stop();
+    }
+
+    #[test]
+    fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fence() {
+        let mock = MockMountState::idle_tracking(false, 100.0, 20.0);
+        let tm = start_mock_controller(mock.clone(), fast_timings());
+        let handle = &tm.handle;
+
+        // Arm Target Lock via converged GoTo.
+        handle.goto(100.0, 20.0);
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Centering
+                    && handle.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        handle.on_solved(100.0, 20.0, handle.slew_epoch());
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && handle.target_lock_armed.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+
+        // 1) Idempotent set_tracking(true) while already tracking must preserve Target Lock seq.
+        handle.set_tracking(true);
+        sleep(Duration::from_millis(80));
+        assert!(handle.target_lock_armed.load(Ordering::Acquire));
+        let gotos_before = mock.lock().unwrap().goto_calls.len();
+        let ep1 = handle.slew_epoch();
+        for _ in 0..3 {
+            handle.on_solved(100.12, 20.0, ep1);
+        }
+        wait_until(
+            || mock.lock().unwrap().goto_calls.len() > gotos_before,
+            Duration::from_secs(2),
+        );
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Centering
+                    && handle.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        handle.on_solved(100.0, 20.0, handle.slew_epoch());
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && handle.target_lock_armed.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+
+        // 2) Instant tap-and-release manual_slew + stop_manual_slew (before controller observes
+        //    goal.is_active()) must preserve Target Lock seq rather than orphaning it.
+        handle.manual_slew(1, 0, 5);
+        handle.stop_manual_slew();
+        sleep(Duration::from_millis(80));
+        // If controller never ran ManualSlewing, Target Lock must remain armed and responsive.
+        if mock.lock().unwrap().manual_slew_calls.is_empty() {
+            assert!(handle.target_lock_armed.load(Ordering::Acquire));
+            let gotos_before_tap = mock.lock().unwrap().goto_calls.len();
+            let ep2 = handle.slew_epoch();
+            for _ in 0..3 {
+                handle.on_solved(100.12, 20.0, ep2);
+            }
+            wait_until(
+                || mock.lock().unwrap().goto_calls.len() > gotos_before_tap,
+                Duration::from_secs(2),
+            );
+            wait_until(
+                || {
+                    handle.telemetry().state == MountUiState::Centering
+                        && handle.wants_solve.load(Ordering::Acquire)
+                },
+                Duration::from_secs(2),
+            );
+            handle.on_solved(100.0, 20.0, handle.slew_epoch());
+            wait_until(
+                || handle.telemetry().state == MountUiState::Tracking,
+                Duration::from_secs(2),
+            );
+        }
+
+        // 3) Aborting an active slew must keep `frame_fence` (physically_slewing) raised while
+        //    `start_tracking()` settles deceleration (e.g. Class B `wait_until_stopped()`).
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 50;
+            st.start_tracking_calls = 0;
+            st.start_tracking_delay = Duration::from_millis(120);
+        }
+        handle.goto(110.0, 25.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            Duration::from_secs(2),
+        );
+        handle.abort();
+        wait_until(
+            || mock.lock().unwrap().start_tracking_calls >= 1,
+            Duration::from_secs(2),
+        );
+        assert!(handle.is_physically_slewing());
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
         );
 
         tm.stop();

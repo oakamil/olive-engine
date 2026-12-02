@@ -63,6 +63,7 @@ pub(super) struct CelestronAuxMount {
     unwrappers: [AxisUnwrapper; 2],
     last_rates: [Option<i32>; 2],
     manual_state: [(i8, u8); 2],
+    needs_stop_settle: bool,
 }
 
 impl Drop for CelestronAuxMount {
@@ -117,6 +118,7 @@ impl CelestronAuxMount {
             unwrappers: [AxisUnwrapper::new(raw1, 0), AxisUnwrapper::new(raw2, 0)],
             last_rates: [None, None],
             manual_state: [(0, 0); 2],
+            needs_stop_settle: false,
         })
     }
 
@@ -248,7 +250,7 @@ impl CelestronAuxMount {
         Ok(false)
     }
 
-    fn wait_for_manual_settle(&mut self) -> IoResult<()> {
+    fn wait_for_manual_settle(&mut self) -> IoResult<bool> {
         let mut prev = (self.read_axis_steps(0)?, self.read_axis_steps(1)?);
         for _ in 0..MANUAL_DECEL_POLL_MAX {
             if self.cancel.is_cancelled() {
@@ -257,16 +259,18 @@ impl CelestronAuxMount {
             sleep(MANUAL_DECEL_POLL_DELAY);
             let cur = (self.read_axis_steps(0)?, self.read_axis_steps(1)?);
             if cur == prev {
-                return Ok(());
+                self.needs_stop_settle = false;
+                return Ok(true);
             }
             prev = cur;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn halt_axis(&mut self, idx: usize) -> IoResult<()> {
         // Sending MC_MOVE_*(0) aborts both manual slews and active MC_GOTO_* slews on AUX.
         // Bound to 1 attempt so dead-Wi-Fi abort() stays <= 1.0 s across both axes.
+        self.needs_stop_settle = true;
         self.stop_manual_axis(idx, false)?;
         self.set_axis_rate_steps(idx, 0, true, false)
     }
@@ -338,7 +342,7 @@ impl RawAxisMount for CelestronAuxMount {
         let hi0 = self.manual_slew_axis(0, axis1_dir, speed)?;
         let hi1 = self.manual_slew_axis(1, axis2_dir, speed)?;
         if (hi0 || hi1) && self.manual_state == [(0, 0); 2] {
-            self.wait_for_manual_settle()?;
+            let _ = self.wait_for_manual_settle()?;
         }
         Ok(())
     }
@@ -347,6 +351,33 @@ impl RawAxisMount for CelestronAuxMount {
         let r1 = self.halt_axis(0);
         let r2 = self.halt_axis(1);
         r1.and(r2)
+    }
+
+    fn wait_until_stopped(&mut self) -> IoResult<()> {
+        let mut slewing = self.is_slewing()?;
+        if !self.needs_stop_settle && !slewing {
+            return Ok(());
+        }
+        for _ in 0..MANUAL_DECEL_POLL_MAX {
+            if !slewing {
+                break;
+            }
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            sleep(MANUAL_DECEL_POLL_DELAY);
+            slewing = self.is_slewing()?;
+        }
+        let settled = self.wait_for_manual_settle()?;
+        if !settled && slewing {
+            self.needs_stop_settle = true;
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "Celestron AUX mount still decelerating",
+            ));
+        }
+        self.needs_stop_settle = false;
+        Ok(())
     }
 }
 
@@ -761,6 +792,26 @@ mod tests {
                     .any(|(_, c)| *c == CMD_GOTO_SLOW || *c == CMD_GOTO_FAST)
             );
         }
+
+        // Stationary wait_until_stopped() takes zero-sleep fast-path (no CMD_GET_POSITION reads),
+        // while post-abort wait_until_stopped() settles via CMD_GET_POSITION.
+        log.lock().unwrap().clear();
+        m.wait_until_stopped().unwrap();
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, c)| *c == CMD_GET_POSITION)
+        );
+        m.abort().unwrap();
+        log.lock().unwrap().clear();
+        m.wait_until_stopped().unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, c)| *c == CMD_GET_POSITION)
+        );
 
         // 2) EOF fails fast (well under 1 timeout attempt).
         let eof_listener = TcpListener::bind("127.0.0.1:0").unwrap();

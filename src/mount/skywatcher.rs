@@ -58,6 +58,7 @@ pub(super) struct SkyWatcherMount {
     is_alt_az: bool,
     axes: [AxisParams; 2],
     last_high_speed_ticks: [Option<u32>; 2],
+    needs_stop_wait: [bool; 2],
 }
 
 impl SkyWatcherMount {
@@ -139,6 +140,7 @@ impl SkyWatcherMount {
             is_alt_az,
             axes: [ax1, ax2],
             last_high_speed_ticks: [None, None],
+            needs_stop_wait: [false, false],
         })
     }
 
@@ -195,6 +197,7 @@ impl SkyWatcherMount {
             self.stop_axis_and_wait(axis_num)?;
         }
         self.last_high_speed_ticks[idx] = None;
+        self.needs_stop_wait[idx] = false;
 
         let _ = self.read_axis_rad(idx)?;
         let cpr = self.axes[idx].counts_per_rev;
@@ -241,9 +244,13 @@ impl SkyWatcherMount {
             if st.running {
                 if wait_on_stop {
                     self.stop_axis_and_wait(axis_num)?;
+                    self.needs_stop_wait[idx] = false;
                 } else {
                     self.talk(axis_num, 'K', "")?;
+                    self.needs_stop_wait[idx] = true;
                 }
+            } else {
+                self.needs_stop_wait[idx] = false;
             }
             self.last_high_speed_ticks[idx] = None;
             return Ok(());
@@ -289,6 +296,32 @@ impl SkyWatcherMount {
             self.talk(axis_num, 'J', "")?;
         }
         self.last_high_speed_ticks[idx] = high_speed.then_some(t1_ticks);
+        self.needs_stop_wait[idx] = false;
+        Ok(())
+    }
+
+    fn halt_and_wait_axes(&mut self, force_halt_goto: bool) -> IoResult<()> {
+        let statuses = [self.query_status(1)?, self.query_status(2)?];
+        // Issue `:K` to both axes before waiting so Axis 2 never keeps coasting while Axis 1 stops.
+        let mut halt_res = Ok(());
+        for (idx, st) in statuses.iter().enumerate() {
+            let need_halt =
+                st.running && (force_halt_goto || (st.rate_mode && !self.needs_stop_wait[idx]));
+            if need_halt {
+                let res = self.talk((idx + 1) as u8, 'K', "").map(|_| ());
+                halt_res = halt_res.and(res);
+            }
+            if !st.running || force_halt_goto || st.rate_mode {
+                self.last_high_speed_ticks[idx] = None;
+            }
+        }
+        halt_res?;
+        for (idx, st) in statuses.iter().enumerate() {
+            if st.running {
+                self.wait_axis_stopped((idx + 1) as u8)?;
+            }
+            self.needs_stop_wait[idx] = false;
+        }
         Ok(())
     }
 }
@@ -338,28 +371,7 @@ impl RawAxisMount for SkyWatcherMount {
         let a1 = axis1_dir.clamp(-1, 1);
         let a2 = axis2_dir.clamp(-1, 1);
         if (a1 == 0 && a2 == 0) || speed == 0 {
-            // Issue `:K` to both axes before waiting so Axis 2 never keeps coasting while Axis 1 stops.
-            let s1 = self.query_status(1)?;
-            let s2 = self.query_status(2)?;
-            let r1 = if s1.running {
-                self.talk(1, 'K', "").map(|_| ())
-            } else {
-                Ok(())
-            };
-            let r2 = if s2.running {
-                self.talk(2, 'K', "").map(|_| ())
-            } else {
-                Ok(())
-            };
-            self.last_high_speed_ticks = [None, None];
-            r1.and(r2)?;
-            if s1.running {
-                self.wait_axis_stopped(1)?;
-            }
-            if s2.running {
-                self.wait_axis_stopped(2)?;
-            }
-            return Ok(());
+            return self.halt_and_wait_axes(true);
         }
 
         let idx = (speed.clamp(MANUAL_SLEW_MIN_SPEED, MANUAL_SLEW_MAX_SPEED) - 1) as usize;
@@ -375,8 +387,18 @@ impl RawAxisMount for SkyWatcherMount {
         self.last_high_speed_ticks = [None, None];
         let no_cancel = MountCancel::never();
         let r1 = talk_axis_attempts(&self.socket, 1, 'K', "", 1, &no_cancel).map(|_| ());
+        if r1.is_ok() {
+            self.needs_stop_wait[0] = true;
+        }
         let r2 = talk_axis_attempts(&self.socket, 2, 'K', "", 1, &no_cancel).map(|_| ());
+        if r2.is_ok() {
+            self.needs_stop_wait[1] = true;
+        }
         r1.and(r2)
+    }
+
+    fn wait_until_stopped(&mut self) -> IoResult<()> {
+        self.halt_and_wait_axes(false)
     }
 }
 
@@ -734,6 +756,34 @@ mod tests {
         m.manual_slew(1, -1, 9).unwrap();
         m.manual_slew(0, 0, 0).unwrap();
         m.abort().unwrap();
+        // wait_until_stopped after abort() polls :f until stopped, and stationary fast-path
+        // sends no extra :K commands.
+        m.wait_until_stopped().unwrap();
+        let k_count_after_abort = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == ":K1" || *c == ":K2")
+            .count();
+        m.wait_until_stopped().unwrap();
+        let k_count_after_stationary = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == ":K1" || *c == ":K2")
+            .count();
+        assert_eq!(k_count_after_stationary, k_count_after_abort);
+
+        // Rate-mode axis running without prior abort: wait_until_stopped must issue :K first.
+        m.set_rates_rad_per_sec(SIDEREAL_RAD_PER_SEC, 0.0).unwrap();
+        m.wait_until_stopped().unwrap();
+        let k_count_after_rate = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == ":K1" || *c == ":K2")
+            .count();
+        assert!(k_count_after_rate > k_count_after_stationary);
 
         let cmds = log.lock().unwrap();
         assert!(cmds.iter().any(|c| c == ":F1"));

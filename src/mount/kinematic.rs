@@ -91,6 +91,10 @@ pub(super) trait RawAxisMount: Send {
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()>;
     /// Halts all motion on both axes.
     fn abort(&mut self) -> IoResult<()>;
+    /// Waits (bounded) for any decelerating axes to come to rest before sampling encoders.
+    fn wait_until_stopped(&mut self) -> IoResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -532,6 +536,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
             self.raw.manual_slew(0, 0, 0)?;
             self.manual_moving = false;
         }
+        self.raw.wait_until_stopped()?;
         let (ax1, ax2) = self.raw.read_axes_rad()?;
         let now = Utc::now();
         self.pending_goto = None;
@@ -799,5 +804,79 @@ mod tests {
             .unwrap();
         let (snapped_ra, snapped_dec) = km.track_target_jnow.unwrap();
         assert!(angular_separation_deg(cur_ra, cur_dec, snapped_ra, snapped_dec) < 0.01);
+    }
+
+    struct CoastingSimMount {
+        ax1: f64,
+        ax2: f64,
+        coast_delta_rad: f64,
+        wait_calls: usize,
+        last_rates: Option<(f64, f64)>,
+    }
+
+    impl RawAxisMount for CoastingSimMount {
+        fn model_name(&self) -> &str {
+            "CoastSim"
+        }
+        fn is_alt_az(&self) -> bool {
+            false
+        }
+        fn read_axes_rad(&mut self) -> IoResult<(f64, f64)> {
+            Ok((self.ax1, self.ax2))
+        }
+        fn is_slewing(&mut self) -> IoResult<bool> {
+            Ok(self.coast_delta_rad != 0.0)
+        }
+        fn goto_axes_rad(&mut self, _ax1_rad: f64, _ax2_rad: f64) -> IoResult<()> {
+            Ok(())
+        }
+        fn set_rates_rad_per_sec(&mut self, rate1: f64, rate2: f64) -> IoResult<()> {
+            self.last_rates = Some((rate1, rate2));
+            Ok(())
+        }
+        fn manual_slew(&mut self, _a1: i8, _a2: i8, _speed: u8) -> IoResult<()> {
+            Ok(())
+        }
+        fn abort(&mut self) -> IoResult<()> {
+            Ok(())
+        }
+        fn wait_until_stopped(&mut self) -> IoResult<()> {
+            self.wait_calls += 1;
+            self.ax1 += self.coast_delta_rad;
+            self.coast_delta_rad = 0.0;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_start_tracking_waits_for_stop_settle_after_abort() {
+        let ts = Arc::new(Timescale::default());
+        let raw = CoastingSimMount {
+            ax1: 0.2,
+            ax2: 0.0,
+            coast_delta_rad: 0.0,
+            wait_calls: 0,
+            last_rates: None,
+        };
+        let mut km = KinematicMount::new(raw, ts.clone(), false);
+        let step = 5.0_f64.to_radians();
+        for (a1, a2) in [(0.2, 0.0), (0.2, step), (0.2 + step, step)] {
+            km.raw.ax1 = a1;
+            km.raw.ax2 = a2;
+            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
+            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
+        }
+
+        // Simulate coasting by 0.5° after abort; start_tracking must wait for settle before sampling.
+        km.abort().unwrap();
+        km.raw.coast_delta_rad = 0.5_f64.to_radians();
+        assert_eq!(km.start_tracking().unwrap(), StartTrackingOutcome::Started);
+        assert_eq!(km.raw.wait_calls, 1);
+        let (settled_ra, settled_dec) = km
+            .model
+            .axes_to_jnow(km.raw.ax1, km.raw.ax2, Utc::now(), &ts)
+            .unwrap();
+        let (locked_ra, locked_dec) = km.track_target_jnow.unwrap();
+        assert!(angular_separation_deg(settled_ra, settled_dec, locked_ra, locked_dec) < 0.01);
     }
 }

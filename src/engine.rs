@@ -2,6 +2,7 @@
 // See LICENSE.md in the repository root for license terms.
 
 use std::f64::consts::TAU;
+use std::mem::replace;
 use std::sync::atomic::Ordering;
 use std::{
     sync::{Arc, RwLock},
@@ -278,6 +279,13 @@ pub struct EngineStateData {
     pub mount_notice: Option<String>,
     /// `true` when the connected mount is ready to accept GoTo commands.
     pub mount_goto_ready: bool,
+    /// `true` when the connected mount supports Set Zero Position (`:SZP#`) and Go to Zero (`:MH#`).
+    pub mount_can_zero_position: bool,
+    /// `true` when the connected mount has home sensors supporting Search Zero (`:MSH#`).
+    pub mount_can_search_zero: bool,
+    /// Set by FFI when `MountHandle::clear_target()` was already dispatched synchronously for a pending clear.
+    #[serde(skip)]
+    pub mount_clear_dispatched: bool,
 }
 
 impl Default for EngineStateData {
@@ -328,6 +336,9 @@ impl Default for EngineStateData {
             mount_model: None,
             mount_notice: None,
             mount_goto_ready: false,
+            mount_can_zero_position: false,
+            mount_can_search_zero: false,
+            mount_clear_dispatched: false,
         }
     }
 }
@@ -590,6 +601,8 @@ impl Engine {
                             state.mount_model = mt.model;
                             state.mount_notice = mt.notice;
                             state.mount_goto_ready = mt.goto_ready;
+                            state.mount_can_zero_position = mt.can_zero_position;
+                            state.mount_can_search_zero = mt.can_search_zero;
                         }
                     }
                 } else if mount_was_enabled {
@@ -601,6 +614,8 @@ impl Engine {
                         state.mount_model = None;
                         state.mount_notice = None;
                         state.mount_goto_ready = false;
+                        state.mount_can_zero_position = false;
+                        state.mount_can_search_zero = false;
                     }
                 }
 
@@ -1418,9 +1433,10 @@ impl Engine {
                     st.target_ra = None;
                     st.target_dec = None;
                     st.requested_target_clear = false;
+                    let already_dispatched = replace(&mut st.mount_clear_dispatched, false);
                     if self.mount_handle.is_enabled() {
-                        if self.mount_handle.is_goto_active() {
-                            self.mount_handle.abort();
+                        if !already_dispatched {
+                            self.mount_handle.clear_target();
                         }
                         self.shared_position
                             .is_slewing
@@ -1442,6 +1458,7 @@ impl Engine {
                     st.requested_target_ra = None;
                     st.requested_target_dec = None;
                     st.requested_target_epoch = None;
+                    st.mount_clear_dispatched = false;
 
                     if self.mount_handle.is_enabled() {
                         self.mount_handle.goto(ra_j2000, dec_j2000);
@@ -1874,7 +1891,11 @@ impl Engine {
                         }
                         solved = true;
 
-                        self.mount_handle.on_solved(ra, dec, frame_slew_epoch);
+                        if self.shared_position.target_op.load(Ordering::Acquire)
+                            != Some(TargetOp::Abort)
+                        {
+                            self.mount_handle.on_solved(ra, dec, frame_slew_epoch);
+                        }
 
                         self.update_solve_stats(
                             true,
