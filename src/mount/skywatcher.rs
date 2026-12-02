@@ -15,11 +15,13 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use log::{info, trace};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount, SIDEREAL_RAD_PER_SEC};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_MAX_ATTEMPTS, MountCancel, UdpConnector, cancelled_err, invalid_data,
+    MOUNT_IO_MAX_ATTEMPTS, MountCancel, UdpConnector, bind_and_connect_udp, cancelled_err,
+    invalid_data,
 };
 
 const STOP_POLL_MAX: usize = 60;
@@ -83,22 +85,19 @@ impl SkyWatcherMount {
             if cancel.is_cancelled() {
                 return Err(cancelled_err());
             }
-            let bind_addr = if remote.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            let socket = match UdpSocket::bind(bind_addr) {
+            let socket = match Socket::new(
+                Domain::for_address(remote),
+                Type::DGRAM,
+                Some(Protocol::UDP),
+            )
+            .and_then(|sock| bind_and_connect_udp(sock, remote))
+            {
                 Ok(s) => s,
                 Err(e) => {
                     last_err = Some(e);
                     continue;
                 }
             };
-            if let Err(e) = socket.connect(remote) {
-                last_err = Some(e);
-                continue;
-            }
             socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 

@@ -76,7 +76,8 @@ const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
 const J2000_EPOCH: f64 = 2000.0;
 const J2000_JULIAN_DATE: f64 = 2_451_545.0;
 const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
-const MAX_RESOLVE_ADDRS: usize = 2;
+/// Maximum resolved addresses attempted per mount connect / reconnect cycle.
+pub const MAX_RESOLVE_ADDRS: usize = 2;
 /// Unified 3.0 s TCP connect timeout shared across desktop and mobile mount connectors.
 pub const MOUNT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MOUNT_CONNECT_POLL_SLICE: Duration = Duration::from_millis(150);
@@ -396,7 +397,8 @@ fn invalid_data(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
 
-pub(super) fn cancelled_err() -> Error {
+/// Standard `Interrupted` I/O error returned when a [`MountCancel`] token aborts an operation.
+pub fn cancelled_err() -> Error {
     Error::new(ErrorKind::Interrupted, "Mount operation cancelled")
 }
 
@@ -542,6 +544,37 @@ pub fn connect_tcp_default(host: &str, port: u16, cancel: &MountCancel) -> IoRes
     }
     Err(last_err
         .unwrap_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "No socket address resolved")))
+}
+
+/// Binds a `socket2::Socket` to an ephemeral local port matching `remote`'s family and `connect`s it.
+pub fn bind_and_connect_udp(sock: Socket, remote: SocketAddr) -> IoResult<UdpSocket> {
+    let bind_addr: SocketAddr = if remote.is_ipv6() {
+        ([0u16; 8], 0).into()
+    } else {
+        ([0u8; 4], 0).into()
+    };
+    sock.bind(&bind_addr.into())?;
+    sock.connect(&remote.into())?;
+    Ok(UdpSocket::from(sock))
+}
+
+/// Default local UDP socket connector used by `olive-engine` and loopback/test fallbacks.
+pub fn connect_udp_default(host: &str, port: u16) -> IoResult<UdpSocket> {
+    let mut last_err = None;
+    for remote in (host, port).to_socket_addrs()?.take(MAX_RESOLVE_ADDRS) {
+        let attempt = Socket::new(
+            Domain::for_address(remote),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )
+        .and_then(|sock| bind_and_connect_udp(sock, remote));
+        match attempt {
+            Ok(sock) => return Ok(sock),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "No UDP address resolved")))
 }
 
 fn connect_tcp_stream(
@@ -758,6 +791,7 @@ struct ManualSlewSlot {
     /// Sequence bumped by `manual_slew()` on a fresh press, consumed by `sync_manual_slew()`
     /// so a tap-and-release before `sync_manual_slew()` preserves any active GoTo / Target Lock.
     pending_start_seq: Option<u64>,
+    endpoint: Option<(MountProtocol, String, u16)>,
 }
 
 enum ControllerState {
@@ -1006,11 +1040,17 @@ impl MountHandle {
     /// Enables/updates motorized mount control, or disables and disconnects when `None`.
     pub fn configure(&self, config: Option<MountConfig>) {
         let mut slot = self.manual_slew.lock().unwrap();
-        if config.is_some() {
-            // Preserve any active manual slew across same-endpoint live config updates (e.g. toggling Target Lock).
-            if !self.enabled.swap(true, Ordering::SeqCst) {
+        if let Some(ref cfg) = config {
+            let new_ep = Some((cfg.protocol, cfg.host.clone(), cfg.port));
+            let was_enabled = self.enabled.swap(true, Ordering::SeqCst);
+            // Preserve active manual slews and in-flight I/O across same-endpoint live updates (e.g. Target Lock).
+            if slot.endpoint != new_ep {
+                slot.endpoint = new_ep;
                 slot.goal = ManualSlewGoal::default();
                 slot.expires_at = None;
+                if was_enabled {
+                    self.cancel_signal.config_gen.fetch_add(1, Ordering::SeqCst);
+                }
             }
         } else {
             self.reset_disabled_state_locked(&mut slot);
@@ -1268,9 +1308,13 @@ impl MountHandle {
 
     /// Signals the background mount thread to abort any active slew and exit without blocking the caller.
     pub fn shutdown(&self) {
-        self.cancel_signal
+        if self
+            .cancel_signal
             .shutdown_requested
-            .store(true, Ordering::Release);
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         let mut slot = self.manual_slew.lock().unwrap();
         self.reset_disabled_state_locked(&mut slot);
         let _ = self.cmd_tx.send(MountCmd::Shutdown);
@@ -1411,6 +1455,7 @@ impl MountHandle {
         slot.goal = ManualSlewGoal::default();
         slot.expires_at = None;
         slot.pending_start_seq = None;
+        slot.endpoint = None;
         self.enabled.store(false, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         self.cancel_signal.config_gen.fetch_add(1, Ordering::SeqCst);
@@ -1517,6 +1562,7 @@ struct MountController {
 
     config: Option<MountConfig>,
     driver: Option<Box<dyn MountDriver>>,
+    active_cancel: MountCancel,
     saved_sky_model: Option<GimbalSkyModel>,
     state: ControllerState,
     last_status: Option<MountRawStatus>,
@@ -1553,6 +1599,7 @@ impl MountController {
             timings,
             config: None,
             driver: None,
+            active_cancel: MountCancel::never(),
             saved_sky_model: None,
             state: ControllerState::Disconnected,
             last_status: None,
@@ -2390,6 +2437,7 @@ impl MountController {
                         let can_set_zero = driver.can_set_zero();
                         let ui_state = status.effective_ui_state(goto_ready);
                         self.driver = Some(driver);
+                        self.active_cancel = cancel;
                         self.last_status = Some(status);
                         self.hc_slewing = status.is_slewing;
                         self.site_synced = site_synced;
@@ -4258,10 +4306,13 @@ impl MountController {
     }
 
     fn disconnect_on_io_error(&mut self) {
-        if self.handle.is_shutdown_requested() {
+        // Route disable and endpoint-switch cancellations to Teardown so driver.abort() halts motors.
+        if self.handle.is_shutdown_requested() || !self.handle.is_enabled() {
             self.disconnect(DisconnectMode::Teardown);
         } else if self.handle.is_suspend_desired() {
             self.disconnect(DisconnectMode::Suspend);
+        } else if self.active_cancel.is_cancelled() {
+            self.disconnect(DisconnectMode::Teardown);
         } else {
             self.disconnect(DisconnectMode::Reconnect);
         }
@@ -4318,6 +4369,7 @@ impl MountController {
         }
 
         self.driver = None;
+        self.active_cancel = MountCancel::never();
         self.last_status = None;
         self.hc_slewing = false;
         self.site_synced = false;
@@ -4403,6 +4455,8 @@ mod tests {
         goto_zero_calls: usize,
         search_zero_calls: usize,
         manual_slew_calls: Vec<(i8, i8, u8)>,
+        block_poll_until_cancel: bool,
+        in_blocked_poll: bool,
     }
 
     impl MockMountState {
@@ -4441,12 +4495,15 @@ mod tests {
                 goto_zero_calls: 0,
                 search_zero_calls: 0,
                 manual_slew_calls: Vec::new(),
+                block_poll_until_cancel: false,
+                in_blocked_poll: false,
             }))
         }
     }
 
     struct MockMountDriver {
         shared: Arc<Mutex<MockMountState>>,
+        cancel: MountCancel,
     }
 
     impl MountDriver for MockMountDriver {
@@ -4506,6 +4563,26 @@ mod tests {
         }
 
         fn poll(&mut self) -> IoResult<MountRawStatus> {
+            let block = {
+                let mut st = self.shared.lock().unwrap();
+                if st.block_poll_until_cancel {
+                    st.in_blocked_poll = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if block {
+                let deadline = Instant::now() + MOUNT_IO_TIMEOUT;
+                while Instant::now() < deadline {
+                    if self.cancel.is_cancelled() {
+                        self.shared.lock().unwrap().in_blocked_poll = false;
+                        return Err(cancelled_err());
+                    }
+                    sleep(Duration::from_millis(5));
+                }
+                self.shared.lock().unwrap().in_blocked_poll = false;
+            }
             let mut st = self.shared.lock().unwrap();
             st.poll_calls += 1;
             if st.slew_polls_remaining > 0 {
@@ -4638,9 +4715,10 @@ mod tests {
     ) -> TestMount {
         let ts = Arc::new(Timescale::default());
         let mock_factory = mock.clone();
-        let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, _cancel| {
+        let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
             Ok(Box::new(MockMountDriver {
                 shared: mock_factory.clone(),
+                cancel: cancel.clone(),
             }))
         });
         let (handle, join) = MountHandle::start_internal(ts, None, factory, timings);
@@ -4878,9 +4956,10 @@ mod tests {
         let mock = MockMountState::idle_tracking(true, 10.0, 10.0);
         let ts = Arc::new(Timescale::default());
         let mock_factory = mock.clone();
-        let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, _cancel| {
+        let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
             Ok(Box::new(MockMountDriver {
                 shared: mock_factory.clone(),
+                cancel: cancel.clone(),
             }))
         });
         let (handle, join) = MountHandle::start_internal(ts, None, factory, fast_timings());
@@ -6954,5 +7033,110 @@ mod tests {
         assert!(!notice_mid.contains("rejected sync"));
 
         tm.stop();
+    }
+
+    #[test]
+    fn test_disconnect_and_endpoint_switch_cancel_poll_and_abort_slew() {
+        let mock = MockMountState::idle_tracking(true, 45.0, 15.0);
+        let in_slow_connect = Arc::new(AtomicBool::new(false));
+        let connect_b_calls = Arc::new(AtomicU64::new(0));
+        let ts = Arc::new(Timescale::default());
+        let mock_factory = mock.clone();
+        let in_slow_factory = in_slow_connect.clone();
+        let connect_b_factory = connect_b_calls.clone();
+
+        let factory: DriverFactory = Box::new(move |cfg, _conn, _udp, _ts, cancel| {
+            if cfg.port == 9999 {
+                in_slow_factory.store(true, Ordering::Release);
+                let deadline = Instant::now() + MOUNT_CONNECT_TIMEOUT;
+                while Instant::now() < deadline {
+                    if cancel.is_cancelled() {
+                        in_slow_factory.store(false, Ordering::Release);
+                        return Err(cancelled_err());
+                    }
+                    sleep(Duration::from_millis(5));
+                }
+                in_slow_factory.store(false, Ordering::Release);
+                return Err(Error::new(ErrorKind::TimedOut, "slow connect timed out"));
+            }
+            if cfg.port == 8900 {
+                connect_b_factory.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(Box::new(MockMountDriver {
+                shared: mock_factory.clone(),
+                cancel: cancel.clone(),
+            }))
+        });
+
+        let (handle, join) = MountHandle::start_internal(ts, None, factory, fast_timings());
+        let tm = TestMount {
+            handle,
+            join: Some(join),
+        };
+        let handle = &tm.handle;
+
+        // 1) Disconnect (`configure(None)`) while `poll()` is blocked mid-slew must cancel `poll()`,
+        //    route to `Teardown` (not `Reconnect`), and invoke `driver.abort()` before dropping!
+        handle.configure(Some(MountConfig::ioptron("127.0.0.1", 8899)));
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        mock.lock().unwrap().slew_polls_remaining = 50;
+        handle.goto(60.0, 20.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            Duration::from_secs(2),
+        );
+        mock.lock().unwrap().block_poll_until_cancel = true;
+        wait_until(
+            || mock.lock().unwrap().in_blocked_poll,
+            Duration::from_secs(2),
+        );
+
+        let t0 = Instant::now();
+        handle.configure(None);
+        wait_until(
+            || {
+                !mock.lock().unwrap().in_blocked_poll
+                    && mock.lock().unwrap().abort_calls == 1
+                    && handle.telemetry().state == MountUiState::Disabled
+            },
+            Duration::from_secs(1),
+        );
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        mock.lock().unwrap().block_poll_until_cancel = false;
+
+        // 2) Switching endpoint while stuck in a 3s connect on `port = 9999` cancels promptly
+        //    and connects `port = 8900` without waiting out the 3s timeout.
+        handle.configure(Some(MountConfig::ioptron("127.0.0.1", 9999)));
+        wait_until(
+            || in_slow_connect.load(Ordering::Acquire),
+            Duration::from_secs(2),
+        );
+        let t_switch = Instant::now();
+        handle.configure(Some(MountConfig::ioptron("127.0.0.1", 8900)));
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(1),
+        );
+        assert!(t_switch.elapsed() < Duration::from_millis(400));
+        assert_eq!(connect_b_calls.load(Ordering::Acquire), 1);
+
+        // 3) Same-endpoint live config update (`keep_target_centered`) must NOT bump `config_gen`
+        //    or trigger a reconnect.
+        let mut live_cfg = MountConfig::ioptron("127.0.0.1", 8900);
+        live_cfg.keep_target_centered = false;
+        handle.configure(Some(live_cfg));
+        sleep(Duration::from_millis(50));
+        assert_eq!(connect_b_calls.load(Ordering::Acquire), 1);
+        assert_eq!(handle.telemetry().state, MountUiState::Tracking);
+
+        // 4) `shutdown()` is idempotent across repeated calls (e.g. `stop_engine_locked` + `Engine::drop`).
+        assert!(handle.shutdown_and_wait(Duration::from_secs(1)));
+        let (_, seq_after_first) = handle.telemetry_with_seq();
+        handle.shutdown();
+        let (_, seq_after_second) = handle.telemetry_with_seq();
+        assert_eq!(seq_after_first, seq_after_second);
     }
 }
