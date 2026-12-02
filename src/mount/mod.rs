@@ -46,12 +46,12 @@ const BG_SYNC_TOLERANCE_DEG: f64 = 3.0 / 60.0;
 const TARGET_LOCK_DRIFT_THRESHOLD_DEG: f64 = 3.0 / 60.0;
 const TARGET_LOCK_MAX_DRIFT_DEG: f64 = 2.0; // Disarm Target Lock on >2° manual clutch move
 const TARGET_LOCK_CONFIRM_SOLVES: u8 = 3;
-const TARGET_LOCK_MIN_RECENTER_INTERVAL: Duration = Duration::from_secs(20);
+const TARGET_LOCK_MIN_RECENTER_INTERVAL: Duration = Duration::from_secs(10);
 const HOMING_START_GRACE: Duration = Duration::from_millis(1_500);
 const HOMING_AT_ZERO_CONFIRM_POLLS: u8 = 2;
 const HOMING_NONZERO_STOP_POLLS: u8 = 8;
 const SYNC_READBACK_MAX_ERROR_DEG: f64 = 0.25;
-const MAX_CENTERING_PASSES: u8 = 3;
+const MAX_CENTERING_PASSES: u8 = 5;
 const CENTERING_STALL_GUARD_MIN_PASS: u8 = 2;
 const CENTERING_MIN_PROGRESS_RATIO: f64 = 0.85;
 const CLASS_A_MAX_OFFSET_CENTER_DEG: f64 = 30.0;
@@ -250,10 +250,12 @@ pub struct MountTelemetry {
     /// `true` when the mount is ready to accept GoTo commands (always `true` when connected
     /// for Class A mounts; `true` after the first stationary plate solve for Class B mounts).
     pub goto_ready: bool,
-    /// `true` when the connected mount supports Set Zero Position (`:SZP#`) and Go to Zero (`:MH#`).
-    pub can_zero_position: bool,
+    /// `true` when the connected mount supports Go to Zero Position (`:MH#`).
+    pub can_goto_zero: bool,
     /// `true` when the connected mount has mechanical home sensors supporting Search Zero (`:MSH#`).
     pub can_search_zero: bool,
+    /// `true` when the connected mount supports manually setting Zero Position (`:SZP#`).
+    pub can_set_zero: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,12 +340,16 @@ trait MountDriver: Send {
     fn requires_host_tracking(&self) -> bool {
         false
     }
-    /// Returns `true` if the mount supports Set Zero Position and Go to Zero Position.
-    fn can_zero_position(&self) -> bool {
+    /// Returns `true` if the mount supports Go to Zero Position (`:MH#`).
+    fn can_goto_zero(&self) -> bool {
         false
     }
-    /// Returns `true` if the mount has home sensors supporting Search Zero Position.
+    /// Returns `true` if the mount has home sensors supporting Search Zero Position (`:MSH#`).
     fn can_search_zero(&self) -> bool {
+        false
+    }
+    /// Returns `true` if the mount supports manually setting Zero Position (`:SZP#`).
+    fn can_set_zero(&self) -> bool {
         false
     }
     fn set_zero_position(&mut self) -> IoResult<bool> {
@@ -367,8 +373,8 @@ trait MountDriver: Send {
     fn restore_sky_model(&mut self, _saved: GimbalSkyModel) {}
     fn poll(&mut self) -> IoResult<MountRawStatus>;
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool>;
-    /// Syncs the mount to `(ra_deg, dec_deg)` JNow and verifies readback.
-    /// Returns `Ok(Ok(()))` on verified convergence, or `Ok(Err(offset_deg))` if rejected/divergent.
+    /// Syncs the mount to `(ra_deg, dec_deg)` JNow and verifies readback (or resets Class B
+    /// calibration on a physical move). Returns `Ok(Err(offset_deg))` if hardware sync is rejected.
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>>;
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome>;
     fn stop_tracking(&mut self) -> IoResult<bool>;
@@ -1442,8 +1448,9 @@ impl MountHandle {
         &self,
         model: Option<String>,
         goto_ready: bool,
-        can_zero_position: bool,
+        can_goto_zero: bool,
         can_search_zero: bool,
+        can_set_zero: bool,
     ) {
         let mut guard = self.telemetry.lock().unwrap();
         if !self.enabled.load(Ordering::Acquire) {
@@ -1451,9 +1458,14 @@ impl MountHandle {
         }
         guard.0.model = model;
         guard.0.goto_ready = goto_ready;
-        guard.0.can_zero_position = can_zero_position;
+        guard.0.can_goto_zero = can_goto_zero;
         guard.0.can_search_zero = can_search_zero;
+        guard.0.can_set_zero = can_set_zero;
         guard.1 += 1;
+    }
+
+    fn clear_connected_model(&self) {
+        self.set_connected_model(None, false, false, false, false);
     }
 
     fn set_goto_ready(&self, goto_ready: bool) {
@@ -1813,7 +1825,7 @@ impl MountController {
         self.reconnect_failures = 0;
         self.last_connect_err = None;
         if self.config.is_some() {
-            self.handle.set_connected_model(None, false, false, false);
+            self.handle.clear_connected_model();
             self.handle
                 .set_state_and_notice(MountUiState::Connecting, None);
             self.next_reconnect_at = Some(Instant::now());
@@ -1873,7 +1885,7 @@ impl MountController {
         self.last_connect_err = None;
         self.config = new_cfg;
         if self.config.is_some() {
-            self.handle.set_connected_model(None, false, false, false);
+            self.handle.clear_connected_model();
             if paused {
                 self.suspended = true;
                 self.next_reconnect_at = None;
@@ -2373,8 +2385,9 @@ impl MountController {
                             self.tracking_paused = false;
                         }
                         let goto_ready = driver.is_goto_ready();
-                        let can_zero_position = driver.can_zero_position();
+                        let can_goto_zero = driver.can_goto_zero();
                         let can_search_zero = driver.can_search_zero();
+                        let can_set_zero = driver.can_set_zero();
                         let ui_state = status.effective_ui_state(goto_ready);
                         self.driver = Some(driver);
                         self.last_status = Some(status);
@@ -2395,8 +2408,9 @@ impl MountController {
                         self.handle.set_connected_model(
                             Some(model),
                             goto_ready,
-                            can_zero_position,
+                            can_goto_zero,
                             can_search_zero,
+                            can_set_zero,
                         );
                         self.handle.set_state_and_notice(ui_state, None);
                     }
@@ -2483,6 +2497,26 @@ impl MountController {
         self.state = ControllerState::Idle;
         self.update_wants_solve();
         self.handle.set_state_and_notice(ui_state, notice);
+    }
+
+    fn finish_class_b_model_reset_idle(&mut self, solved_jnow: (f64, f64)) {
+        self.clear_target_lock();
+        self.tracking_paused = true;
+        if let Some(st) = self.last_status.as_mut() {
+            st.is_tracking = false;
+        }
+        self.needs_bg_sync = false;
+        self.sync_rejected = false;
+        self.last_passive_sample = Some((Instant::now(), solved_jnow.0, solved_jnow.1));
+        let goto_ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
+        self.handle.set_goto_ready(goto_ready);
+        let idle_state = self.ready_idle_ui_state();
+        self.finish_goto_idle(
+            true,
+            false,
+            idle_state,
+            Some("Mount moved — will re-align on next GoTo".to_string()),
+        );
     }
 
     fn finish_goto_tracking(&mut self, ui_state: MountUiState, notice: Option<String>) {
@@ -3197,8 +3231,8 @@ impl MountController {
             return;
         }
         self.reconcile_fence_with_state();
-        let can_zero = self.driver.as_ref().is_some_and(|d| d.can_zero_position());
-        if !can_zero {
+        let can_set_zero = self.driver.as_ref().is_some_and(|d| d.can_set_zero());
+        if !can_set_zero {
             self.preserve_active_seq(cmd_seq);
             let cur = self.handle.telemetry().state;
             self.handle.set_state_and_notice(
@@ -3278,7 +3312,7 @@ impl MountController {
             return;
         }
         let supported = self.driver.as_ref().is_some_and(|d| match action {
-            ZeroAction::Goto => d.can_zero_position(),
+            ZeroAction::Goto => d.can_goto_zero(),
             ZeroAction::Search => d.can_search_zero(),
         });
         let idle_state = self.current_idle_ui_state();
@@ -3691,12 +3725,16 @@ impl MountController {
                 );
             }
             // On Class B, sync the sky model to the verified landing solve so refresh_tracking
-            // starts with zero residual trim (or snaps to current encoders if outlier-rejected).
+            // starts with zero residual trim (or resets calibration cleanly if the mount moved).
             if is_class_b {
                 if let Some(driver) = self.driver.as_mut() {
                     if let Err(e) = driver.sync_jnow(solved_ra_jnow, solved_dec_jnow) {
                         warn!("Post-centering Class B sync I/O error: {}", e);
                         self.disconnect_on_io_error();
+                        return;
+                    }
+                    if !driver.is_calibrated() {
+                        self.finish_class_b_model_reset_idle((solved_ra_jnow, solved_dec_jnow));
                         return;
                     }
                 }
@@ -3775,13 +3813,33 @@ impl MountController {
             };
             match driver.sync_jnow(solved_ra_jnow, solved_dec_jnow) {
                 Ok(Ok(())) => {
+                    if is_class_b && !driver.is_calibrated() {
+                        let goto_ready = driver.is_goto_ready();
+                        let stale = {
+                            let _slot = self.handle.manual_slew.lock().unwrap();
+                            self.is_stale_command(seq)
+                        };
+                        if stale {
+                            return;
+                        }
+                        if from_target_lock {
+                            self.finish_class_b_model_reset_idle(solved_jnow);
+                        } else {
+                            self.handle.set_goto_ready(goto_ready);
+                            self.last_passive_sample =
+                                Some((Instant::now(), solved_ra_jnow, solved_dec_jnow));
+                            self.start_calibration(CalPostAction::GoTo(
+                                target_j2000.0,
+                                target_j2000.1,
+                                seq,
+                            ));
+                        }
+                        return;
+                    }
                     self.needs_bg_sync = false;
                 }
                 Ok(Err(offset_deg)) => {
-                    // On Class B Target Lock outlier rejection, do not poison future background syncs.
-                    if !(from_target_lock && is_class_b) {
-                        self.sync_rejected = true;
-                    }
+                    self.sync_rejected = true;
                     if is_class_b || offset_deg > CLASS_A_MAX_OFFSET_CENTER_DEG {
                         warn!(
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
@@ -3916,7 +3974,7 @@ impl MountController {
             self.lock_jump_confirmations = self.lock_jump_confirmations.saturating_add(1);
             if self.lock_jump_confirmations >= TARGET_LOCK_CONFIRM_SOLVES {
                 warn!(
-                    "Disarming Target Lock: mount jumped {:.2}° off target (> {:.1}°); syncing and continuing tracking",
+                    "Disarming Target Lock: mount jumped {:.2}° off target (> {:.1}°); syncing to current sky",
                     err_deg, TARGET_LOCK_MAX_DRIFT_DEG
                 );
                 self.needs_bg_sync = true;
@@ -4000,10 +4058,10 @@ impl MountController {
         if status.is_slewing || status.is_parked || status.at_zero {
             return;
         }
-        let Some((is_alt_az, was_calibrated)) = self
+        let Some((is_alt_az, was_calibrated, is_class_b)) = self
             .driver
             .as_ref()
-            .map(|d| (d.is_alt_az(), d.is_calibrated()))
+            .map(|d| (d.is_alt_az(), d.is_calibrated(), d.requires_host_tracking()))
         else {
             return;
         };
@@ -4095,23 +4153,25 @@ impl MountController {
             return;
         }
 
-        match self.ensure_tracking() {
-            Ok(StartTrackingOutcome::Started) => {}
-            Ok(StartTrackingOutcome::Refused) => {
-                self.sync_rejected = true;
-                self.update_wants_solve();
-                return;
-            }
-            Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
-                let ui_state = self.ready_idle_ui_state();
-                self.handle
-                    .set_state_and_notice(ui_state, Some(msg.to_string()));
-                return;
-            }
-            Err(e) => {
-                warn!("Mount start tracking before background sync failed: {}", e);
-                self.disconnect_on_io_error();
-                return;
+        if !is_class_b {
+            match self.ensure_tracking() {
+                Ok(StartTrackingOutcome::Started) => {}
+                Ok(StartTrackingOutcome::Refused) => {
+                    self.sync_rejected = true;
+                    self.update_wants_solve();
+                    return;
+                }
+                Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+                    let ui_state = self.ready_idle_ui_state();
+                    self.handle
+                        .set_state_and_notice(ui_state, Some(msg.to_string()));
+                    return;
+                }
+                Err(e) => {
+                    warn!("Mount start tracking before background sync failed: {}", e);
+                    self.disconnect_on_io_error();
+                    return;
+                }
             }
         }
 
@@ -4120,14 +4180,22 @@ impl MountController {
         };
         match driver.sync_jnow(solved_ra_jnow, solved_dec_jnow) {
             Ok(Ok(())) => {
+                if is_class_b && !driver.is_calibrated() {
+                    self.finish_class_b_model_reset_idle((solved_ra_jnow, solved_dec_jnow));
+                    return;
+                }
                 info!(
                     "Background mount sync succeeded (corrected {:.3}° offset)",
                     mount_err
                 );
                 self.needs_bg_sync = false;
                 self.update_wants_solve();
-                self.handle
-                    .set_state_and_notice(MountUiState::Tracking, None);
+                if is_class_b {
+                    self.finish_goto_tracking(MountUiState::Tracking, None);
+                } else {
+                    self.handle
+                        .set_state_and_notice(MountUiState::Tracking, None);
+                }
             }
             Ok(Err(offset_deg)) => {
                 warn!(
@@ -4268,7 +4336,7 @@ impl MountController {
             DisconnectMode::Suspend => {
                 self.suspended = true;
                 self.next_reconnect_at = None;
-                self.handle.set_connected_model(None, false, false, false);
+                self.handle.clear_connected_model();
                 if self.config.is_some() {
                     self.handle.set_state_and_notice(
                         MountUiState::Reconnecting,
@@ -4278,7 +4346,7 @@ impl MountController {
                 self.handle.mark_suspended_current();
             }
             DisconnectMode::Teardown | DisconnectMode::Reconnect => {
-                self.handle.set_connected_model(None, false, false, false);
+                self.handle.clear_connected_model();
                 self.next_reconnect_at = None;
             }
         }
@@ -4292,7 +4360,7 @@ impl MountController {
             .min(RECONNECT_BACKOFF_MAX.max(base));
         self.reconnect_failures = self.reconnect_failures.saturating_add(1);
         self.next_reconnect_at = Some(Instant::now() + delay);
-        self.handle.set_connected_model(None, false, false, false);
+        self.handle.clear_connected_model();
         self.handle
             .set_state_and_notice(MountUiState::Reconnecting, Some(notice));
     }
@@ -4316,8 +4384,9 @@ mod tests {
         goto_accepts: bool,
         sync_accepts: bool,
         sync_reject_offset: f64,
-        can_zero_position: bool,
+        can_goto_zero: bool,
         can_search_zero: bool,
+        can_set_zero: bool,
         zero_accepts: bool,
         homing_finishes_at_zero: bool,
         slew_polls_remaining: usize,
@@ -4353,8 +4422,9 @@ mod tests {
                 goto_accepts: true,
                 sync_accepts: true,
                 sync_reject_offset: 0.0,
-                can_zero_position: true,
+                can_goto_zero: true,
                 can_search_zero: true,
+                can_set_zero: true,
                 zero_accepts: true,
                 homing_finishes_at_zero: true,
                 slew_polls_remaining: 0,
@@ -4388,12 +4458,16 @@ mod tests {
             self.shared.lock().unwrap().is_alt_az
         }
 
-        fn can_zero_position(&self) -> bool {
-            self.shared.lock().unwrap().can_zero_position
+        fn can_goto_zero(&self) -> bool {
+            self.shared.lock().unwrap().can_goto_zero
         }
 
         fn can_search_zero(&self) -> bool {
             self.shared.lock().unwrap().can_search_zero
+        }
+
+        fn can_set_zero(&self) -> bool {
+            self.shared.lock().unwrap().can_set_zero
         }
 
         fn set_zero_position(&mut self) -> IoResult<bool> {
@@ -5064,6 +5138,23 @@ mod tests {
         let m = sph_to_unit_vec(s.ax1, s.ax2);
         let (ra_jnow, dec_jnow) = earth_vec_to_jnow(s.rot * m, Utc::now(), ts);
         precess_coordinates(ra_jnow, dec_jnow, current_julian_epoch(ts), 2000.0, ts)
+    }
+
+    fn drive_sim_calibration(handle: &MountHandle, sim: &Arc<Mutex<SimRawState>>, ts: &Timescale) {
+        let base_gotos = sim.lock().unwrap().goto_count;
+        for step in 0..3 {
+            wait_until(
+                || {
+                    sim.lock().unwrap().goto_count == base_gotos + step
+                        && handle.telemetry().state == MountUiState::Calibrating
+                        && !handle.is_physically_slewing()
+                        && handle.wants_solve.load(Ordering::Acquire)
+                },
+                Duration::from_secs(2),
+            );
+            let (ra, dec) = solve_sim_j2000(sim, ts);
+            handle.on_solved(ra, dec, handle.slew_epoch());
+        }
     }
 
     fn start_sim_class_b(
@@ -6011,8 +6102,9 @@ mod tests {
             Duration::from_secs(2),
         );
 
-        // Drive closed-loop passes (Coarse + up to 3 Fine passes + final verification solve).
-        for expected_gotos in 2..=5 {
+        // Drive closed-loop passes (Coarse + up to MAX_CENTERING_PASSES fine passes + final solve).
+        let max_gotos = MAX_CENTERING_PASSES as usize + 2;
+        for expected_gotos in 2..=max_gotos {
             let (rb_ra, rb_dec) = {
                 let st = mock.lock().unwrap();
                 (st.status.ra_jnow_deg, st.status.dec_jnow_deg)
@@ -6030,7 +6122,7 @@ mod tests {
             let ep = handle.slew_epoch();
             handle.on_solved(true_ra_j2000, true_dec_j2000, ep);
 
-            if expected_gotos == 5
+            if expected_gotos == max_gotos
                 || angular_separation_deg(
                     true_ra_j2000,
                     true_dec_j2000,
@@ -6145,18 +6237,7 @@ mod tests {
 
         // Calibrate via manual calibrate -> TrackInPlace -> Tracking.
         handle.calibrate();
-        for expected_gotos in [0usize, 1, 2] {
-            wait_until(
-                || {
-                    sim.lock().unwrap().goto_count == expected_gotos
-                        && !handle.is_physically_slewing()
-                        && handle.wants_solve.load(Ordering::Acquire)
-                },
-                Duration::from_secs(2),
-            );
-            let (ra, dec) = solve_sim_j2000(&sim, &ts);
-            handle.on_solved(ra, dec, handle.slew_epoch());
-        }
+        drive_sim_calibration(handle, &sim, &ts);
         wait_until(
             || handle.telemetry().state == MountUiState::Tracking,
             Duration::from_secs(2),
@@ -6426,7 +6507,7 @@ mod tests {
 
     #[test]
     fn test_target_lock_stall_no_loop_and_syncless_fallback() {
-        // 1) Stalled GoTo finishing > 3.0' must NOT arm Target Lock (prevents 20s infinite loop).
+        // 1) Stalled GoTo finishing > 3.0' must NOT arm Target Lock (prevents infinite recenter loop).
         let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
         let tm = start_mock_controller(mock.clone(), fast_timings());
         let handle = &tm.handle;
@@ -6519,8 +6600,9 @@ mod tests {
 
         // Capabilities published in telemetry.
         let tel = handle.telemetry();
-        assert!(tel.can_zero_position);
+        assert!(tel.can_goto_zero);
         assert!(tel.can_search_zero);
+        assert!(tel.can_set_zero);
 
         // 1) Set Zero Position stops tracking, pauses tracking unconditionally, and settles at AtZero with notice=None.
         handle.set_zero_position();
@@ -6613,6 +6695,22 @@ mod tests {
             Duration::from_secs(2),
         );
         assert_eq!(mock.lock().unwrap().search_zero_calls, search_before);
+
+        // 6) GotoOnly mount (e.g. HAZ31) rejects Set Zero Position without calling driver.
+        mock.lock().unwrap().can_set_zero = false;
+        let set_before = mock.lock().unwrap().set_zero_calls;
+        handle.set_zero_position();
+        wait_until(
+            || {
+                handle
+                    .telemetry()
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("does not support Set Zero Position"))
+            },
+            Duration::from_secs(2),
+        );
+        assert_eq!(mock.lock().unwrap().set_zero_calls, set_before);
 
         tm.stop();
     }
@@ -6727,6 +6825,133 @@ mod tests {
             },
             Duration::from_secs(2),
         );
+
+        tm.stop();
+    }
+
+    #[test]
+    fn test_five_centering_passes_and_ten_sec_target_lock_cooldown() {
+        assert_eq!(
+            ControllerTimings::default().target_lock_cooldown,
+            Duration::from_secs(10)
+        );
+        assert_eq!(MAX_CENTERING_PASSES, 5);
+
+        let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
+        let tm = start_mock_controller(mock.clone(), fast_timings());
+        let handle = &tm.handle;
+
+        handle.goto(100.0, 20.0);
+        // Simulate steady contraction (each pass halves error) requiring 5 fine passes to converge:
+        // coarse: 1.6°, pass 1: 0.8°, pass 2: 0.4°, pass 3: 0.2°, pass 4: 0.08°, pass 5: 0.0°
+        let errs = [1.6_f64, 0.8, 0.4, 0.2, 0.08, 0.0];
+        for (i, &err) in errs.iter().enumerate() {
+            let expected_gotos = i + 1;
+            wait_until(
+                || {
+                    mock.lock().unwrap().goto_calls.len() == expected_gotos
+                        && handle.telemetry().state == MountUiState::Centering
+                        && handle.wants_solve.load(Ordering::Acquire)
+                },
+                Duration::from_secs(2),
+            );
+            handle.on_solved(100.0 + err, 20.0, handle.slew_epoch());
+        }
+
+        wait_until(
+            || !handle.is_goto_active() && handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+        assert_eq!(mock.lock().unwrap().goto_calls.len(), 6);
+        assert!(handle.target_lock_armed.load(Ordering::Acquire));
+        tm.stop();
+    }
+
+    #[test]
+    fn test_class_b_physical_move_resets_cleanly_in_idle_and_mid_goto() {
+        let rot = *Rotation3::from_euler_angles(0.4, -0.25, 0.9).matrix();
+        let (ts, sim, tm) = start_sim_class_b(0.5, 0.6, rot, None, 1);
+        let handle = &tm.handle;
+
+        handle.calibrate();
+        drive_sim_calibration(handle, &sim, &ts);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            Duration::from_secs(2),
+        );
+
+        // 1) Arm Target Lock on current target, then physically rotate the mount 15° (clutch slip).
+        let (ra_fin, dec_fin) = solve_sim_j2000(&sim, &ts);
+        handle.goto(ra_fin, dec_fin);
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Centering
+                    && handle.wants_solve.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+        let (ra_land, dec_land) = solve_sim_j2000(&sim, &ts);
+        handle.on_solved(ra_land, dec_land, handle.slew_epoch());
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && handle.target_lock_armed.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+
+        let moved_rot =
+            *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 15.0_f64.to_radians()).matrix();
+        sim.lock().unwrap().rot = moved_rot;
+        let (moved_ra, moved_dec) = solve_sim_j2000(&sim, &ts);
+        let ep = handle.slew_epoch();
+        for _ in 0..3 {
+            handle.on_solved(moved_ra, moved_dec, ep);
+        }
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Connected
+                    && handle.telemetry().goto_ready
+                    && handle
+                        .telemetry()
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Mount moved"))
+            },
+            Duration::from_secs(2),
+        );
+        let notice_idle = handle.telemetry().notice.unwrap_or_default();
+        assert!(!notice_idle.contains("rejected sync"));
+
+        // 2) Next GoTo automatically re-calibrates on the moved orientation and enters Centering.
+        let tgt = (
+            (moved_ra + 8.0).rem_euclid(360.0),
+            moved_dec.clamp(-60.0, 60.0),
+        );
+        handle.goto(tgt.0, tgt.1);
+        drive_sim_calibration(handle, &sim, &ts);
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Centering
+                    && handle.wants_solve.load(Ordering::Acquire)
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
+        );
+
+        // 3) Simulate a clutch slip mid-GoTo (before post-stop centering solve): controller must
+        //    chain directly into auto-recalibration without ever showing "Mount rejected sync"!
+        let moved_rot_2 =
+            *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 35.0_f64.to_radians()).matrix();
+        sim.lock().unwrap().rot = moved_rot_2;
+        let (slipped_ra, slipped_dec) = solve_sim_j2000(&sim, &ts);
+        handle.on_solved(slipped_ra, slipped_dec, handle.slew_epoch());
+        wait_until(
+            || handle.telemetry().state == MountUiState::Calibrating && handle.is_goto_active(),
+            Duration::from_secs(2),
+        );
+        let notice_mid = handle.telemetry().notice.unwrap_or_default();
+        assert!(!notice_mid.contains("rejected sync"));
 
         tm.stop();
     }

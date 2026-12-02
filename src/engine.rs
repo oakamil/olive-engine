@@ -19,7 +19,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::interval;
 
 use crate::alpaca_server::AlpacaServer;
-use crate::mount::{MountHandle, MountUiState};
+use crate::mount::{MountHandle, MountTelemetry, MountUiState};
 use crate::telescope_server::{
     Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
@@ -279,10 +279,12 @@ pub struct EngineStateData {
     pub mount_notice: Option<String>,
     /// `true` when the connected mount is ready to accept GoTo commands.
     pub mount_goto_ready: bool,
-    /// `true` when the connected mount supports Set Zero Position (`:SZP#`) and Go to Zero (`:MH#`).
-    pub mount_can_zero_position: bool,
+    /// `true` when the connected mount supports Go to Zero Position (`:MH#`).
+    pub mount_can_goto_zero: bool,
     /// `true` when the connected mount has home sensors supporting Search Zero (`:MSH#`).
     pub mount_can_search_zero: bool,
+    /// `true` when the connected mount supports manually setting Zero Position (`:SZP#`).
+    pub mount_can_set_zero: bool,
     /// Set by FFI when `MountHandle::clear_target()` was already dispatched synchronously for a pending clear.
     #[serde(skip)]
     pub mount_clear_dispatched: bool,
@@ -336,10 +338,23 @@ impl Default for EngineStateData {
             mount_model: None,
             mount_notice: None,
             mount_goto_ready: false,
-            mount_can_zero_position: false,
+            mount_can_goto_zero: false,
             mount_can_search_zero: false,
+            mount_can_set_zero: false,
             mount_clear_dispatched: false,
         }
+    }
+}
+
+impl EngineStateData {
+    fn apply_mount_telemetry(&mut self, mt: MountTelemetry) {
+        self.mount_state = mt.state;
+        self.mount_model = mt.model;
+        self.mount_notice = mt.notice;
+        self.mount_goto_ready = mt.goto_ready;
+        self.mount_can_goto_zero = mt.can_goto_zero;
+        self.mount_can_search_zero = mt.can_search_zero;
+        self.mount_can_set_zero = mt.can_set_zero;
     }
 }
 
@@ -597,12 +612,7 @@ impl Engine {
                     if seq != last_mount_seq {
                         last_mount_seq = seq;
                         if let Ok(mut state) = engine_state_clone.write() {
-                            state.mount_state = mt.state;
-                            state.mount_model = mt.model;
-                            state.mount_notice = mt.notice;
-                            state.mount_goto_ready = mt.goto_ready;
-                            state.mount_can_zero_position = mt.can_zero_position;
-                            state.mount_can_search_zero = mt.can_search_zero;
+                            state.apply_mount_telemetry(mt);
                         }
                     }
                 } else if mount_was_enabled {
@@ -610,12 +620,7 @@ impl Engine {
                     last_mount_seq = u64::MAX;
                     shared_pos_clone.is_slewing.store(false, Ordering::Release);
                     if let Ok(mut state) = engine_state_clone.write() {
-                        state.mount_state = MountUiState::Disabled;
-                        state.mount_model = None;
-                        state.mount_notice = None;
-                        state.mount_goto_ready = false;
-                        state.mount_can_zero_position = false;
-                        state.mount_can_search_zero = false;
+                        state.apply_mount_telemetry(MountTelemetry::default());
                     }
                 }
 
@@ -624,7 +629,7 @@ impl Engine {
                     let is_moving = motion == olive_imu::MotionState::Moving;
 
                     if is_moving {
-                        clear_stacker_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+                        clear_stacker_clone.store(true, Ordering::Relaxed);
                     }
                 }
 

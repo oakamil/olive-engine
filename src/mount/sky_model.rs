@@ -17,6 +17,7 @@ use starfield::time::Timescale;
 
 const MAX_SAMPLES: usize = 6;
 const MIN_ENCODER_SEPARATION_RAD: f64 = 2.0 * PI / 180.0;
+const MIN_SKY_DEDUP_RAD: f64 = 1.0 * PI / 180.0;
 const MIN_ENCODER_AREA_RAD2: f64 = 1e-3;
 const MIN_SKY_AREA_RAD2: f64 = 2e-4;
 const WIDE_BASELINE_SPAN_RAD: f64 = 15.0 * PI / 180.0;
@@ -626,11 +627,15 @@ impl GimbalSkyModel {
         let new_sample = Sample { ax1, ax2, u_earth };
 
         let mut candidate = self.samples.clone();
-        if let Some(existing) = candidate.iter_mut().find(|s| {
-            let d1 = wrap_pi(ax1 - s.ax1).abs();
-            let d2 = wrap_pi(ax2 - s.ax2).abs();
-            d1.hypot(d2) < MIN_ENCODER_SEPARATION_RAD
+        if let Some((existing, d_sky)) = candidate.iter_mut().find_map(|s| {
+            let d_enc = wrap_pi(ax1 - s.ax1).hypot(wrap_pi(ax2 - s.ax2));
+            let d_sky = s.u_earth.dot(&u_earth).clamp(-1.0, 1.0).acos();
+            (d_enc < MIN_ENCODER_SEPARATION_RAD || d_sky < MIN_SKY_DEDUP_RAD).then_some((s, d_sky))
         }) {
+            // Same encoders pointing > 2° away on a calibrated mount means the mount moved physically.
+            if self.solution.is_some() && d_sky > MAX_FIT_RMS_RAD {
+                return false;
+            }
             *existing = new_sample;
         } else {
             if candidate.len() >= MAX_SAMPLES {
@@ -1556,5 +1561,56 @@ mod tests {
             "Lower-culmination hysteresis should keep current East pier side, got ax2={:.1}°",
             lc2.to_degrees()
         );
+    }
+
+    #[test]
+    fn test_near_zenith_sky_dedup_preserves_wide_baseline_anchors() {
+        let ts = Timescale::default();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let true_rot = *Rotation3::from_euler_angles(0.2, -0.15, 0.7).matrix();
+        let mut model = GimbalSkyModel::default();
+
+        // Seed 3 wide-baseline mid-elevation calibration anchors.
+        for (ax1_deg, ax2_deg) in [(20.0_f64, 30.0_f64), (20.0, 50.0), (50.0, 40.0)] {
+            let (ax1, ax2) = (ax1_deg.to_radians(), ax2_deg.to_radians());
+            let (ra, dec) = simulate_mount_sky(&true_rot, 0.0, 1.0, 1.0, ax1, ax2, t0, &ts);
+            model.add_observation(ax1, ax2, ra, dec, t0, &ts);
+        }
+        assert!(model.is_calibrated());
+        assert_eq!(model.sample_count(), 3);
+
+        // Simulate 6 centering solves near the axis pole (86.5° elevation) spanning 25° of Azimuth
+        // encoder travel while covering < 0.8° of sky: all must collapse into 1 zenith slot so
+        // the 3 wide-baseline calibration anchors are never evicted.
+        for step in 0..6 {
+            let ax1 = (10.0 + step as f64 * 4.5).to_radians();
+            let ax2 = (86.5 + step as f64 * 0.05).to_radians();
+            let (ra, dec) = simulate_mount_sky(&true_rot, 0.0, 1.0, 1.0, ax1, ax2, t0, &ts);
+            assert!(model.sync_local(ax1, ax2, ra, dec, t0, &ts));
+        }
+        assert_eq!(
+            model.sample_count(),
+            4,
+            "Expected 3 anchors + 1 deduplicated zenith sample, got {}",
+            model.sample_count()
+        );
+
+        // Verify distant low-elevation GoTo accuracy remains exact after near-zenith centering.
+        let (check_ra, check_dec) = simulate_mount_sky(
+            &true_rot,
+            0.0,
+            1.0,
+            1.0,
+            140.0_f64.to_radians(),
+            25.0_f64.to_radians(),
+            t0,
+            &ts,
+        );
+        let (pred_a1, pred_a2) = model
+            .jnow_to_axes(check_ra, check_dec, 0.5, 0.5, t0, &ts)
+            .unwrap();
+        let (land_ra, land_dec) =
+            simulate_mount_sky(&true_rot, 0.0, 1.0, 1.0, pred_a1, pred_a2, t0, &ts);
+        assert!(angular_separation_deg(check_ra, check_dec, land_ra, land_dec) < 0.05);
     }
 }

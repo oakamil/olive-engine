@@ -33,6 +33,7 @@ const MAX_TRACK_RATE_RAD_PER_SEC: f64 = 100.0 * SIDEREAL_RAD_PER_SEC;
 const TRACK_TRIM_COS_FLOOR: f64 = SIDEREAL_RAD_PER_SEC / MAX_TRACK_RATE_RAD_PER_SEC;
 const TRACK_TRIM_GAIN: f64 = 0.2;
 const RECONNECT_VERIFY_MAX_ERR_DEG: f64 = 2.0;
+const MAX_SKY_ERROR_DEG: f64 = 180.0;
 const SLEW_START_GRACE: Duration = Duration::from_millis(350);
 const MAX_GOTO_CONTINUATION_LEGS: u8 = 4;
 const MIN_GOTO_LEG_PROGRESS_RAD: f64 = PI / 180.0;
@@ -173,6 +174,38 @@ impl<M: RawAxisMount> KinematicMount<M> {
         self.our_slew_started_at = None;
         self.our_slew_seen = false;
         self.track_target_jnow = None;
+    }
+
+    fn model_sky_error_deg(
+        &self,
+        ax1: f64,
+        ax2: f64,
+        ra_deg: f64,
+        dec_deg: f64,
+        now: DateTime<Utc>,
+    ) -> f64 {
+        self.model
+            .axes_to_jnow(ax1, ax2, now, &self.timescale)
+            .map_or(MAX_SKY_ERROR_DEG, |(pred_ra, pred_dec)| {
+                angular_separation_deg(ra_deg, dec_deg, pred_ra, pred_dec)
+            })
+    }
+
+    fn reset_and_seed_observation(
+        &mut self,
+        ax1: f64,
+        ax2: f64,
+        ra_deg: f64,
+        dec_deg: f64,
+        now: DateTime<Utc>,
+    ) -> IoResult<()> {
+        if self.tracking {
+            self.stop_tracking()?;
+        }
+        self.reset_calibration();
+        self.model
+            .add_observation(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
+        Ok(())
     }
 
     fn command_goto_leg(
@@ -452,12 +485,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
 
         if self.restored_unverified {
             self.restored_unverified = false;
-            let verify_err = self
-                .model
-                .axes_to_jnow(ax1, ax2, now, &self.timescale)
-                .map_or(180.0, |(pred_ra, pred_dec)| {
-                    angular_separation_deg(ra_deg, dec_deg, pred_ra, pred_dec)
-                });
+            let verify_err = self.model_sky_error_deg(ax1, ax2, ra_deg, dec_deg, now);
             if verify_err <= RECONNECT_VERIFY_MAX_ERR_DEG
                 && self
                     .model
@@ -476,9 +504,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 "Restored Class B sky model invalid after reconnect (offset {:.1}°); resetting calibration",
                 verify_err
             );
-            self.reset_calibration();
-            self.model
-                .add_observation(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
+            self.reset_and_seed_observation(ax1, ax2, ra_deg, dec_deg, now)?;
             return Ok(Ok(()));
         }
 
@@ -489,18 +515,14 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
             let accepted = self
                 .model
                 .sync_local(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
-            let Some((rb_ra, rb_dec)) = self.model.axes_to_jnow(ax1, ax2, now, &self.timescale)
-            else {
-                return Ok(Err(180.0));
-            };
-            let err = angular_separation_deg(ra_deg, dec_deg, rb_ra, rb_dec);
+            let err = self.model_sky_error_deg(ax1, ax2, ra_deg, dec_deg, now);
             if !accepted || err >= SYNC_READBACK_MAX_ERROR_DEG {
-                // Snap tracking target to current encoders so refresh_tracking never drives
-                // saturated trim chasing an unreachable GoTo target after a rejected sync.
-                if self.tracking {
-                    self.track_target_jnow = Some((rb_ra, rb_dec));
-                }
-                return Ok(Err(err));
+                info!(
+                    "Class B sky model diverged (offset {:.1}°); resetting calibration",
+                    err
+                );
+                self.reset_and_seed_observation(ax1, ax2, ra_deg, dec_deg, now)?;
+                return Ok(Ok(()));
             }
             // Update track target only while actively tracking so paused syncs don't leave a stale target.
             if self.tracking {
@@ -744,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sky_space_trim_clamp_and_rejected_sync_target_snap() {
+    fn test_sky_space_trim_clamp_and_diverged_sync_reset() {
         let ts = Arc::new(Timescale::default());
         let raw = LegSimMount {
             ax1: 0.2,
@@ -791,19 +813,20 @@ mod tests {
             "Expected high-speed pole keyhole catch-up within 100x cap, got {r1_pole}"
         );
 
-        // Rejected outlier sync while tracking snaps track_target_jnow to current encoders (zero trim).
+        // Divergent sync (e.g. mount moved by hand) halts stale tracking, resets calibration,
+        // seeds the verified solve as Sample #1 (goto_ready=true, calibrated=false), and returns Ok.
         let (far_ra, far_dec) =
             earth_vec_to_jnow(sph_to_unit_vec(2.5, 10.0_f64.to_radians()), Utc::now(), &ts);
         km.raw.ax1 = 0.2;
         km.raw.ax2 = 0.2;
+        km.tracking = true;
         km.track_target_jnow = Some((target_ra, target_dec));
-        assert!(km.sync_jnow(far_ra, far_dec).unwrap().is_err());
-        let (cur_ra, cur_dec) = km
-            .model
-            .axes_to_jnow(km.raw.ax1, km.raw.ax2, Utc::now(), &ts)
-            .unwrap();
-        let (snapped_ra, snapped_dec) = km.track_target_jnow.unwrap();
-        assert!(angular_separation_deg(cur_ra, cur_dec, snapped_ra, snapped_dec) < 0.01);
+        assert!(km.sync_jnow(far_ra, far_dec).unwrap().is_ok());
+        assert!(!km.is_calibrated());
+        assert!(km.is_goto_ready());
+        assert!(!km.tracking);
+        assert!(km.track_target_jnow.is_none());
+        assert_eq!(km.model.sample_count(), 1);
     }
 
     struct CoastingSimMount {
