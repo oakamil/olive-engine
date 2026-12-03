@@ -19,11 +19,13 @@ use tokio::task::spawn_blocking;
 use tokio::time::interval;
 
 use crate::alpaca_server::AlpacaServer;
-use crate::mount::{MountHandle, MountTelemetry, MountUiState};
+use crate::mount::{MountHandle, MountTelemetry, MountUiState, transport_sky_coord};
 use crate::telescope_server::{
     Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
 use crate::{CameraConfig, CameraTrait, CameraType};
+use olive_imu::MotionState;
+use olive_solve::PositionSource;
 use tetra3::{
     fast_extractor::{FastBgSubMode, FastDownsample, FastExtractOptions, FastExtractor},
     solver::{SolveOptions, SolveStatus},
@@ -37,6 +39,7 @@ const MULTIPLE_EXTRACTION_NOISE_FILTER: bool = false;
 const MAX_STACKED_FRAMES: u32 = 10;
 const MAX_VIRTUAL_EXPOSURE_US: u32 = 3_000_000;
 const GAIN_ADJUST_THROTTLE_MS: u64 = 10_000;
+const COINCIDENT_COORD_EPS_DEG: f64 = 1e-9;
 
 /// Minimum field of view in degrees required to enable virtual crop extraction.
 /// For FOVs below this threshold, full-frame solving is sufficiently free of obstructions,
@@ -356,6 +359,19 @@ impl EngineStateData {
         self.mount_can_search_zero = mt.can_search_zero;
         self.mount_can_set_zero = mt.can_set_zero;
     }
+
+    fn clear_pointing(&mut self) {
+        self.ra = None;
+        self.dec = None;
+        self.center_ra = None;
+        self.center_dec = None;
+        self.is_imu_estimate = false;
+        self.offset_ra = None;
+        self.offset_dec = None;
+        self.offset_alt = None;
+        self.offset_az = None;
+        self.offset_angle = None;
+    }
 }
 
 /// Generates concentric center crops (Center 2.0x, Center 1.5x) sharing the optical axis (W/2, H/2).
@@ -568,15 +584,32 @@ impl Engine {
         let clear_stacker_clone = clear_stacker.clone();
         let mount_handle_poll = mount_handle.clone();
 
+        let mount_initially_enabled = mount_handle.is_enabled();
+        fused_solver.set_imu_paused(mount_initially_enabled);
+
+        struct DisplayPointing {
+            ra: f64,
+            dec: f64,
+            center_ra: f64,
+            center_dec: f64,
+            roll: Option<f64>,
+            is_mirrored: Option<bool>,
+            is_estimate: bool,
+        }
+
         let polling_task = async move {
             let mut ticker = interval(Duration::from_millis(33));
             let mut last_mount_seq = u64::MAX;
-            let mut mount_was_enabled = false;
+            let mut mount_was_enabled = mount_initially_enabled;
             while is_running_clone.load(Ordering::Relaxed) {
                 ticker.tick().await;
+                let mut just_disabled_mount = false;
 
                 if mount_handle_poll.is_enabled() {
-                    mount_was_enabled = true;
+                    if !mount_was_enabled {
+                        mount_was_enabled = true;
+                        fused_solver_clone.set_imu_paused(true);
+                    }
                     // Poll abort here too so aborts fire within ~33ms even while t2 is blocked solving.
                     let op = shared_pos_clone.target_op.load(Ordering::Acquire);
                     if op == Some(TargetOp::Abort) {
@@ -617,6 +650,8 @@ impl Engine {
                     }
                 } else if mount_was_enabled {
                     mount_was_enabled = false;
+                    just_disabled_mount = true;
+                    fused_solver_clone.set_imu_paused(false);
                     last_mount_seq = u64::MAX;
                     shared_pos_clone.is_slewing.store(false, Ordering::Release);
                     if let Ok(mut state) = engine_state_clone.write() {
@@ -625,20 +660,53 @@ impl Engine {
                 }
 
                 // High-cadence IMU motion distribution
-                if let Some(motion) = fused_solver_clone.get_motion_state() {
-                    let is_moving = motion == olive_imu::MotionState::Moving;
-
-                    if is_moving {
-                        clear_stacker_clone.store(true, Ordering::Relaxed);
-                    }
+                if fused_solver_clone.get_motion_state() == Some(MotionState::Moving) {
+                    clear_stacker_clone.store(true, Ordering::Relaxed);
                 }
 
-                if let Some(pos) = fused_solver_clone.get_latest_position() {
-                    let ra = pos.ra;
-                    let dec = pos.dec;
-                    let eq_roll = pos.roll;
+                let solver_pos = fused_solver_clone.get_latest_position();
+                let display_pos = if let Some((m_ra, m_dec)) =
+                    mount_handle_poll.active_estimate_j2000()
+                {
+                    let (center_ra, center_dec) = match solver_pos {
+                        Some(ref pos)
+                            if (pos.ra - pos.center_ra).abs() >= COINCIDENT_COORD_EPS_DEG
+                                || (pos.dec - pos.center_dec).abs() >= COINCIDENT_COORD_EPS_DEG =>
+                        {
+                            transport_sky_coord(
+                                pos.ra,
+                                pos.dec,
+                                m_ra,
+                                m_dec,
+                                pos.center_ra,
+                                pos.center_dec,
+                            )
+                        }
+                        _ => (m_ra, m_dec),
+                    };
+                    Some(DisplayPointing {
+                        ra: m_ra,
+                        dec: m_dec,
+                        center_ra,
+                        center_dec,
+                        roll: solver_pos.as_ref().map(|p| p.roll),
+                        is_mirrored: solver_pos.as_ref().map(|p| p.is_mirrored),
+                        is_estimate: true,
+                    })
+                } else {
+                    solver_pos.map(|pos| DisplayPointing {
+                        ra: pos.ra,
+                        dec: pos.dec,
+                        center_ra: pos.center_ra,
+                        center_dec: pos.center_dec,
+                        roll: Some(pos.roll),
+                        is_mirrored: Some(pos.is_mirrored),
+                        is_estimate: pos.source == PositionSource::Imu,
+                    })
+                };
 
-                    *shared_pos_clone.telescope_position.write().unwrap() = (ra, dec);
+                if let Some(dp) = display_pos {
+                    *shared_pos_clone.telescope_position.write().unwrap() = (dp.ra, dp.dec);
 
                     let mut target_ra_opt = None;
                     let mut target_dec_opt = None;
@@ -659,15 +727,15 @@ impl Engine {
                     let mut offset_angle = None;
 
                     if let (Some(t_ra), Some(t_dec)) = (target_ra_opt, target_dec_opt) {
-                        let d_ra = angle_diff_deg(t_ra, ra);
-                        let d_dec = t_dec - dec;
+                        let d_ra = angle_diff_deg(t_ra, dp.ra);
+                        let d_dec = t_dec - dp.dec;
                         offset_ra = Some(d_ra);
                         offset_dec = Some(d_dec);
 
                         if let (Some(lat), Some(lon)) = (lat_opt_state, lon_opt_state) {
-                            let time = chrono::Utc::now();
+                            let time = Utc::now();
                             let (cur_alt, cur_az) =
-                                calculate_alt_az(ra, dec, lat, lon, &time, &timescale_clone);
+                                calculate_alt_az(dp.ra, dp.dec, lat, lon, &time, &timescale_clone);
                             let (t_alt, t_az) =
                                 calculate_alt_az(t_ra, t_dec, lat, lon, &time, &timescale_clone);
 
@@ -684,19 +752,27 @@ impl Engine {
                     }
 
                     if let Ok(mut state) = engine_state_clone.write() {
-                        state.ra = Some(ra);
-                        state.dec = Some(dec);
-                        state.center_ra = Some(pos.center_ra);
-                        state.center_dec = Some(pos.center_dec);
-                        state.roll = Some(eq_roll);
-                        state.is_mirrored = Some(pos.is_mirrored);
-                        state.is_imu_estimate = pos.source == olive_solve::PositionSource::Imu;
+                        state.ra = Some(dp.ra);
+                        state.dec = Some(dp.dec);
+                        state.center_ra = Some(dp.center_ra);
+                        state.center_dec = Some(dp.center_dec);
+                        if let Some(eq_roll) = dp.roll {
+                            state.roll = Some(eq_roll);
+                        }
+                        if let Some(mirrored) = dp.is_mirrored {
+                            state.is_mirrored = Some(mirrored);
+                        }
+                        state.is_imu_estimate = dp.is_estimate;
 
                         state.offset_ra = offset_ra;
                         state.offset_dec = offset_dec;
                         state.offset_alt = offset_alt;
                         state.offset_az = offset_az;
                         state.offset_angle = offset_angle;
+                    }
+                } else if just_disabled_mount {
+                    if let Ok(mut state) = engine_state_clone.write() {
+                        state.clear_pointing();
                     }
                 }
             }
@@ -1687,7 +1763,8 @@ impl Engine {
                 let mut solve_options = SolveOptions::default();
                 // Force distortion calculation by providing a 0.0 baseline if None exists
                 solve_options.distortion = self.distortion.or(Some(0.0));
-                let has_active_imu = self.fused_solver.get_motion_state().is_some();
+                let has_active_imu = !self.mount_handle.is_enabled()
+                    && self.fused_solver.get_motion_state().is_some();
                 solve_options.return_best_failed_match = has_active_imu;
 
                 let num_crops = centroids_batch.len();

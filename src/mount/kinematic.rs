@@ -20,7 +20,7 @@ use starfield::time::Timescale;
 use super::sky_model::{GimbalSkyModel, TrackingHaltReason, wrap_pi};
 use super::{
     MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, SafetyEvent, StartTrackingOutcome,
-    angular_separation_deg,
+    SyncRejection, angular_separation_deg,
 };
 
 /// Sidereal angular rate (rad/s). Shared with `SkyWatcherMount`.
@@ -479,7 +479,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         Ok(true)
     }
 
-    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>> {
+    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>> {
         let (ax1, ax2) = self.raw.read_axes_rad()?;
         let now = Utc::now();
 

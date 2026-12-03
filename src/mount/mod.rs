@@ -29,6 +29,7 @@ use clap::ValueEnum;
 #[cfg(unix)]
 use libc::{EINPROGRESS, EINTR, POLLERR, POLLHUP, POLLNVAL, POLLOUT, c_int, poll, pollfd};
 use log::{debug, info, warn};
+use nalgebra::Matrix3;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use starfield::time::Timescale;
@@ -287,6 +288,12 @@ struct MountRawStatus {
     safety_notice: Option<SafetyEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SyncRejection {
+    offset_deg: f64,
+    readback_jnow: (f64, f64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartTrackingOutcome {
     Started,
@@ -375,8 +382,8 @@ trait MountDriver: Send {
     fn poll(&mut self) -> IoResult<MountRawStatus>;
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool>;
     /// Syncs the mount to `(ra_deg, dec_deg)` JNow and verifies readback (or resets Class B
-    /// calibration on a physical move). Returns `Ok(Err(offset_deg))` if hardware sync is rejected.
-    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>>;
+    /// calibration on a physical move). Returns `Ok(Err(SyncRejection))` if hardware sync is rejected.
+    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>>;
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome>;
     fn stop_tracking(&mut self) -> IoResult<bool>;
     fn abort(&mut self) -> IoResult<()>;
@@ -607,20 +614,21 @@ fn angular_separation_deg(ra1_deg: f64, dec1_deg: f64, ra2_deg: f64, dec2_deg: f
         .to_degrees()
 }
 
-/// Computes a Class A syncless differential GoTo target in the mount's shifted internal frame
-/// (`R(u_solved -> u_rb) * u_target`), enabling convergence when firmware rejects `:CM#`.
-fn offset_jnow_by_sky_delta(
-    solved_ra_deg: f64,
-    solved_dec_deg: f64,
-    rb_ra_deg: f64,
-    rb_dec_deg: f64,
-    target_ra_deg: f64,
-    target_dec_deg: f64,
+/// Transports `pt` by the shortest 3D celestial rotation mapping `from -> to`
+/// (`R(u_from -> u_to) * u_pt`). Used for Class A syncless GoTo offsets and
+/// preserving off-center `target_pixel` optical-center geometry during slews.
+pub(crate) fn transport_sky_coord(
+    from_ra_deg: f64,
+    from_dec_deg: f64,
+    to_ra_deg: f64,
+    to_dec_deg: f64,
+    pt_ra_deg: f64,
+    pt_dec_deg: f64,
 ) -> (f64, f64) {
-    let u_solved = sph_to_unit_vec(solved_ra_deg.to_radians(), solved_dec_deg.to_radians());
-    let u_rb = sph_to_unit_vec(rb_ra_deg.to_radians(), rb_dec_deg.to_radians());
-    let u_target = sph_to_unit_vec(target_ra_deg.to_radians(), target_dec_deg.to_radians());
-    unit_vec_to_sph_deg(rotation_between_unit_vecs(u_solved, u_rb) * u_target)
+    let u_from = sph_to_unit_vec(from_ra_deg.to_radians(), from_dec_deg.to_radians());
+    let u_to = sph_to_unit_vec(to_ra_deg.to_radians(), to_dec_deg.to_radians());
+    let u_pt = sph_to_unit_vec(pt_ra_deg.to_radians(), pt_dec_deg.to_radians());
+    unit_vec_to_sph_deg(rotation_between_unit_vecs(u_from, u_to) * u_pt)
 }
 
 fn current_julian_epoch(ts: &Timescale) -> f64 {
@@ -630,6 +638,10 @@ fn current_julian_epoch(ts: &Timescale) -> f64 {
 
 fn j2000_to_jnow(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
     precess_coordinates(ra_deg, dec_deg, J2000_EPOCH, current_julian_epoch(ts), ts)
+}
+
+fn jnow_to_j2000(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
+    precess_coordinates(ra_deg, dec_deg, current_julian_epoch(ts), J2000_EPOCH, ts)
 }
 
 /// Chooses the Axis-2 calibration jog step so that regardless of Axis-2 sign, the
@@ -909,6 +921,8 @@ fn default_driver_factory(
 struct FenceState {
     physically_slewing: bool,
     slew_epoch: u64,
+    last_solved_epoch: u64,
+    estimated_j2000: Option<(f64, f64)>,
     last_slew_stop: Option<SystemTime>,
 }
 
@@ -1061,6 +1075,19 @@ impl MountHandle {
     /// Returns `true` when motorized mount control is configured and enabled.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the mount's latest J2000 sky position estimate while the mount has moved
+    /// since the last plate solve (from slew start through post-stop settling until a
+    /// post-stop `on_solved` matches `slew_epoch`), or `None` when stationary/solved/disabled.
+    pub fn active_estimate_j2000(&self) -> Option<(f64, f64)> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let f = self.fence.lock().unwrap();
+        (f.slew_epoch != f.last_solved_epoch)
+            .then_some(f.estimated_j2000)
+            .flatten()
     }
 
     /// Returns `true` strictly while the mount's physical motors are slewing.
@@ -1246,9 +1273,19 @@ impl MountHandle {
     }
 
     /// Delivers a verified `t2` plate solve (`SolveStatus::MatchFound`) with its `slew_epoch`.
-    /// Fast-paths out without queuing when the controller does not currently need a solve.
+    /// Records `last_solved_epoch` on matching epochs to retire live slew estimates, then
+    /// fast-paths out without queuing when the controller does not currently need a solve.
     pub fn on_solved(&self, ra_j2000: f64, dec_j2000: f64, epoch: u64) {
-        if !self.enabled.load(Ordering::Acquire) || !self.wants_solve.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut f = self.fence.lock().unwrap();
+            if epoch == f.slew_epoch {
+                f.last_solved_epoch = epoch;
+            }
+        }
+        if !self.wants_solve.load(Ordering::Acquire) {
             return;
         }
         let _ = self.cmd_tx.send(MountCmd::Solved {
@@ -1464,8 +1501,23 @@ impl MountHandle {
         self.goto_active.store(false, Ordering::SeqCst);
         self.wants_solve.store(false, Ordering::SeqCst);
         self.abort_flag.store(false, Ordering::SeqCst);
-        self.clear_slewing(false);
+        self.clear_slewing_and_estimate(false);
         self.reset_telemetry_disabled();
+    }
+
+    fn set_estimated_j2000(&self, pos: Option<(f64, f64)>) {
+        self.fence.lock().unwrap().estimated_j2000 = pos;
+    }
+
+    fn clear_slewing_and_estimate(&self, record_stop: bool) {
+        let mut f = self.fence.lock().unwrap();
+        if record_stop {
+            f.last_slew_stop = Some(SystemTime::now());
+        }
+        f.slew_epoch += 1;
+        f.physically_slewing = false;
+        f.estimated_j2000 = None;
+        f.last_solved_epoch = f.slew_epoch;
     }
 
     fn slew_epoch(&self) -> u64 {
@@ -1570,6 +1622,8 @@ struct MountController {
     site_synced: bool,
     needs_bg_sync: bool,
     sync_rejected: bool,
+    /// Persistent Class A rotation mapping shifted readback -> true JNow sky when firmware rejects `:CM#`.
+    sky_offset: Option<Matrix3<f64>>,
     tracking_paused: bool,
     locked_target: Option<((f64, f64), u64)>,
     last_lock_recenter_at: Option<Instant>,
@@ -1607,6 +1661,7 @@ impl MountController {
             site_synced: false,
             needs_bg_sync: false,
             sync_rejected: false,
+            sky_offset: None,
             tracking_paused: false,
             locked_target: None,
             last_lock_recenter_at: None,
@@ -1838,8 +1893,7 @@ impl MountController {
             } => self.handle_solved(ra_j2000, dec_j2000, epoch),
             MountCmd::TargetPixelChanged => {
                 self.clear_target_lock();
-                self.needs_bg_sync = true;
-                self.sync_rejected = false;
+                self.rearm_bg_sync();
                 self.update_wants_solve();
             }
         }
@@ -2055,8 +2109,7 @@ impl MountController {
                 st.is_tracking = false;
                 st.at_zero = false;
             }
-            self.needs_bg_sync = true;
-            self.sync_rejected = false;
+            self.rearm_bg_sync();
             self.handle.clear_slewing(true);
             self.next_poll_at = Instant::now();
 
@@ -2167,6 +2220,7 @@ impl MountController {
             }
         };
         self.last_status = Some(raw);
+        self.publish_estimated_j2000(&raw);
 
         if let Some(ev) = raw.safety_notice {
             if matches!(self.state, ControllerState::Idle) {
@@ -2264,8 +2318,7 @@ impl MountController {
                             raw.ui_state()
                         );
                         self.tracking_paused = true;
-                        self.needs_bg_sync = true;
-                        self.sync_rejected = false;
+                        self.reset_sky_alignment(&raw);
                         self.finish_goto_idle(true, record_stop, raw.ui_state(), None);
                     }
                 }
@@ -2350,6 +2403,8 @@ impl MountController {
                     self.handle.mark_slew_started();
                 } else if !raw.is_slewing && self.hc_slewing {
                     self.hc_slewing = false;
+                    self.rearm_bg_sync();
+                    self.update_wants_solve();
                     self.handle.clear_slewing(true);
                 }
 
@@ -2441,8 +2496,7 @@ impl MountController {
                         self.last_status = Some(status);
                         self.hc_slewing = status.is_slewing;
                         self.site_synced = site_synced;
-                        self.needs_bg_sync = true;
-                        self.sync_rejected = false;
+                        self.reset_sky_alignment(&status);
                         self.state = ControllerState::Idle;
                         self.next_reconnect_at = None;
                         self.reconnect_failures = 0;
@@ -2516,6 +2570,50 @@ impl MountController {
 
     fn to_jnow(&self, ra_j2000: f64, dec_j2000: f64) -> (f64, f64) {
         j2000_to_jnow(ra_j2000, dec_j2000, &self.timescale)
+    }
+
+    fn rearm_bg_sync(&mut self) {
+        self.needs_bg_sync = true;
+        self.sync_rejected = false;
+    }
+
+    fn reset_sky_alignment(&mut self, raw: &MountRawStatus) {
+        self.rearm_bg_sync();
+        self.sky_offset = None;
+        self.publish_estimated_j2000(raw);
+    }
+
+    fn record_class_a_sky_offset(
+        &mut self,
+        solved_ra_jnow: f64,
+        solved_dec_jnow: f64,
+        rb_ra_jnow: f64,
+        rb_dec_jnow: f64,
+        offset_deg: f64,
+    ) {
+        self.sky_offset = (offset_deg <= CLASS_A_MAX_OFFSET_CENTER_DEG).then(|| {
+            let u_rb = sph_to_unit_vec(rb_ra_jnow.to_radians(), rb_dec_jnow.to_radians());
+            let u_solved =
+                sph_to_unit_vec(solved_ra_jnow.to_radians(), solved_dec_jnow.to_radians());
+            rotation_between_unit_vecs(u_rb, u_solved)
+        });
+    }
+
+    fn publish_estimated_j2000(&self, raw: &MountRawStatus) {
+        if !self.driver.as_ref().is_some_and(|d| d.is_calibrated()) {
+            self.handle.set_estimated_j2000(None);
+            return;
+        }
+        let (ra_jnow, dec_jnow) = match self.sky_offset {
+            Some(rot) => {
+                let u_rb =
+                    sph_to_unit_vec(raw.ra_jnow_deg.to_radians(), raw.dec_jnow_deg.to_radians());
+                unit_vec_to_sph_deg(rot * u_rb)
+            }
+            None => (raw.ra_jnow_deg, raw.dec_jnow_deg),
+        };
+        let pos = jnow_to_j2000(ra_jnow, dec_jnow, &self.timescale);
+        self.handle.set_estimated_j2000(Some(pos));
     }
 
     fn alt_az_now(&self, ra_jnow: f64, dec_jnow: f64) -> Option<(f64, f64)> {
@@ -2616,8 +2714,7 @@ impl MountController {
         let Some(motors_moving) = self.abort_driver_motion(err_context) else {
             return;
         };
-        self.needs_bg_sync = true;
-        self.sync_rejected = false;
+        self.rearm_bg_sync();
 
         let ready = self.driver.as_ref().is_some_and(|d| d.is_goto_ready());
         self.handle.set_goto_ready(ready);
@@ -2718,6 +2815,7 @@ impl MountController {
         info!("{}", reason);
         self.clear_target_lock();
         self.hc_slewing = true;
+        self.rearm_bg_sync();
         self.handle.goto_active.store(false, Ordering::Release);
         self.handle.mark_slew_started();
         self.state = ControllerState::Idle;
@@ -3136,8 +3234,11 @@ impl MountController {
         };
         match driver.sync_jnow(ra_jnow, dec_jnow) {
             Ok(Ok(())) => {}
-            Ok(Err(offset)) => {
-                warn!("Calibration sample rejected (offset {:.2}°)", offset);
+            Ok(Err(rej)) => {
+                warn!(
+                    "Calibration sample rejected (offset {:.2}°)",
+                    rej.offset_deg
+                );
                 let ui_state = self.ready_idle_ui_state();
                 self.finish_goto_idle(
                     false,
@@ -3145,7 +3246,7 @@ impl MountController {
                     ui_state,
                     Some(format!(
                         "Calibration sample rejected (offset {:.2}°)",
-                        offset
+                        rej.offset_deg
                     )),
                 );
                 return;
@@ -3333,8 +3434,7 @@ impl MountController {
                     raw.at_zero = true;
                 }
                 self.last_status = Some(raw);
-                self.needs_bg_sync = true;
-                self.sync_rejected = false;
+                self.reset_sky_alignment(&raw);
                 self.update_wants_solve();
                 self.handle.set_state_and_notice(MountUiState::AtZero, None);
             }
@@ -3569,8 +3669,11 @@ impl MountController {
                 };
                 let sync_ok = match driver.sync_jnow(ra_jnow, dec_jnow) {
                     Ok(Ok(())) => true,
-                    Ok(Err(offset)) => {
-                        warn!("Calibration final sample rejected (offset {:.2}°)", offset);
+                    Ok(Err(rej)) => {
+                        warn!(
+                            "Calibration final sample rejected (offset {:.2}°)",
+                            rej.offset_deg
+                        );
                         false
                     }
                     Err(e) => {
@@ -3855,6 +3958,7 @@ impl MountController {
             }
         }
 
+        let mut sync_rejection = None;
         if is_class_b || !self.sync_rejected {
             let Some(driver) = self.driver.as_mut() else {
                 return;
@@ -3885,20 +3989,25 @@ impl MountController {
                         return;
                     }
                     self.needs_bg_sync = false;
+                    self.sky_offset = None;
                 }
-                Ok(Err(offset_deg)) => {
+                Ok(Err(rej)) => {
                     self.sync_rejected = true;
-                    if is_class_b || offset_deg > CLASS_A_MAX_OFFSET_CENTER_DEG {
+                    if is_class_b {
                         warn!(
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
-                            offset_deg
+                            rej.offset_deg
                         );
                         self.finish_goto_tracking(
                             MountUiState::Tracking,
-                            Some(format!("Mount rejected sync (offset {:.2}°)", offset_deg)),
+                            Some(format!(
+                                "Mount rejected sync (offset {:.2}°)",
+                                rej.offset_deg
+                            )),
                         );
                         return;
                     }
+                    sync_rejection = Some(rej);
                 }
                 Err(e) => {
                     warn!("Mount sync I/O error: {}", e);
@@ -3910,27 +4019,36 @@ impl MountController {
 
         let (target_ra_jnow, target_dec_jnow) = self.to_jnow(target_j2000.0, target_j2000.1);
         let cmd_jnow = if !is_class_b && self.sync_rejected {
-            let Some(driver) = self.driver.as_mut() else {
-                return;
-            };
-            let status = match driver.poll() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(
-                        "Mount readback poll before syncless offset GoTo failed: {}",
-                        e
-                    );
-                    self.disconnect_on_io_error();
+            let (rb_ra, rb_dec, rb_sep) = if let Some(rej) = sync_rejection {
+                (rej.readback_jnow.0, rej.readback_jnow.1, rej.offset_deg)
+            } else {
+                let Some(driver) = self.driver.as_mut() else {
                     return;
-                }
+                };
+                let status = match driver.poll() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(
+                            "Mount readback poll before syncless offset GoTo failed: {}",
+                            e
+                        );
+                        self.disconnect_on_io_error();
+                        return;
+                    }
+                };
+                self.last_status = Some(status);
+                let sep = angular_separation_deg(
+                    solved_ra_jnow,
+                    solved_dec_jnow,
+                    status.ra_jnow_deg,
+                    status.dec_jnow_deg,
+                );
+                (status.ra_jnow_deg, status.dec_jnow_deg, sep)
             };
-            self.last_status = Some(status);
-            let rb_sep = angular_separation_deg(
-                solved_ra_jnow,
-                solved_dec_jnow,
-                status.ra_jnow_deg,
-                status.dec_jnow_deg,
-            );
+            self.record_class_a_sky_offset(solved_ra_jnow, solved_dec_jnow, rb_ra, rb_dec, rb_sep);
+            if let Some(status) = self.last_status {
+                self.publish_estimated_j2000(&status);
+            }
             if rb_sep > CLASS_A_MAX_OFFSET_CENTER_DEG {
                 warn!(
                     "Mount rejected sync (offset {:.2}° > {:.0}°); skipping syncless re-GoTo",
@@ -3947,11 +4065,11 @@ impl MountController {
                 rb_sep,
                 fine_passes_done + 1
             );
-            offset_jnow_by_sky_delta(
+            transport_sky_coord(
                 solved_ra_jnow,
                 solved_dec_jnow,
-                status.ra_jnow_deg,
-                status.dec_jnow_deg,
+                rb_ra,
+                rb_dec,
                 target_ra_jnow,
                 target_dec_jnow,
             )
@@ -4025,8 +4143,7 @@ impl MountController {
                     "Disarming Target Lock: mount jumped {:.2}° off target (> {:.1}°); syncing to current sky",
                     err_deg, TARGET_LOCK_MAX_DRIFT_DEG
                 );
-                self.needs_bg_sync = true;
-                self.sync_rejected = false;
+                self.rearm_bg_sync();
                 self.clear_target_lock();
                 self.handle_background_sync(solved_ra_j2000, solved_dec_j2000);
             }
@@ -4237,6 +4354,7 @@ impl MountController {
                     mount_err
                 );
                 self.needs_bg_sync = false;
+                self.sky_offset = None;
                 self.update_wants_solve();
                 if is_class_b {
                     self.finish_goto_tracking(MountUiState::Tracking, None);
@@ -4245,17 +4363,29 @@ impl MountController {
                         .set_state_and_notice(MountUiState::Tracking, None);
                 }
             }
-            Ok(Err(offset_deg)) => {
+            Ok(Err(rej)) => {
                 warn!(
                     "Background mount sync rejected (readback offset {:.2}°)",
-                    offset_deg
+                    rej.offset_deg
                 );
                 self.sync_rejected = true;
+                if !is_class_b {
+                    self.record_class_a_sky_offset(
+                        solved_ra_jnow,
+                        solved_dec_jnow,
+                        rej.readback_jnow.0,
+                        rej.readback_jnow.1,
+                        rej.offset_deg,
+                    );
+                }
                 self.update_wants_solve();
                 let cur_state = self.handle.telemetry().state;
                 self.handle.set_state_and_notice(
                     cur_state,
-                    Some(format!("Mount rejected sync (offset {:.2}°)", offset_deg)),
+                    Some(format!(
+                        "Mount rejected sync (offset {:.2}°)",
+                        rej.offset_deg
+                    )),
                 );
             }
             Err(e) => {
@@ -4371,6 +4501,7 @@ impl MountController {
         self.driver = None;
         self.active_cancel = MountCancel::never();
         self.last_status = None;
+        self.sky_offset = None;
         self.hc_slewing = false;
         self.site_synced = false;
         self.last_passive_sample = None;
@@ -4379,7 +4510,7 @@ impl MountController {
         self.handle.connected.store(false, Ordering::Release);
         self.handle.clear_manual_slew_slot();
         self.handle.goto_active.store(false, Ordering::Release);
-        self.handle.clear_slewing(was_slewing);
+        self.handle.clear_slewing_and_estimate(was_slewing);
 
         match mode {
             DisconnectMode::Reconnect if self.config.is_some() => {
@@ -4609,7 +4740,7 @@ mod tests {
             Ok(true)
         }
 
-        fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>> {
+        fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>> {
             let mut st = self.shared.lock().unwrap();
             st.sync_calls.push((ra_deg, dec_deg));
             if st.sync_accepts {
@@ -4617,7 +4748,20 @@ mod tests {
                 st.status.dec_jnow_deg = dec_deg;
                 Ok(Ok(()))
             } else {
-                Ok(Err(st.sync_reject_offset))
+                let offset_deg = if st.sync_reject_offset > 0.0 {
+                    st.sync_reject_offset
+                } else {
+                    angular_separation_deg(
+                        ra_deg,
+                        dec_deg,
+                        st.status.ra_jnow_deg,
+                        st.status.dec_jnow_deg,
+                    )
+                };
+                Ok(Err(SyncRejection {
+                    offset_deg,
+                    readback_jnow: (st.status.ra_jnow_deg, st.status.dec_jnow_deg),
+                }))
             }
         }
 
@@ -7138,5 +7282,158 @@ mod tests {
         handle.shutdown();
         let (_, seq_after_second) = handle.telemetry_with_seq();
         assert_eq!(seq_after_first, seq_after_second);
+    }
+
+    #[test]
+    fn jnow_to_j2000_roundtrip_and_transport_sky_coord() {
+        let ts = Arc::new(Timescale::default());
+        let (ra_jnow, dec_jnow) = j2000_to_jnow(123.456, 37.89, &ts);
+        let (ra_rt, dec_rt) = jnow_to_j2000(ra_jnow, dec_jnow, &ts);
+        assert!(angular_separation_deg(123.456, 37.89, ra_rt, dec_rt) < 1e-4);
+
+        // Transporting an optical center 5 deg South of target along a +30 deg RA slew preserves the 5 deg separation.
+        let (c_ra, c_dec) = transport_sky_coord(100.0, 20.0, 130.0, 20.0, 100.0, 15.0);
+        assert!(angular_separation_deg(130.0, 20.0, c_ra, c_dec) - 5.0 < 1e-3);
+        assert!((c_dec - 15.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+        const EXACT_TOL_DEG: f64 = 0.05;
+        const OFFSET_TOL_DEG: f64 = 0.25;
+
+        let ts = Arc::new(Timescale::default());
+        let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
+        let mut timings = fast_timings();
+        timings.min_solve_timeout = WAIT_TIMEOUT;
+        timings.max_solve_timeout = WAIT_TIMEOUT;
+        let tm = start_mock_controller(mock.clone(), timings);
+        let handle = &tm.handle;
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            WAIT_TIMEOUT,
+        );
+
+        assert!(handle.active_estimate_j2000().is_none());
+
+        // Live J2000 estimate streams during Slewing and persists post-stop until on_solved matches slew_epoch.
+        let (ra1_jnow, dec1_jnow) = j2000_to_jnow(120.0, 35.0, &ts);
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 4;
+            st.status.ra_jnow_deg = ra1_jnow;
+            st.status.dec_jnow_deg = dec1_jnow;
+        }
+        handle.goto(120.0, 35.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            WAIT_TIMEOUT,
+        );
+        wait_until(
+            || {
+                handle.active_estimate_j2000().is_some_and(|(ra, dec)| {
+                    angular_separation_deg(ra, dec, 120.0, 35.0) < EXACT_TOL_DEG
+                })
+            },
+            WAIT_TIMEOUT,
+        );
+        wait_until(
+            || handle.telemetry().state == MountUiState::Centering,
+            WAIT_TIMEOUT,
+        );
+        let post_stop_est = handle
+            .active_estimate_j2000()
+            .expect("estimate must persist post-stop");
+        assert!(
+            angular_separation_deg(post_stop_est.0, post_stop_est.1, 120.0, 35.0) < EXACT_TOL_DEG
+        );
+
+        let epoch = handle.slew_epoch();
+        handle.on_solved(120.0, 35.0, epoch);
+        assert!(handle.active_estimate_j2000().is_none());
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            WAIT_TIMEOUT,
+        );
+
+        // Class A syncless offset inverse maps shifted readback to true sky J2000 and persists across target #2.
+        let (ra2_jnow, dec2_jnow) = j2000_to_jnow(140.0, 30.0, &ts);
+        {
+            let mut st = mock.lock().unwrap();
+            st.sync_accepts = false;
+            st.sync_reject_offset = 0.0;
+            st.slew_polls_remaining = 1;
+            st.status.ra_jnow_deg = ra2_jnow;
+            st.status.dec_jnow_deg = dec2_jnow;
+        }
+        handle.goto(140.0, 30.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Centering,
+            WAIT_TIMEOUT,
+        );
+        let ep1 = handle.slew_epoch();
+        let gotos_before = mock.lock().unwrap().goto_calls.len();
+        handle.on_solved(140.0, 25.0, ep1);
+        wait_until(
+            || {
+                mock.lock().unwrap().goto_calls.len() > gotos_before
+                    && handle.telemetry().state == MountUiState::Centering
+                    && !handle.is_physically_slewing()
+                    && handle.slew_epoch() > ep1
+            },
+            WAIT_TIMEOUT,
+        );
+        let fine_cmd = *mock.lock().unwrap().goto_calls.last().unwrap();
+        {
+            let mut st = mock.lock().unwrap();
+            st.status.ra_jnow_deg = fine_cmd.0;
+            st.status.dec_jnow_deg = fine_cmd.1;
+        }
+        wait_until(
+            || {
+                handle.active_estimate_j2000().is_some_and(|(ra, dec)| {
+                    angular_separation_deg(ra, dec, 140.0, 30.0) < OFFSET_TOL_DEG
+                })
+            },
+            WAIT_TIMEOUT,
+        );
+        let ep2 = handle.slew_epoch();
+        handle.on_solved(140.0, 30.0, ep2);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Tracking,
+            WAIT_TIMEOUT,
+        );
+
+        let (ra3_jnow, dec3_jnow) = j2000_to_jnow(160.0, 30.0, &ts);
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 3;
+            st.status.ra_jnow_deg = ra3_jnow;
+            st.status.dec_jnow_deg = dec3_jnow;
+        }
+        handle.goto(160.0, 30.0);
+        wait_until(
+            || handle.telemetry().state == MountUiState::Slewing,
+            WAIT_TIMEOUT,
+        );
+        let (exp_ra3, exp_dec3) = transport_sky_coord(140.0, 30.0, 140.0, 25.0, 160.0, 30.0);
+        wait_until(
+            || {
+                handle.active_estimate_j2000().is_some_and(|(ra, dec)| {
+                    angular_separation_deg(ra, dec, exp_ra3, exp_dec3) < OFFSET_TOL_DEG
+                })
+            },
+            WAIT_TIMEOUT,
+        );
+    }
+
+    #[test]
+    fn class_b_uncalibrated_suppresses_active_estimate() {
+        let (_ts, _sim, tm) = start_sim_class_b(0.4, 0.7, Matrix3::identity(), None, 2);
+        let handle = &tm.handle;
+        handle.mark_slew_started();
+        sleep(fast_timings().poll_interval_idle * 3);
+        assert!(handle.active_estimate_j2000().is_none());
     }
 }

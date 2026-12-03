@@ -17,8 +17,8 @@ use log::{info, trace};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
     MountCancel, MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, StartTrackingOutcome,
-    TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly, connect_tcp_stream,
-    invalid_data,
+    SyncRejection, TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly,
+    connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
@@ -334,7 +334,7 @@ impl MountDriver for IoptronMount {
         self.send_action(cmd)
     }
 
-    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), f64>> {
+    fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>> {
         let target_ok = self.set_target_ra_dec_jnow(ra_deg, dec_deg)?;
         let cm_ok = if target_ok {
             self.send_action(":CM#")?
@@ -343,12 +343,15 @@ impl MountDriver for IoptronMount {
         };
 
         let (rb_ra, rb_dec) = self.read_equatorial_jnow()?;
-        let offset = angular_separation_deg(ra_deg, dec_deg, rb_ra, rb_dec);
+        let offset_deg = angular_separation_deg(ra_deg, dec_deg, rb_ra, rb_dec);
 
-        if cm_ok && offset < SYNC_READBACK_MAX_ERROR_DEG {
+        if cm_ok && offset_deg < SYNC_READBACK_MAX_ERROR_DEG {
             Ok(Ok(()))
         } else {
-            Ok(Err(offset))
+            Ok(Err(SyncRejection {
+                offset_deg,
+                readback_jnow: (rb_ra, rb_dec),
+            }))
         }
     }
 
