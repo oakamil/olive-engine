@@ -16,9 +16,8 @@ use log::{info, trace};
 
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
-    MountCancel, MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, StartTrackingOutcome,
-    SyncRejection, TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly,
-    connect_tcp_stream, invalid_data,
+    MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome, SyncRejection, TcpConnector,
+    angular_separation_deg, cancelled_err, close_tcp_cleanly, connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
@@ -335,24 +334,17 @@ impl MountDriver for IoptronMount {
     }
 
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>> {
-        let target_ok = self.set_target_ra_dec_jnow(ra_deg, dec_deg)?;
-        let cm_ok = if target_ok {
-            self.send_action(":CM#")?
-        } else {
-            false
-        };
+        if self.set_target_ra_dec_jnow(ra_deg, dec_deg)? && self.send_action(":CM#")? {
+            // V3.10 mounts (e.g. HAZ31) update `:GEP#` asynchronously after `:CM#`.
+            return Ok(Ok(()));
+        }
 
         let (rb_ra, rb_dec) = self.read_equatorial_jnow()?;
         let offset_deg = angular_separation_deg(ra_deg, dec_deg, rb_ra, rb_dec);
-
-        if cm_ok && offset_deg < SYNC_READBACK_MAX_ERROR_DEG {
-            Ok(Ok(()))
-        } else {
-            Ok(Err(SyncRejection {
-                offset_deg,
-                readback_jnow: (rb_ra, rb_dec),
-            }))
-        }
+        Ok(Err(SyncRejection {
+            offset_deg,
+            readback_jnow: (rb_ra, rb_dec),
+        }))
     }
 
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome> {
@@ -1024,6 +1016,59 @@ mod tests {
         assert!(cmds.iter().any(|c| c == ":MS1#"));
         assert!(cmds.iter().any(|c| c == ":ST0#"));
         assert!(cmds.iter().any(|c| c == ":Q#"));
+        // Only `poll()` queries `:GEP#`; `sync_jnow()` trusts `:CM#`'s `'1'` ack.
+        assert_eq!(cmds.iter().filter(|c| c.as_str() == ":GEP#").count(), 1);
+    }
+
+    #[test]
+    fn test_sync_jnow_stale_readback_ack_and_explicit_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let read_hash_cmd = |s: &mut TcpStream| {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    s.read_exact(&mut b).unwrap();
+                    buf.push(b[0]);
+                    if b[0] == b'#' {
+                        return String::from_utf8(buf).unwrap();
+                    }
+                }
+            };
+            assert_eq!(read_hash_cmd(&mut sock), ":MountInfo#");
+            sock.write_all(b"0035").unwrap();
+            assert_eq!(read_hash_cmd(&mut sock), ":GLS#");
+            sock.write_all(b"-4407120045982000110111#").unwrap();
+
+            // 1) `:CM#` replies `'1'` -> succeeds immediately without querying `:GEP#`.
+            assert!(read_hash_cmd(&mut sock).starts_with(":SRA"));
+            sock.write_all(b"1").unwrap();
+            assert!(read_hash_cmd(&mut sock).starts_with(":Sd"));
+            sock.write_all(b"1").unwrap();
+            assert_eq!(read_hash_cmd(&mut sock), ":CM#");
+            sock.write_all(b"1").unwrap();
+
+            // 2) `:CM#` replies `'0'` -> queries `:GEP#` and reports `SyncRejection`.
+            assert!(read_hash_cmd(&mut sock).starts_with(":SRA"));
+            sock.write_all(b"1").unwrap();
+            assert!(read_hash_cmd(&mut sock).starts_with(":Sd"));
+            sock.write_all(b"1").unwrap();
+            assert_eq!(read_hash_cmd(&mut sock), ":CM#");
+            sock.write_all(b"0").unwrap();
+            assert_eq!(read_hash_cmd(&mut sock), ":GEP#");
+            let stale = format_mock_equatorial(IoptronDialect::V310, 10.0, 20.0);
+            sock.write_all(stale.as_bytes()).unwrap();
+        });
+
+        let mut m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
+        assert!(m.sync_jnow(45.0, 20.0).unwrap().is_ok());
+
+        let rej = m.sync_jnow(45.0, 20.0).unwrap().unwrap_err();
+        assert!((rej.readback_jnow.0 - 10.0).abs() < 1e-4);
+        assert!((rej.readback_jnow.1 - 20.0).abs() < 1e-4);
+        assert!(rej.offset_deg > 30.0);
     }
 
     #[test]

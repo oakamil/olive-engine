@@ -381,8 +381,8 @@ trait MountDriver: Send {
     fn restore_sky_model(&mut self, _saved: GimbalSkyModel) {}
     fn poll(&mut self) -> IoResult<MountRawStatus>;
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool>;
-    /// Syncs the mount to `(ra_deg, dec_deg)` JNow and verifies readback (or resets Class B
-    /// calibration on a physical move). Returns `Ok(Err(SyncRejection))` if hardware sync is rejected.
+    /// Syncs the mount to `(ra_deg, dec_deg)` JNow (trusting Class A accept acks on wire and
+    /// updating/resetting Class B calibration). Returns `Ok(Err(SyncRejection))` if sync is rejected.
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>>;
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome>;
     fn stop_tracking(&mut self) -> IoResult<bool>;
