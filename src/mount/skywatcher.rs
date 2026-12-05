@@ -341,7 +341,8 @@ impl RawAxisMount for SkyWatcherMount {
     fn is_slewing(&mut self) -> IoResult<bool> {
         let s1 = self.query_status(1)?;
         let s2 = self.query_status(2)?;
-        Ok((s1.running && !s1.rate_mode) || (s2.running && !s2.rate_mode))
+        Ok((s1.running && (!s1.rate_mode || s1.high_speed))
+            || (s2.running && (!s2.rate_mode || s2.high_speed)))
     }
 
     fn goto_axes_rad(&mut self, ax1_rad: f64, ax2_rad: f64) -> IoResult<()> {
@@ -364,6 +365,10 @@ impl RawAxisMount for SkyWatcherMount {
     fn set_rates_rad_per_sec(&mut self, rate1: f64, rate2: f64) -> IoResult<()> {
         self.set_axis_rate_rad_per_sec(0, rate1, false)?;
         self.set_axis_rate_rad_per_sec(1, rate2, false)
+    }
+
+    fn invalidate_rate_cache(&mut self) {
+        self.last_high_speed_ticks = [None, None];
     }
 
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()> {
@@ -748,12 +753,15 @@ mod tests {
             .unwrap();
         // Zero-offset goto on axis 2 while tracking must still stop axis 2!
         m.goto_axes_rad(target1 + 0.1, target2).unwrap();
-        // Manual slew at speed 6 (128x) must enter :G3 high-speed, speed 6->9 must stop first,
-        // and stop must halt cleanly.
+        // Manual slew at speed 6 (128x) must enter :G3 high-speed (reported as slewing),
+        // speed 6->9 must stop first, and stop must halt cleanly.
         m.manual_slew(1, 0, 6).unwrap();
+        assert!(m.is_slewing().unwrap());
         m.manual_slew(1, 0, 6).unwrap();
         m.manual_slew(1, -1, 9).unwrap();
+        assert!(m.is_slewing().unwrap());
         m.manual_slew(0, 0, 0).unwrap();
+        assert!(!m.is_slewing().unwrap());
         m.abort().unwrap();
         // wait_until_stopped after abort() polls :f until stopped, and stationary fast-path
         // sends no extra :K commands.

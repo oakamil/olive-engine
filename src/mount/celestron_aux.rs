@@ -338,6 +338,10 @@ impl RawAxisMount for CelestronAuxMount {
         self.set_axis_rate_steps(1, r2, false, true)
     }
 
+    fn invalidate_rate_cache(&mut self) {
+        self.last_rates = [None, None];
+    }
+
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()> {
         let hi0 = self.manual_slew_axis(0, axis1_dir, speed)?;
         let hi1 = self.manual_slew_axis(1, axis2_dir, speed)?;

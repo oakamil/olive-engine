@@ -2193,6 +2193,7 @@ impl MountController {
             | ControllerState::Homing { .. }
             | ControllerState::WaitingPostStopSolve { .. }
             | ControllerState::Calibrating { .. } => self.timings.poll_interval_slewing,
+            ControllerState::Idle if self.hc_slewing => self.timings.poll_interval_slewing,
             ControllerState::Idle | ControllerState::Disconnected => {
                 self.timings.poll_interval_idle
             }
@@ -2265,7 +2266,9 @@ impl MountController {
                 };
                 if raw.is_slewing {
                     *slew_seen = true;
-                } else if *slew_seen || started_at.elapsed() >= self.timings.coarse_start_grace {
+                } else if *slew_seen
+                    || now.saturating_duration_since(started_at) >= self.timings.coarse_start_grace
+                {
                     if is_ax1 {
                         self.advance_cal_slew_to_wait(post_action, |epoch, deadline| {
                             CalStep::WaitAx1Solve { epoch, deadline }
@@ -2297,7 +2300,9 @@ impl MountController {
                 if raw.is_slewing {
                     *slew_seen = true;
                     *stop_confirm_polls = 0;
-                } else if *slew_seen || started_at.elapsed() >= self.timings.homing_start_grace {
+                } else if *slew_seen
+                    || now.saturating_duration_since(started_at) >= self.timings.homing_start_grace
+                {
                     let done = if *slew_seen {
                         *stop_confirm_polls = stop_confirm_polls.saturating_add(1);
                         let needed = if raw.at_zero {
@@ -2340,7 +2345,7 @@ impl MountController {
                 } else {
                     self.timings.fine_start_grace
                 };
-                if *slew_seen || started_at.elapsed() >= grace {
+                if *slew_seen || now.saturating_duration_since(started_at) >= grace {
                     let post_stop_epoch = self.handle.clear_slewing(true);
 
                     if let Some(SafetyEvent::Slew(msg)) = raw.safety_notice {
@@ -2399,9 +2404,12 @@ impl MountController {
 
                 let ui_state = raw.effective_ui_state(goto_ready);
                 if raw.is_slewing && !self.hc_slewing {
+                    info!("External mount slew detected");
                     self.hc_slewing = true;
+                    self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
                     self.handle.mark_slew_started();
                 } else if !raw.is_slewing && self.hc_slewing {
+                    info!("External mount slew settled");
                     self.hc_slewing = false;
                     self.rearm_bg_sync();
                     self.update_wants_solve();
@@ -2495,13 +2503,21 @@ impl MountController {
                         self.active_cancel = cancel;
                         self.last_status = Some(status);
                         self.hc_slewing = status.is_slewing;
+                        if status.is_slewing {
+                            self.handle.mark_slew_started();
+                        }
                         self.site_synced = site_synced;
                         self.reset_sky_alignment(&status);
                         self.state = ControllerState::Idle;
                         self.next_reconnect_at = None;
                         self.reconnect_failures = 0;
                         self.last_connect_err = None;
-                        self.next_poll_at = Instant::now() + self.timings.poll_interval_idle;
+                        self.next_poll_at = Instant::now()
+                            + if status.is_slewing {
+                                self.timings.poll_interval_slewing
+                            } else {
+                                self.timings.poll_interval_idle
+                            };
                         // Discard any stale abort or manual slew requested while disconnected.
                         self.handle.abort_flag.store(false, Ordering::SeqCst);
                         self.handle.clear_manual_slew_slot();
@@ -3701,6 +3717,7 @@ impl MountController {
                         }
                     }
                 } else {
+                    warn!("Class B auto-calibration failed to converge; resetting sky model");
                     driver.reset_calibration();
                     self.last_passive_sample = None;
                     self.handle.set_goto_ready(false);
@@ -3727,6 +3744,7 @@ impl MountController {
             return;
         }
 
+        info!("Aborting active mount motion");
         let resume_tracking = match self.state {
             ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => true,
             ControllerState::ManualSlewing { was_tracking, .. } => was_tracking,

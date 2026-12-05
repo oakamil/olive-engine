@@ -35,8 +35,28 @@ const TRACK_TRIM_GAIN: f64 = 0.2;
 const RECONNECT_VERIFY_MAX_ERR_DEG: f64 = 2.0;
 const MAX_SKY_ERROR_DEG: f64 = 180.0;
 const SLEW_START_GRACE: Duration = Duration::from_millis(350);
+/// Reject cross-axis encoder baselines when a >=500 ms UDP/AUX retry skewed the two axis reads.
+const MAX_CLEAN_AXIS_READ: Duration = Duration::from_millis(200);
 const MAX_GOTO_CONTINUATION_LEGS: u8 = 4;
 const MIN_GOTO_LEG_PROGRESS_RAD: f64 = PI / 180.0;
+const ARCSEC_TO_RAD: f64 = PI / (180.0 * 3_600.0);
+/// Skip redundant tracking rate updates when direction matches within `0.15"/s` (`< 0.75"` max lag).
+const TRACK_RATE_DEADBAND_RAD_S: f64 = 0.15 * ARCSEC_TO_RAD;
+const EXT_SLEW_RATE_MARGIN: f64 = 0.15;
+const EXT_SLEW_START_BASE_RAD: f64 = 12.0 * ARCSEC_TO_RAD;
+const EXT_SLEW_START_RATE_RAD_S: f64 = 2.0 * SIDEREAL_RAD_PER_SEC;
+const EXT_SLEW_STOP_BASE_RAD: f64 = 5.0 * ARCSEC_TO_RAD;
+/// Exceeds 1x sidereal so hardware that resumes sidereal tracking on HC release still settles.
+const EXT_SLEW_STOP_RATE_RAD_S: f64 = 1.5 * SIDEREAL_RAD_PER_SEC;
+const EXT_SLEW_MIN_DT_SECS: f64 = 0.05;
+
+fn axis_exceeded_expected(delta: f64, dt: f64, cmd_rate: f64) -> bool {
+    let expected = cmd_rate * dt;
+    // Distance outside [0, expected] so worm backlash or lag toward 0 never false-triggers.
+    let excess = (delta - 0.5 * expected).abs() - 0.5 * expected.abs();
+    let rate_tol = (EXT_SLEW_START_RATE_RAD_S * dt).max(cmd_rate.abs() * EXT_SLEW_RATE_MARGIN * dt);
+    excess > EXT_SLEW_START_BASE_RAD + rate_tol
+}
 
 /// Unwraps 24-bit unsigned motor encoder counts (`0..2^24`) into continuous signed steps.
 pub(super) struct AxisUnwrapper {
@@ -87,6 +107,8 @@ pub(super) trait RawAxisMount: Send {
     }
     /// Sets continuous tracking velocities `(rad/sec, rad/sec)` on both axes.
     fn set_rates_rad_per_sec(&mut self, rate1: f64, rate2: f64) -> IoResult<()>;
+    /// Clears any cached tracking velocity state after external motion may have altered hardware rates.
+    fn invalidate_rate_cache(&mut self) {}
     /// Commands continuous manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
     /// or stops and waits for deceleration settle when `(0, 0, _)` or `speed == 0`.
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()>;
@@ -119,6 +141,10 @@ pub(super) struct KinematicMount<M: RawAxisMount> {
     our_slew_started_at: Option<Instant>,
     our_slew_seen: bool,
     track_target_jnow: Option<(f64, f64)>,
+    cmd_rates: Option<(f64, f64)>,
+    last_axes_sample: Option<(f64, f64, Instant)>,
+    /// `Some(was_tracking)` while an external/hand-controller slew is in progress.
+    ext_slew_was_tracking: Option<bool>,
 }
 
 impl<M: RawAxisMount> KinematicMount<M> {
@@ -137,6 +163,9 @@ impl<M: RawAxisMount> KinematicMount<M> {
             our_slew_started_at: None,
             our_slew_seen: false,
             track_target_jnow: None,
+            cmd_rates: None,
+            last_axes_sample: None,
+            ext_slew_was_tracking: None,
         }
     }
 
@@ -166,14 +195,28 @@ impl<M: RawAxisMount> KinematicMount<M> {
         (secs * 1000.0).round() as i64
     }
 
-    fn clear_motion_state(&mut self) {
-        self.tracking = false;
-        self.manual_moving = false;
+    fn reset_slew_and_rate_state(&mut self) {
         self.pending_goto = None;
         self.in_continuation_leg = false;
         self.our_slew_started_at = None;
         self.our_slew_seen = false;
+        self.cmd_rates = None;
+        self.last_axes_sample = None;
+        self.ext_slew_was_tracking = None;
+    }
+
+    fn clear_motion_state(&mut self) {
+        self.tracking = false;
+        self.manual_moving = false;
         self.track_target_jnow = None;
+        self.reset_slew_and_rate_state();
+    }
+
+    fn finish_local_sync(&mut self, ra_deg: f64, dec_deg: f64) {
+        if self.tracking {
+            self.track_target_jnow = Some((ra_deg, dec_deg));
+        }
+        self.last_axes_sample = None;
     }
 
     fn model_sky_error_deg(
@@ -238,10 +281,10 @@ impl<M: RawAxisMount> KinematicMount<M> {
             _ => (final_t1, final_t2, None),
         };
         self.raw.goto_axes_rad(leg_t1, leg_t2)?;
+        self.reset_slew_and_rate_state();
         self.pending_goto = next_pending;
         self.in_continuation_leg = is_continuation;
         self.our_slew_started_at = Some(Instant::now());
-        self.our_slew_seen = false;
         Ok(())
     }
 
@@ -277,9 +320,7 @@ impl<M: RawAxisMount> KinematicMount<M> {
                         "Tracking stopped — meridian limit reached (GoTo to flip)"
                     }
                 };
-                self.tracking = false;
-                self.track_target_jnow = None;
-                self.raw.abort()?;
+                self.abort()?;
                 return Ok(Some(notice));
             }
         };
@@ -297,9 +338,174 @@ impl<M: RawAxisMount> KinematicMount<M> {
             .clamp(-SIDEREAL_RAD_PER_SEC, SIDEREAL_RAD_PER_SEC);
         let rate1 = (v1 + trim1).clamp(-MAX_TRACK_RATE_RAD_PER_SEC, MAX_TRACK_RATE_RAD_PER_SEC);
         let rate2 = (v2 + trim2).clamp(-MAX_TRACK_RATE_RAD_PER_SEC, MAX_TRACK_RATE_RAD_PER_SEC);
-
-        self.raw.set_rates_rad_per_sec(rate1, rate2)?;
+        let eff = |r: f64| {
+            if !r.is_finite() || r.abs() < MIN_RATE_RAD_PER_SEC {
+                0.0
+            } else {
+                r
+            }
+        };
+        let (r1, r2) = (eff(rate1), eff(rate2));
+        let same_band = |cur: f64, prev: f64| {
+            if cur == 0.0 || prev == 0.0 {
+                cur == prev
+            } else {
+                cur.signum() == prev.signum() && (cur - prev).abs() < TRACK_RATE_DEADBAND_RAD_S
+            }
+        };
+        if !self
+            .cmd_rates
+            .is_some_and(|(p1, p2)| same_band(r1, p1) && same_band(r2, p2))
+        {
+            let reset_baseline = self
+                .cmd_rates
+                .is_none_or(|(p1, p2)| p1 * r1 < 0.0 || p2 * r2 < 0.0);
+            self.raw.set_rates_rad_per_sec(r1, r2)?;
+            self.cmd_rates = Some((r1, r2));
+            if reset_baseline {
+                self.last_axes_sample = None;
+            }
+        }
         Ok(None)
+    }
+
+    fn poll_at(
+        &mut self,
+        raw_slewing: bool,
+        ax1: f64,
+        ax2: f64,
+        clean_read: bool,
+        now_inst: Instant,
+        now: DateTime<Utc>,
+    ) -> IoResult<MountRawStatus> {
+        let mut is_slewing = true;
+        let mut in_start_grace = false;
+        let mut safety_notice = None;
+
+        // Low-speed rate-mode and AUX manual slews report false from raw.is_slewing() and must bypass host tracking.
+        if !self.manual_moving {
+            is_slewing = raw_slewing;
+
+            if let Some(started_at) = self.our_slew_started_at {
+                self.last_axes_sample = None;
+                if raw_slewing {
+                    self.our_slew_seen = true;
+                    self.in_continuation_leg = false;
+                } else {
+                    in_start_grace = !self.our_slew_seen
+                        && now_inst.saturating_duration_since(started_at) < SLEW_START_GRACE;
+                    if in_start_grace && self.in_continuation_leg {
+                        // Keep reporting slewing during a continuation leg's start grace so the controller
+                        // (which already observed `slew_seen == true` on leg 1) never exits Slewing early.
+                        is_slewing = true;
+                    } else if !in_start_grace {
+                        self.in_continuation_leg = false;
+                        if let Some(pending) = self.pending_goto {
+                            let cur_err = (pending.final_t1 - ax1)
+                                .abs()
+                                .max((pending.final_t2 - ax2).abs());
+                            let stalled = pending.remaining_legs == 0
+                                || (pending.prev_max_err - cur_err) < MIN_GOTO_LEG_PROGRESS_RAD;
+                            if stalled {
+                                warn!(
+                                    "Multi-leg GoTo stalled ({:.1}° remaining); aborting remaining legs",
+                                    cur_err.to_degrees()
+                                );
+                                self.abort()?;
+                                safety_notice = Some(SafetyEvent::Slew(
+                                    "GoTo stalled during meridian flip — check mount obstruction",
+                                ));
+                            } else {
+                                self.command_goto_leg(
+                                    ax1,
+                                    ax2,
+                                    pending.final_t1,
+                                    pending.final_t2,
+                                    pending.remaining_legs - 1,
+                                    true,
+                                )?;
+                                is_slewing = true;
+                            }
+                        } else {
+                            self.our_slew_started_at = None;
+                            self.our_slew_seen = false;
+                        }
+                    }
+                }
+            }
+
+            if self.our_slew_started_at.is_none()
+                && safety_notice.is_none()
+                && ax1.is_finite()
+                && ax2.is_finite()
+            {
+                let (r1, r2) = self.cmd_rates.unwrap_or((0.0, 0.0));
+                let (unexpected_delta, settled_delta) = if !clean_read {
+                    self.last_axes_sample = None;
+                    (false, false)
+                } else if let Some((p1, p2, prev_at)) = self.last_axes_sample {
+                    let dt = now_inst.saturating_duration_since(prev_at).as_secs_f64();
+                    if dt < EXT_SLEW_MIN_DT_SECS {
+                        (false, false)
+                    } else {
+                        self.last_axes_sample = Some((ax1, ax2, now_inst));
+                        let (d1, d2) = (ax1 - p1, ax2 - p2);
+                        let unexpected = self.is_calibrated()
+                            && (axis_exceeded_expected(d1, dt, r1)
+                                || axis_exceeded_expected(d2, dt, r2));
+                        let stop_tol = EXT_SLEW_STOP_BASE_RAD + EXT_SLEW_STOP_RATE_RAD_S * dt;
+                        (unexpected, d1.abs() <= stop_tol && d2.abs() <= stop_tol)
+                    }
+                } else {
+                    self.last_axes_sample = Some((ax1, ax2, now_inst));
+                    (false, false)
+                };
+
+                if raw_slewing
+                    || unexpected_delta
+                    || (self.ext_slew_was_tracking.is_some() && !settled_delta)
+                {
+                    // External/hand-controller slew (or Freedom Find push): yield tracking until settled.
+                    if self.ext_slew_was_tracking.is_none() {
+                        self.ext_slew_was_tracking = Some(self.tracking);
+                        self.raw.invalidate_rate_cache();
+                    }
+                    self.tracking = false;
+                    self.track_target_jnow = None;
+                    self.cmd_rates = None;
+                    is_slewing = true;
+                } else {
+                    if let Some(was_tracking) = self.ext_slew_was_tracking.take() {
+                        if was_tracking && self.is_calibrated() {
+                            self.track_target_jnow =
+                                self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
+                            self.tracking = self.track_target_jnow.is_some();
+                        }
+                    }
+                    if self.tracking && self.is_calibrated() {
+                        safety_notice = self
+                            .refresh_tracking(ax1, ax2, now)?
+                            .map(SafetyEvent::Tracking);
+                    }
+                }
+            }
+        }
+
+        let (ra_jnow_deg, dec_jnow_deg) = self
+            .model
+            .axes_to_jnow(ax1, ax2, now, &self.timescale)
+            .unwrap_or((0.0, 0.0));
+
+        Ok(MountRawStatus {
+            is_slewing,
+            is_tracking: self.tracking && !is_slewing && !in_start_grace,
+            is_parked: false,
+            at_zero: false,
+            gps_locked: self.model.has_site(),
+            ra_jnow_deg,
+            dec_jnow_deg,
+            safety_notice,
+        })
     }
 }
 
@@ -348,106 +554,17 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     }
 
     fn poll(&mut self) -> IoResult<MountRawStatus> {
-        let (ax1, ax2) = self.raw.read_axes_rad()?;
-        let now = Utc::now();
-
-        // Rate-mode manual slews report false from raw.is_slewing(), so short-circuit before poll/tracking.
-        if self.manual_moving {
-            let (ra_jnow_deg, dec_jnow_deg) = self
-                .model
-                .axes_to_jnow(ax1, ax2, now, &self.timescale)
-                .unwrap_or((0.0, 0.0));
-            return Ok(MountRawStatus {
-                is_slewing: true,
-                is_tracking: false,
-                is_parked: false,
-                at_zero: false,
-                gps_locked: self.model.has_site(),
-                ra_jnow_deg,
-                dec_jnow_deg,
-                safety_notice: None,
-            });
-        }
-
-        let mut is_slewing = self.raw.is_slewing()?;
-
-        let mut in_start_grace = false;
-        let mut safety_notice = None;
-        if is_slewing {
-            if self.our_slew_started_at.is_some() {
-                self.our_slew_seen = true;
-                self.in_continuation_leg = false;
-            } else {
-                // An external/hand-controller slew invalidates our previous tracking/slew target.
-                self.tracking = false;
-                self.pending_goto = None;
-                self.in_continuation_leg = false;
-                self.track_target_jnow = None;
-            }
+        // Query slew status BEFORE reading encoders so `raw_slewing == false` guarantees
+        // both axes came to rest prior to sampling `last_axes_sample`.
+        let raw_slewing = if self.manual_moving {
+            false
         } else {
-            in_start_grace = self
-                .our_slew_started_at
-                .is_some_and(|t| !self.our_slew_seen && t.elapsed() < SLEW_START_GRACE);
-            if in_start_grace && self.in_continuation_leg {
-                // Keep reporting slewing during a continuation leg's start grace so the controller
-                // (which already observed `slew_seen == true` on leg 1) never exits Slewing early.
-                is_slewing = true;
-            } else if !in_start_grace {
-                self.in_continuation_leg = false;
-                if let Some(pending) = self.pending_goto {
-                    let cur_err = (pending.final_t1 - ax1)
-                        .abs()
-                        .max((pending.final_t2 - ax2).abs());
-                    let stalled = pending.remaining_legs == 0
-                        || (pending.prev_max_err - cur_err) < MIN_GOTO_LEG_PROGRESS_RAD;
-                    if stalled {
-                        warn!(
-                            "Multi-leg GoTo stalled ({:.1}° remaining); aborting remaining legs",
-                            cur_err.to_degrees()
-                        );
-                        self.clear_motion_state();
-                        self.raw.abort()?;
-                        safety_notice = Some(SafetyEvent::Slew(
-                            "GoTo stalled during meridian flip — check mount obstruction",
-                        ));
-                    } else {
-                        self.command_goto_leg(
-                            ax1,
-                            ax2,
-                            pending.final_t1,
-                            pending.final_t2,
-                            pending.remaining_legs - 1,
-                            true,
-                        )?;
-                        is_slewing = true;
-                    }
-                } else {
-                    self.our_slew_started_at = None;
-                    self.our_slew_seen = false;
-                    if self.tracking && self.is_calibrated() {
-                        safety_notice = self
-                            .refresh_tracking(ax1, ax2, now)?
-                            .map(SafetyEvent::Tracking);
-                    }
-                }
-            }
-        }
-
-        let (ra_jnow_deg, dec_jnow_deg) = self
-            .model
-            .axes_to_jnow(ax1, ax2, now, &self.timescale)
-            .unwrap_or((0.0, 0.0));
-
-        Ok(MountRawStatus {
-            is_slewing,
-            is_tracking: self.tracking && !is_slewing && !in_start_grace,
-            is_parked: false,
-            at_zero: false,
-            gps_locked: self.model.has_site(),
-            ra_jnow_deg,
-            dec_jnow_deg,
-            safety_notice,
-        })
+            self.raw.is_slewing()?
+        };
+        let read_started = Instant::now();
+        let (ax1, ax2) = self.raw.read_axes_rad()?;
+        let clean_read = read_started.elapsed() < MAX_CLEAN_AXIS_READ;
+        self.poll_at(raw_slewing, ax1, ax2, clean_read, read_started, Utc::now())
     }
 
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool> {
@@ -495,9 +612,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                     "Restored Class B sky model verified on reconnect (residual {:.2}°)",
                     verify_err
                 );
-                if self.tracking {
-                    self.track_target_jnow = Some((ra_deg, dec_deg));
-                }
+                self.finish_local_sync(ra_deg, dec_deg);
                 return Ok(Ok(()));
             }
             info!(
@@ -525,15 +640,14 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 return Ok(Ok(()));
             }
             // Update track target only while actively tracking so paused syncs don't leave a stale target.
-            if self.tracking {
-                self.track_target_jnow = Some((ra_deg, dec_deg));
-            }
+            self.finish_local_sync(ra_deg, dec_deg);
             return Ok(Ok(()));
         }
 
         let is_cal = self
             .model
             .add_observation(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
+        self.last_axes_sample = None;
         if !is_cal {
             if was_samples == 0 && self.model.sample_count() > 0 {
                 info!("Class B initial plate solve recorded — GoTo ready");
@@ -561,10 +675,8 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         self.raw.wait_until_stopped()?;
         let (ax1, ax2) = self.raw.read_axes_rad()?;
         let now = Utc::now();
-        self.pending_goto = None;
-        self.in_continuation_leg = false;
-        self.our_slew_started_at = None;
-        self.our_slew_seen = false;
+        self.reset_slew_and_rate_state();
+        self.raw.invalidate_rate_cache();
         if !self.tracking || self.track_target_jnow.is_none() {
             self.track_target_jnow = self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
         }
@@ -619,6 +731,8 @@ mod tests {
     use super::*;
 
     use super::super::sky_model::{earth_vec_to_jnow, sph_to_unit_vec};
+    use chrono::TimeDelta;
+    use std::thread::sleep;
 
     struct LegSimMount {
         ax1: f64,
@@ -708,17 +822,10 @@ mod tests {
         km.sync_site_time(lat, lon, 0).unwrap();
 
         // Calibrate as ideal Northern Hemisphere GEM on East pier side (Dec = -20°).
-        let step = 5.0_f64.to_radians();
-        for (a1, a2) in [
-            (east_ax1, east_ax2),
-            (east_ax1, east_ax2 + step),
-            (east_ax1 + step, east_ax2 + step),
-        ] {
-            km.raw.ax1 = a1;
-            km.raw.ax2 = a2;
-            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
-            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
-        }
+        calibrate_sim(&mut km, east_ax1, east_ax2, now, |m, a1, a2| {
+            m.ax1 = a1;
+            m.ax2 = a2;
+        });
         assert!(km.is_calibrated());
         km.raw.ax1 = east_ax1;
         km.raw.ax2 = east_ax2;
@@ -778,13 +885,10 @@ mod tests {
             last_rates: None,
         };
         let mut km = KinematicMount::new(raw, ts.clone(), false);
-        let step = 5.0_f64.to_radians();
-        for (a1, a2) in [(0.2, 0.0), (0.2, step), (0.2 + step, step)] {
-            km.raw.ax1 = a1;
-            km.raw.ax2 = a2;
-            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
-            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
-        }
+        calibrate_sim(&mut km, 0.2, 0.0, Utc::now(), |m, a1, a2| {
+            m.ax1 = a1;
+            m.ax2 = a2;
+        });
 
         // At equator (cos_elev = 1.0), a 1.0° lag must clamp trim to 1x sidereal (total <= 2x sidereal),
         // never smearing centering exposures.
@@ -833,8 +937,56 @@ mod tests {
         ax1: f64,
         ax2: f64,
         coast_delta_rad: f64,
+        slew_polls_left: usize,
+        tail_decel_rad: f64,
         wait_calls: usize,
         last_rates: Option<(f64, f64)>,
+        rate_calls: usize,
+        cache_invalidations: usize,
+    }
+
+    impl CoastingSimMount {
+        fn new(ax1: f64, ax2: f64) -> Self {
+            Self {
+                ax1,
+                ax2,
+                coast_delta_rad: 0.0,
+                slew_polls_left: 0,
+                tail_decel_rad: 0.0,
+                wait_calls: 0,
+                last_rates: None,
+                rate_calls: 0,
+                cache_invalidations: 0,
+            }
+        }
+    }
+
+    fn calibrate_sim<M: RawAxisMount>(
+        km: &mut KinematicMount<M>,
+        ax1: f64,
+        ax2: f64,
+        t_utc: DateTime<Utc>,
+        set_axes: impl Fn(&mut M, f64, f64),
+    ) {
+        let step = 5.0_f64.to_radians();
+        let ts = km.timescale.clone();
+        for (a1, a2) in [(ax1, ax2), (ax1, ax2 + step), (ax1 + step, ax2 + step)] {
+            set_axes(&mut km.raw, a1, a2);
+            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), t_utc, &ts);
+            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
+        }
+    }
+
+    fn calibrate_coasting_sim(
+        ts: &Arc<Timescale>,
+        t_utc: DateTime<Utc>,
+    ) -> KinematicMount<CoastingSimMount> {
+        let mut km = KinematicMount::new(CoastingSimMount::new(0.2, 0.0), ts.clone(), false);
+        calibrate_sim(&mut km, 0.2, 0.0, t_utc, |m, a1, a2| {
+            m.ax1 = a1;
+            m.ax2 = a2;
+        });
+        km
     }
 
     impl RawAxisMount for CoastingSimMount {
@@ -848,14 +1000,29 @@ mod tests {
             Ok((self.ax1, self.ax2))
         }
         fn is_slewing(&mut self) -> IoResult<bool> {
+            if self.slew_polls_left > 0 {
+                self.slew_polls_left -= 1;
+                if self.slew_polls_left == 0 {
+                    self.ax1 += self.tail_decel_rad;
+                    self.tail_decel_rad = 0.0;
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
             Ok(self.coast_delta_rad != 0.0)
         }
-        fn goto_axes_rad(&mut self, _ax1_rad: f64, _ax2_rad: f64) -> IoResult<()> {
+        fn goto_axes_rad(&mut self, ax1_rad: f64, ax2_rad: f64) -> IoResult<()> {
+            self.ax1 = ax1_rad - self.tail_decel_rad;
+            self.ax2 = ax2_rad;
             Ok(())
         }
         fn set_rates_rad_per_sec(&mut self, rate1: f64, rate2: f64) -> IoResult<()> {
             self.last_rates = Some((rate1, rate2));
+            self.rate_calls += 1;
             Ok(())
+        }
+        fn invalidate_rate_cache(&mut self) {
+            self.cache_invalidations += 1;
         }
         fn manual_slew(&mut self, _a1: i8, _a2: i8, _speed: u8) -> IoResult<()> {
             Ok(())
@@ -874,21 +1041,7 @@ mod tests {
     #[test]
     fn test_start_tracking_waits_for_stop_settle_after_abort() {
         let ts = Arc::new(Timescale::default());
-        let raw = CoastingSimMount {
-            ax1: 0.2,
-            ax2: 0.0,
-            coast_delta_rad: 0.0,
-            wait_calls: 0,
-            last_rates: None,
-        };
-        let mut km = KinematicMount::new(raw, ts.clone(), false);
-        let step = 5.0_f64.to_radians();
-        for (a1, a2) in [(0.2, 0.0), (0.2, step), (0.2 + step, step)] {
-            km.raw.ax1 = a1;
-            km.raw.ax2 = a2;
-            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(a1, a2), Utc::now(), &ts);
-            assert!(km.sync_jnow(ra, dec).unwrap().is_ok());
-        }
+        let mut km = calibrate_coasting_sim(&ts, Utc::now());
 
         // Simulate coasting by 0.5° after abort; start_tracking must wait for settle before sampling.
         km.abort().unwrap();
@@ -901,5 +1054,131 @@ mod tests {
             .unwrap();
         let (locked_ra, locked_dec) = km.track_target_jnow.unwrap();
         assert!(angular_separation_deg(settled_ra, settled_dec, locked_ra, locked_dec) < 0.01);
+    }
+
+    #[test]
+    fn test_external_hc_slew_and_tracking_deadband() {
+        let ts = Arc::new(Timescale::default());
+        let mut km = calibrate_coasting_sim(&ts, Utc::now());
+
+        // 1) Deadband: steady EQ tracking (Dec rate == 0.0) skips redundant set_rates, while
+        //    lag > 1" (trim > 0.15"/s) updates hardware rates cleanly.
+        assert_eq!(km.start_tracking().unwrap(), StartTrackingOutcome::Started);
+        assert!(km.last_axes_sample.is_none());
+        let mut t_inst = Instant::now();
+        let mut t_utc = Utc::now();
+        let mut poll_step = |km: &mut KinematicMount<CoastingSimMount>,
+                             ax1: f64,
+                             ax2: f64,
+                             clean_read: bool,
+                             dt_ms: u64| {
+            t_inst += Duration::from_millis(dt_ms);
+            t_utc += TimeDelta::milliseconds(dt_ms as i64);
+            let raw_slewing = km.raw.is_slewing().unwrap();
+            (
+                km.poll_at(raw_slewing, ax1, ax2, clean_read, t_inst, t_utc)
+                    .unwrap(),
+                t_utc,
+            )
+        };
+
+        let calls_after_start = km.raw.rate_calls;
+        let (r1_cmd, r2_cmd) = km.cmd_rates.unwrap();
+        let (ax1_0, ax2_0) = (km.raw.ax1, km.raw.ax2);
+        let (st_steady, _) = poll_step(
+            &mut km,
+            ax1_0 + r1_cmd * 0.5,
+            ax2_0 + r2_cmd * 0.5,
+            true,
+            500,
+        );
+        assert!(!st_steady.is_slewing && st_steady.is_tracking);
+        assert_eq!(km.raw.rate_calls, calls_after_start);
+
+        let (st_lag, _) = poll_step(&mut km, ax1_0 + r1_cmd * 0.5, ax2_0, true, 500);
+        assert!(!st_lag.is_slewing && st_lag.is_tracking);
+        assert_eq!(km.raw.rate_calls, calls_after_start + 1);
+
+        // 2) Cross-axis retry skew (`!clean_read`) resets baseline without false-triggering HC slew.
+        let (st_skew, _) = poll_step(&mut km, ax1_0 + 0.5_f64.to_radians(), ax2_0, false, 500);
+        assert!(!st_skew.is_slewing && st_skew.is_tracking && km.last_axes_sample.is_none());
+        let (_, _) = poll_step(&mut km, ax1_0 + r1_cmd * 1.5, ax2_0, true, 500);
+
+        // 3) External HC slew (+1° in 500 ms) yields without calling set_rates, invalidates cache
+        //    once on entry, ignores sub-50ms rapid polls & retry skew, stays slewing while
+        //    decelerating, and resumes tracking at the settled position.
+        let calls_before_hc = km.raw.rate_calls;
+        let inv_before = km.raw.cache_invalidations;
+        let moved_ax1 = ax1_0 + 1.0_f64.to_radians();
+        let (st_hc, _) = poll_step(&mut km, moved_ax1, ax2_0, true, 500);
+        assert!(st_hc.is_slewing && !st_hc.is_tracking && km.is_calibrated());
+        assert_eq!(km.raw.rate_calls, calls_before_hc);
+        assert_eq!(km.raw.cache_invalidations, inv_before + 1);
+
+        // Rapid 5 ms poll with 0 delta and retry-skewed poll must NOT prematurely settle HC slew.
+        let (st_rapid, _) = poll_step(&mut km, moved_ax1, ax2_0, true, 5);
+        assert!(st_rapid.is_slewing && !st_rapid.is_tracking);
+        let (st_hc_skew, _) = poll_step(&mut km, moved_ax1, ax2_0, false, 200);
+        assert!(st_hc_skew.is_slewing && !st_hc_skew.is_tracking);
+
+        // Intermediate deceleration step (+0.05° over 200 ms) seeds sample & keeps is_slewing=true.
+        let decel_ax1 = moved_ax1 + 0.05_f64.to_radians();
+        let (st_decel, _) = poll_step(&mut km, decel_ax1, ax2_0, true, 200);
+        assert!(st_decel.is_slewing && !st_decel.is_tracking);
+        assert_eq!(km.raw.cache_invalidations, inv_before + 1);
+
+        // Settled (0 rad delta over 200 ms) -> resumes sidereal tracking anchored at decel_ax1.
+        let (st_settled, t_settled) = poll_step(&mut km, decel_ax1, ax2_0, true, 200);
+        assert!(!st_settled.is_slewing && st_settled.is_tracking);
+        assert_eq!(km.raw.rate_calls, calls_before_hc + 1);
+        assert!(km.last_axes_sample.is_none());
+        let (exp_ra, exp_dec) = km
+            .model
+            .axes_to_jnow(decel_ax1, ax2_0, t_settled, &ts)
+            .unwrap();
+        let (locked_ra, locked_dec) = km.track_target_jnow.unwrap();
+        assert!(angular_separation_deg(exp_ra, exp_dec, locked_ra, locked_dec) < 0.01);
+
+        // 4) Keyhole sign reversal resets baseline so `:K` deceleration coast doesn't false-trigger.
+        let pole_ax2 = 89.5_f64.to_radians();
+        let (pos_ra, pos_dec) = earth_vec_to_jnow(sph_to_unit_vec(1.5, pole_ax2), t_settled, &ts);
+        km.track_target_jnow = Some((pos_ra, pos_dec));
+        let _ = poll_step(&mut km, 0.5, pole_ax2, true, 500);
+        let _ = poll_step(&mut km, 0.5, pole_ax2, true, 500);
+        assert!(km.cmd_rates.unwrap().0 > 50.0 * SIDEREAL_RAD_PER_SEC);
+        assert!(km.last_axes_sample.is_some());
+        let (neg_ra, neg_dec) = earth_vec_to_jnow(sph_to_unit_vec(-0.5, pole_ax2), t_settled, &ts);
+        km.track_target_jnow = Some((neg_ra, neg_dec));
+        let (st_rev, _) = poll_step(&mut km, 0.5, pole_ax2, true, 500);
+        assert!(
+            !st_rev.is_slewing && km.cmd_rates.unwrap().0 < 0.0 && km.last_axes_sample.is_none()
+        );
+        let (st_coast, _) = poll_step(&mut km, 0.5 + 30.0 * ARCSEC_TO_RAD, pole_ax2, true, 200);
+        assert!(!st_coast.is_slewing && st_coast.is_tracking);
+
+        // 5) Idle raw_slewing HC slew (:G3 / HC GoTo) does NOT auto-start tracking on settle.
+        assert!(km.stop_tracking().unwrap());
+        km.raw.coast_delta_rad = 0.2_f64.to_radians();
+        let idle_ax1 = decel_ax1 + 0.2_f64.to_radians();
+        let (st_idle_hc, _) = poll_step(&mut km, idle_ax1, ax2_0, true, 100);
+        assert!(st_idle_hc.is_slewing && !st_idle_hc.is_tracking);
+        km.raw.coast_delta_rad = 0.0;
+        let (st_idle_done, _) = poll_step(&mut km, idle_ax1, ax2_0, true, 200);
+        assert!(!st_idle_done.is_slewing && !st_idle_done.is_tracking);
+
+        // 6) Real `poll()` ordering: GoTo finishing its final +100" tail deceleration right inside
+        //    `is_slewing()` before `read_axes_rad()` must never false-trigger an external HC slew!
+        km.raw.tail_decel_rad = 100.0 * ARCSEC_TO_RAD;
+        km.raw.slew_polls_left = 2;
+        let (goto_ra, goto_dec) = earth_vec_to_jnow(sph_to_unit_vec(0.6, 0.1), Utc::now(), &ts);
+        assert!(km.goto_jnow(goto_ra, goto_dec, false).unwrap());
+        assert!(km.poll().unwrap().is_slewing);
+        let st_stop = km.poll().unwrap();
+        assert!(!st_stop.is_slewing && st_stop.is_tracking && km.last_axes_sample.is_none());
+        let st_seed = km.poll().unwrap();
+        assert!(!st_seed.is_slewing && st_seed.is_tracking && km.last_axes_sample.is_some());
+        sleep(Duration::from_millis(55));
+        let st_after = km.poll().unwrap();
+        assert!(!st_after.is_slewing && st_after.is_tracking);
     }
 }
