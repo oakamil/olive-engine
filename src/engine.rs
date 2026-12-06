@@ -62,6 +62,9 @@ pub struct EngineConfig {
     pub is_adaptive_camera: bool,
     /// Apply noise threshold filter during centroid detection.
     pub noise_filter: bool,
+    /// Minimum per-pixel noise floor (raw 8-bit ADU) for black-clipped sources (e.g. iPad UVC).
+    /// `0.0` disables clamping.
+    pub min_noise_floor: f32,
     /// Initial field-of-view estimate in degrees to accelerate catalog lookup.
     pub initial_fov: Option<f32>,
     /// Compute topocentric Alt/Az coordinates from client location.
@@ -85,6 +88,7 @@ impl Default for EngineConfig {
             auto_mode: true,
             is_adaptive_camera: false,
             noise_filter: false,
+            min_noise_floor: 0.0,
             initial_fov: None,
             use_observer_location: true,
         }
@@ -995,6 +999,7 @@ impl Engine {
                         downsample,
                         bg_sub_mode,
                         binary_open: config_ext.noise_filter,
+                        min_noise_floor: config_ext.min_noise_floor,
                         min_area: Some(2),
                         max_area: Some(active_max_area),
                         max_axis_ratio: Some(2.0),
