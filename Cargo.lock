@@ -2224,6 +2224,7 @@ dependencies = [
 [[package]]
 name = "olive-imu"
 version = "0.1.0"
+source = "git+https://github.com/oakamil/olive-solve.git#68be6b482693027020bf393a459f53146b78ebe9"
 dependencies = [
  "bmi160",
  "bno055",
@@ -2238,6 +2239,7 @@ dependencies = [
 [[package]]
 name = "olive-solve"
 version = "0.1.0"
+source = "git+https://github.com/oakamil/olive-solve.git#68be6b482693027020bf393a459f53146b78ebe9"
 dependencies = [
  "bmi160",
  "bno080",
@@ -3437,6 +3439,7 @@ dependencies = [
 [[package]]
 name = "tetra3"
 version = "0.1.0"
+source = "git+https://github.com/oakamil/olive-solve.git#68be6b482693027020bf393a459f53146b78ebe9"
 dependencies = [
  "half",
  "kiddo",
