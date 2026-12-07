@@ -35,7 +35,7 @@ const TRACK_TRIM_GAIN: f64 = 0.2;
 const RECONNECT_VERIFY_MAX_ERR_DEG: f64 = 2.0;
 const MAX_SKY_ERROR_DEG: f64 = 180.0;
 const SLEW_START_GRACE: Duration = Duration::from_millis(350);
-/// Reject cross-axis encoder baselines when a >=500 ms UDP/AUX retry skewed the two axis reads.
+/// Reject cross-axis encoder baselines when Wi-Fi jitter or a retry skewed the two axis reads.
 const MAX_CLEAN_AXIS_READ: Duration = Duration::from_millis(200);
 const MAX_GOTO_CONTINUATION_LEGS: u8 = 4;
 const MIN_GOTO_LEG_PROGRESS_RAD: f64 = PI / 180.0;

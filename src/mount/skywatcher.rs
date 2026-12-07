@@ -12,16 +12,15 @@ use std::io::{Error, ErrorKind, Result as IoResult};
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::str::from_utf8;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use log::{info, trace};
+use log::{debug, info, trace};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount, SIDEREAL_RAD_PER_SEC};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_MAX_ATTEMPTS, MountCancel, UdpConnector, bind_and_connect_udp, cancelled_err,
-    invalid_data,
+    MOUNT_IO_TIMEOUT, MountCancel, UdpConnector, bind_and_connect_udp, cancelled_err, invalid_data,
 };
 
 const STOP_POLL_MAX: usize = 60;
@@ -34,6 +33,9 @@ const HIGH_SPEED_RAMP_MAX: u32 = 3_200;
 const LOW_SPEED_RAMP_MAX: u32 = 200;
 const MIN_TIMER_TICKS: u64 = 6;
 const UDP_RECV_BUF_SIZE: usize = 64;
+/// Initial send + 1 packet-loss retry, each waiting a full `MOUNT_IO_TIMEOUT` (3.0 s).
+const UDP_MAX_ATTEMPTS: usize = 2;
+const MAX_SKIPPED_PACKETS: usize = 8;
 
 struct AxisParams {
     counts_per_rev: u32,
@@ -390,15 +392,24 @@ impl RawAxisMount for SkyWatcherMount {
         // Bound dead-Wi-Fi abort() to 1 attempt (500 ms) per axis (<= 1.0 s total) and bypass cancellation.
         self.last_high_speed_ticks = [None, None];
         let no_cancel = MountCancel::never();
-        let r1 = talk_axis_attempts(&self.socket, 1, 'K', "", 1, &no_cancel).map(|_| ());
-        if r1.is_ok() {
-            self.needs_stop_wait[0] = true;
+        let mut res = Ok(());
+        for idx in 0..2 {
+            let r = talk_axis_with_timeout(
+                &self.socket,
+                (idx + 1) as u8,
+                'K',
+                "",
+                MOUNT_IO_ATTEMPT_TIMEOUT,
+                1,
+                &no_cancel,
+            )
+            .map(|_| ());
+            if r.is_ok() {
+                self.needs_stop_wait[idx] = true;
+            }
+            res = res.and(r);
         }
-        let r2 = talk_axis_attempts(&self.socket, 2, 'K', "", 1, &no_cancel).map(|_| ());
-        if r2.is_ok() {
-            self.needs_stop_wait[1] = true;
-        }
-        r1.and(r2)
+        res
     }
 
     fn wait_until_stopped(&mut self) -> IoResult<()> {
@@ -415,6 +426,19 @@ fn drain_stale_udp(socket: &UdpSocket) {
     }
 }
 
+fn is_valid_reply_payload(cmd: char, payload: &str) -> bool {
+    let len = payload.len();
+    let all_hex = payload.bytes().all(|b| b.is_ascii_hexdigit());
+    match cmd {
+        'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'M' => len == 0,
+        'f' => len == 3 && all_hex,
+        'a' | 'b' | 'j' => len == 6 && all_hex,
+        'g' => (len == 2 || len == 6) && all_hex,
+        'e' => (len == 4 || len >= 6) && all_hex,
+        _ => payload.is_ascii(),
+    }
+}
+
 fn talk_axis(
     socket: &UdpSocket,
     axis: u8,
@@ -422,14 +446,23 @@ fn talk_axis(
     params: &str,
     cancel: &MountCancel,
 ) -> IoResult<String> {
-    talk_axis_attempts(socket, axis, cmd, params, MOUNT_IO_MAX_ATTEMPTS, cancel)
+    talk_axis_with_timeout(
+        socket,
+        axis,
+        cmd,
+        params,
+        MOUNT_IO_TIMEOUT,
+        UDP_MAX_ATTEMPTS,
+        cancel,
+    )
 }
 
-fn talk_axis_attempts(
+fn talk_axis_with_timeout(
     socket: &UdpSocket,
     axis: u8,
     cmd: char,
     params: &str,
+    attempt_timeout: Duration,
     max_attempts: usize,
     cancel: &MountCancel,
 ) -> IoResult<String> {
@@ -437,38 +470,77 @@ fn talk_axis_attempts(
     let mut buf = [0u8; UDP_RECV_BUF_SIZE];
     let attempts = max_attempts.max(1);
 
-    let mut attempt = 0usize;
-    loop {
+    for attempt in 0..attempts {
         if cancel.is_cancelled() {
             return Err(cancelled_err());
         }
         drain_stale_udp(socket);
         trace!("Sky-Watcher TX: {:?}", tx);
         socket.send(tx.as_bytes())?;
-        match socket.recv(&mut buf) {
-            Ok(n) => {
-                let raw = from_utf8(&buf[..n])
-                    .map_err(|_| invalid_data("Non-UTF8 Sky-Watcher UDP reply"))?
-                    .trim_end_matches(['\r', '\n']);
-                trace!("Sky-Watcher RX: {:?}", raw);
-                if let Some(payload) = raw.strip_prefix('=') {
-                    return Ok(payload.to_string());
+
+        let deadline = Instant::now() + attempt_timeout;
+        let mut skipped = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let slice = rem
+                .min(MOUNT_IO_ATTEMPT_TIMEOUT)
+                .max(Duration::from_millis(1));
+            socket.set_read_timeout(Some(slice))?;
+            match socket.recv(&mut buf) {
+                Ok(n) => {
+                    if let Ok(s) = from_utf8(&buf[..n]) {
+                        let raw = s.trim_end_matches(['\r', '\n']);
+                        trace!("Sky-Watcher RX: {:?}", raw);
+                        if let Some(payload) = raw.strip_prefix('=') {
+                            if is_valid_reply_payload(cmd, payload) {
+                                return Ok(payload.to_string());
+                            }
+                        } else if raw.starts_with('!') {
+                            return Err(invalid_data(format!(
+                                "Sky-Watcher error reply {:?} to {:?}",
+                                raw, tx
+                            )));
+                        }
+                        debug!(
+                            "Skipping unexpected Sky-Watcher UDP packet {:?} for {:?}",
+                            raw, tx
+                        );
+                    }
+                    skipped += 1;
+                    if skipped >= MAX_SKIPPED_PACKETS {
+                        break;
+                    }
                 }
-                return Err(invalid_data(format!(
-                    "Sky-Watcher error reply {:?} to {:?}",
-                    raw, tx
-                )));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e),
             }
-            Err(e)
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && attempt + 1 < attempts
-                    && !cancel.is_cancelled() =>
-            {
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
+        }
+        if attempt + 1 < attempts && !cancel.is_cancelled() {
+            debug!(
+                "Sky-Watcher {:?} got no valid reply on attempt {}/{}; retrying",
+                tx,
+                attempt + 1,
+                attempts
+            );
         }
     }
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
+    Err(Error::new(
+        ErrorKind::TimedOut,
+        format!("Sky-Watcher {:?} timed out", tx),
+    ))
 }
 
 fn init_axis(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<AxisParams> {
@@ -801,5 +873,88 @@ mod tests {
         assert!(cmds.iter().any(|c| c == ":G231"));
         assert!(cmds.iter().any(|c| c == ":K1"));
         assert!(cmds.iter().any(|c| c == ":K2"));
+    }
+
+    #[test]
+    fn test_udp_slow_reply_without_resend_dropped_packet_retry_and_stale_filter() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli.connect(("127.0.0.1", port)).unwrap();
+
+        let rx_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rx_log_c = rx_log.clone();
+        let count_cmd = |c: &str| rx_log.lock().unwrap().iter().filter(|s| *s == c).count();
+
+        let handle = spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut j2_seen = 0usize;
+            while let Ok((n, peer)) = srv.recv_from(&mut buf) {
+                let cmd = from_utf8(&buf[..n]).unwrap().trim_end_matches('\r');
+                rx_log_c.lock().unwrap().push(cmd.to_string());
+                match cmd {
+                    // 1) Slow Wi-Fi reply (> 500 ms slice, < 3.0 s attempt budget): must NOT re-send!
+                    ":f2" => {
+                        sleep(Duration::from_millis(620));
+                        srv.send_to(b"=101\r", peer).unwrap();
+                    }
+                    // 2) Stale 3-char `:f` reply ("=101\r") arriving ahead of 6-char `:j1` reply.
+                    ":j1" => {
+                        srv.send_to(b"=101\r", peer).unwrap();
+                        srv.send_to(b"=40420F\r", peer).unwrap();
+                    }
+                    // 3) Genuinely dropped UDP packet on attempt 1 -> single retry recovers cleanly.
+                    ":j2" => {
+                        j2_seen += 1;
+                        if j2_seen >= 2 {
+                            srv.send_to(b"=000080\r", peer).unwrap();
+                        }
+                    }
+                    // 4) Firmware rejection on setter (`:I1`) still fails fast without waiting for timeout.
+                    ":I140420F" => {
+                        srv.send_to(b"!0\r", peer).unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let st = talk_axis(&cli, 2, 'f', "", &MountCancel::never()).unwrap();
+        assert_eq!(st, "101");
+        assert_eq!(
+            count_cmd(":f2"),
+            1,
+            "620ms Wi-Fi delay within 3.0s budget must not trigger a premature duplicate :f2"
+        );
+
+        let pos1 = talk_axis(&cli, 1, 'j', "", &MountCancel::never()).unwrap();
+        assert_eq!(decode_le24(&pos1).unwrap(), 1_000_000);
+
+        let pos2 = talk_axis_with_timeout(
+            &cli,
+            2,
+            'j',
+            "",
+            Duration::from_millis(120),
+            UDP_MAX_ATTEMPTS,
+            &MountCancel::never(),
+        )
+        .unwrap();
+        assert_eq!(decode_le24(&pos2).unwrap(), 0x80_0000);
+        assert_eq!(
+            count_cmd(":j2"),
+            2,
+            "Dropped UDP packet should retry once and recover"
+        );
+
+        let t0 = Instant::now();
+        let err = talk_axis(&cli, 1, 'I', "40420F", &MountCancel::never()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        handle.join().unwrap();
     }
 }

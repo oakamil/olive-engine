@@ -84,8 +84,8 @@ pub const MOUNT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MOUNT_CONNECT_POLL_SLICE: Duration = Duration::from_millis(150);
 /// Unified 3.0 s total I/O budget across all mount protocols (matches SkySafari's default).
 const MOUNT_IO_TIMEOUT: Duration = Duration::from_secs(3);
-/// Per-attempt timeout for retryable half-duplex AUX / UDP exchanges (`6 × 500 ms = 3.0 s`),
-/// also used for single-attempt bounded `abort()` across all 3 drivers (`<= 1.0 s` total).
+/// Per-attempt timeout for retryable half-duplex AUX exchanges (`6 × 500 ms = 3.0 s`),
+/// cancel-check read slice for TCP/UDP waits, and single-attempt bounded `abort()` (`<= 1.0 s`).
 const MOUNT_IO_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const MOUNT_IO_MAX_ATTEMPTS: usize =
     (MOUNT_IO_TIMEOUT.as_millis() / MOUNT_IO_ATTEMPT_TIMEOUT.as_millis()) as usize;
@@ -724,7 +724,7 @@ enum MountCmd {
 enum DisconnectMode {
     /// Permanent disable, endpoint change, or shutdown: aborts motion/host-tracking and drops saved model.
     Teardown,
-    /// Link lost: preserves calibrated Class B model, skips abort on dead link, schedules exponential backoff.
+    /// Link lost: preserves calibrated Class B model and active GoTo/Target Lock target, skips abort on dead link, schedules exponential backoff.
     Reconnect,
     /// App backgrounded: preserves calibrated Class B model, aborts active motion/host-tracking, pauses reconnects.
     Suspend,
@@ -1706,13 +1706,25 @@ impl MountController {
         self.locked_target.is_some() && !self.tracking_paused && self.keep_target_centered_enabled()
     }
 
+    /// Holds `locked_target` while actively tracking, or across post-reconnect verification/sync
+    /// (including an inherited pre-reconnect slew) unless paused, parked, or at zero.
+    fn can_hold_target_lock_in_idle(&self, raw: &MountRawStatus) -> bool {
+        !self.tracking_paused
+            && (raw.is_actively_tracking_sky()
+                || (self.needs_bg_sync
+                    && !self.sync_rejected
+                    && !raw.is_parked
+                    && !raw.at_zero
+                    && (!raw.is_slewing || self.hc_slewing)))
+    }
+
     fn arm_target_lock(&mut self, target_j2000: (f64, f64), seq: u64) {
         let updated = {
             let _slot = self.handle.manual_slew.lock().unwrap();
             if self.is_stale_command(seq) {
                 false
             } else {
-                let enabled = self.keep_target_centered_enabled();
+                let enabled = self.keep_target_centered_enabled() && !self.tracking_paused;
                 self.locked_target = Some((target_j2000, seq));
                 self.last_lock_recenter_at = Some(Instant::now());
                 self.lock_drift_confirmations = 0;
@@ -1741,7 +1753,7 @@ impl MountController {
     /// Adopts `incoming_seq` onto preserved active GoTo / Target Lock state whenever a newer
     /// command is rejected or ignored without disturbing the ongoing operation.
     fn preserve_active_seq(&mut self, incoming_seq: u64) {
-        let keep_centered = self.keep_target_centered_enabled();
+        let armed = self.keep_target_centered_enabled() && !self.tracking_paused;
         let _slot = self.handle.manual_slew.lock().unwrap();
         if self.is_stale_command(incoming_seq) {
             return;
@@ -1759,7 +1771,7 @@ impl MountController {
             *seq = incoming_seq;
             self.handle
                 .target_lock_armed
-                .store(keep_centered, Ordering::Release);
+                .store(armed, Ordering::Release);
         }
     }
 
@@ -1944,6 +1956,28 @@ impl MountController {
                 let keep_centered = new.keep_target_centered;
                 self.config = new_cfg;
                 self.reconnect_failures = 0;
+                if !keep_centered {
+                    self.lock_drift_confirmations = 0;
+                    self.lock_jump_confirmations = 0;
+                    self.handle
+                        .target_lock_armed
+                        .store(false, Ordering::Release);
+                    self.update_wants_solve();
+                } else if !paused
+                    && let Some((tgt, seq)) = self.locked_target
+                    && !self.handle.target_lock_armed.load(Ordering::Acquire)
+                {
+                    let can_arm = self.driver.is_none()
+                        || (matches!(self.state, ControllerState::Idle)
+                            && self
+                                .last_status
+                                .is_some_and(|s| self.can_hold_target_lock_in_idle(&s)));
+                    if can_arm {
+                        self.arm_target_lock(tgt, seq);
+                    } else {
+                        self.clear_target_lock();
+                    }
+                }
                 if paused {
                     self.handle.set_state_and_notice(
                         MountUiState::Reconnecting,
@@ -1951,27 +1985,6 @@ impl MountController {
                     );
                 } else if let Some(driver) = self.driver.as_mut() {
                     driver.set_gem_meridian_flip(gem_flip);
-                    if !keep_centered {
-                        self.lock_drift_confirmations = 0;
-                        self.lock_jump_confirmations = 0;
-                        self.handle
-                            .target_lock_armed
-                            .store(false, Ordering::Release);
-                        self.update_wants_solve();
-                    } else if let Some((tgt, seq)) = self.locked_target {
-                        if !self.handle.target_lock_armed.load(Ordering::Acquire) {
-                            let tracking_idle = matches!(self.state, ControllerState::Idle)
-                                && !self.tracking_paused
-                                && self
-                                    .last_status
-                                    .is_some_and(|s| s.is_actively_tracking_sky());
-                            if tracking_idle {
-                                self.arm_target_lock(tgt, seq);
-                            } else {
-                                self.clear_target_lock();
-                            }
-                        }
-                    }
                 } else {
                     self.next_reconnect_at = Some(Instant::now());
                     self.try_connect();
@@ -2395,7 +2408,7 @@ impl MountController {
                 }
             }
             ControllerState::Idle => {
-                if self.locked_target.is_some() && !raw.is_actively_tracking_sky() {
+                if self.locked_target.is_some() && !self.can_hold_target_lock_in_idle(&raw) {
                     self.clear_target_lock();
                 }
 
@@ -2521,6 +2534,12 @@ impl MountController {
                         // Discard any stale abort or manual slew requested while disconnected.
                         self.handle.abort_flag.store(false, Ordering::SeqCst);
                         self.handle.clear_manual_slew_slot();
+                        if self.locked_target.is_some_and(|(_, seq)| {
+                            self.is_stale_command(seq)
+                                || !self.can_hold_target_lock_in_idle(&status)
+                        }) {
+                            self.clear_target_lock();
+                        }
                         self.handle.connected.store(true, Ordering::Release);
                         self.update_wants_solve();
                         self.handle.set_connected_model(
@@ -2758,6 +2777,7 @@ impl MountController {
         } else {
             MountUiState::Reconnecting
         };
+        self.clear_target_lock();
         self.handle.goto_active.store(false, Ordering::Release);
         self.handle.clear_slewing(false);
         let notice = if self.suspended {
@@ -3370,6 +3390,7 @@ impl MountController {
         let is_calibrated = self.driver.as_ref().is_some_and(|d| d.is_calibrated());
         if !is_calibrated {
             if self.driver.as_ref().is_some_and(|d| !d.is_goto_ready()) {
+                self.clear_target_lock();
                 self.handle.set_state_and_notice(
                     MountUiState::NeedsCalibration,
                     Some("Initial plate solve required before tracking".to_string()),
@@ -3792,19 +3813,45 @@ impl MountController {
                 self.handle_calibration_solve(ra_j2000, dec_j2000, solve_epoch);
             }
             ControllerState::Idle => {
-                if solve_epoch != self.handle.slew_epoch() {
+                if solve_epoch != self.handle.slew_epoch()
+                    || self.last_status.is_some_and(|s| s.is_slewing)
+                {
+                    return;
+                }
+                let needs_cal = self.driver.as_ref().is_some_and(|d| !d.is_calibrated());
+                let run_bg_sync = needs_cal
+                    || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected);
+                if run_bg_sync {
+                    self.handle_background_sync(ra_j2000, dec_j2000);
+                    if self.driver.is_none() {
+                        return;
+                    }
+                    if let Some((target, _)) = self.locked_target {
+                        let sync_ok = !self.sync_rejected || self.sky_offset.is_some();
+                        let active = sync_ok
+                            && self.driver.as_ref().is_some_and(|d| d.is_calibrated())
+                            && self
+                                .last_status
+                                .is_some_and(|s| self.can_hold_target_lock_in_idle(&s));
+                        let err_deg =
+                            angular_separation_deg(ra_j2000, dec_j2000, target.0, target.1);
+                        if !active || err_deg > TARGET_LOCK_MAX_DRIFT_DEG {
+                            if active && self.keep_target_centered_enabled() {
+                                info!(
+                                    "Skipping Target Lock re-arm after reconnect: {:.2}° from target (> {:.1}°)",
+                                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
+                                );
+                            }
+                            self.clear_target_lock();
+                        } else {
+                            self.last_lock_recenter_at = Some(Instant::now());
+                        }
+                    }
                     return;
                 }
                 if self.is_target_lock_active() {
                     self.handle_target_lock_solve(ra_j2000, dec_j2000);
-                    return;
                 }
-                let needs_cal = self.driver.as_ref().is_some_and(|d| !d.is_calibrated());
-                if !needs_cal && (self.tracking_paused || !self.needs_bg_sync || self.sync_rejected)
-                {
-                    return;
-                }
-                self.handle_background_sync(ra_j2000, dec_j2000);
             }
             ControllerState::Slewing { .. }
             | ControllerState::Homing { .. }
@@ -4523,8 +4570,25 @@ impl MountController {
         self.hc_slewing = false;
         self.site_synced = false;
         self.last_passive_sample = None;
+        let reconnect_target = (mode == DisconnectMode::Reconnect && !self.tracking_paused)
+            .then(|| match self.state {
+                ControllerState::Slewing {
+                    target_j2000, seq, ..
+                }
+                | ControllerState::WaitingPostStopSolve {
+                    target_j2000, seq, ..
+                } => Some((target_j2000, seq)),
+                _ => self.locked_target,
+            })
+            .flatten();
         self.state = ControllerState::Disconnected;
-        self.clear_target_lock();
+        self.locked_target = None;
+        if let Some((target_j2000, seq)) = reconnect_target {
+            self.arm_target_lock(target_j2000, seq);
+        }
+        if self.locked_target.is_none() {
+            self.clear_target_lock();
+        }
         self.handle.connected.store(false, Ordering::Release);
         self.handle.clear_manual_slew_slot();
         self.handle.goto_active.store(false, Ordering::Release);
@@ -7453,5 +7517,98 @@ mod tests {
         handle.mark_slew_started();
         sleep(fast_timings().poll_interval_idle * 3);
         assert!(handle.active_estimate_j2000().is_none());
+    }
+
+    #[test]
+    fn test_reconnect_mid_centering_rearms_target_lock_and_disarms_when_far_or_cleared() {
+        let rot = *Rotation3::from_euler_angles(0.35, -0.2, 0.7).matrix();
+        let (ts, sim, tm) = start_sim_class_b(0.5, 0.5, rot, None, 2);
+        let handle = &tm.handle;
+        let wait_state = |st| wait_until(|| handle.telemetry().state == st, Duration::from_secs(2));
+        let trigger_drop = || {
+            let mut s = sim.lock().unwrap();
+            s.fail_connects_remaining = 1;
+            s.fail_next_poll = true;
+            drop(s);
+            wait_state(MountUiState::Reconnecting);
+        };
+
+        handle.calibrate();
+        drive_sim_calibration(handle, &sim, &ts);
+        wait_state(MountUiState::Tracking);
+
+        // 1) Mid-centering poll failure (~0.48° residual) -> reconnect -> Solve #1 verifies
+        //    restored sky model, resumes tracking, re-arms Target Lock, and recenters after cooldown.
+        let (cur_ra, cur_dec) = solve_sim_j2000(&sim, &ts);
+        let tgt_ra = (cur_ra + 8.0).rem_euclid(360.0);
+        let tgt_dec = (cur_dec - 3.0).clamp(-70.0, 70.0);
+        handle.goto(tgt_ra, tgt_dec);
+        wait_state(MountUiState::Slewing);
+        sim.lock().unwrap().ax2 += 0.48_f64.to_radians();
+        trigger_drop();
+        wait_state(MountUiState::NeedsCalibration);
+
+        let (off_ra, off_dec) = solve_sim_j2000(&sim, &ts);
+        let sep_before = angular_separation_deg(off_ra, off_dec, tgt_ra, tgt_dec);
+        assert!(sep_before > 0.3 && sep_before < 0.7);
+        handle.on_solved(off_ra, off_dec, handle.slew_epoch());
+        wait_until(
+            || {
+                handle.telemetry().state == MountUiState::Tracking
+                    && handle.target_lock_armed.load(Ordering::Acquire)
+            },
+            Duration::from_secs(2),
+        );
+
+        sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+        let gotos_before_lock = sim.lock().unwrap().goto_count;
+        for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+            handle.on_solved(off_ra, off_dec, handle.slew_epoch());
+        }
+        wait_until(
+            || {
+                sim.lock().unwrap().goto_count > gotos_before_lock
+                    && handle.telemetry().state == MountUiState::Centering
+                    && !handle.is_physically_slewing()
+            },
+            Duration::from_secs(2),
+        );
+        let (centered_ra, centered_dec) = solve_sim_j2000(&sim, &ts);
+        assert!(angular_separation_deg(centered_ra, centered_dec, tgt_ra, tgt_dec) < 0.02);
+        handle.on_solved(centered_ra, centered_dec, handle.slew_epoch());
+        wait_state(MountUiState::Tracking);
+
+        // 2) clear_target() or abort_if_active() during reconnect prevents Target Lock re-arm.
+        trigger_drop();
+        handle.abort_if_active();
+        wait_state(MountUiState::NeedsCalibration);
+        let (v_ra, v_dec) = solve_sim_j2000(&sim, &ts);
+        handle.on_solved(v_ra, v_dec, handle.slew_epoch());
+        wait_state(MountUiState::Tracking);
+        assert!(!handle.target_lock_armed.load(Ordering::Acquire));
+
+        // 3) Disconnect > 2.0° from target disarms Target Lock with zero surprise slews.
+        let far_tgt_ra = (v_ra + 15.0).rem_euclid(360.0);
+        let (base_ax1, base_ax2) = {
+            let s = sim.lock().unwrap();
+            (s.ax1, s.ax2)
+        };
+        handle.goto(far_tgt_ra, v_dec);
+        wait_state(MountUiState::Slewing);
+        {
+            let mut s = sim.lock().unwrap();
+            s.ax1 = base_ax1 + 1.0_f64.to_radians();
+            s.ax2 = base_ax2;
+        }
+        trigger_drop();
+        wait_state(MountUiState::NeedsCalibration);
+        let gotos_after_drop = sim.lock().unwrap().goto_count;
+        let (short_ra, short_dec) = solve_sim_j2000(&sim, &ts);
+        handle.on_solved(short_ra, short_dec, handle.slew_epoch());
+        wait_state(MountUiState::Tracking);
+        assert!(!handle.target_lock_armed.load(Ordering::Acquire));
+        assert_eq!(sim.lock().unwrap().goto_count, gotos_after_drop);
+
+        tm.stop();
     }
 }
