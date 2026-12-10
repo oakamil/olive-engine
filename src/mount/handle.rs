@@ -1,0 +1,893 @@
+// Copyright (c) 2026 Omair Kamil
+// See LICENSE.md in the repository root for license terms.
+
+//! Thread-safe `MountHandle` coordinating `Engine` threads, mobile FFI, and `MountController`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use starfield::time::Timescale;
+
+use crate::telescope_server::AtomicOptionF64;
+
+use super::controller::{
+    ControllerTimings, DriverFactory, MountController, default_driver_factory,
+};
+use super::net::{CancelSignal, MountCancel, TcpConnector, UdpConnector};
+use super::{MountConfig, MountTelemetry, MountUiState};
+
+const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
+
+/// Grace period for `MountHandle::shutdown_and_wait()` to abort motion and close sockets cleanly.
+pub const MOUNT_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Minimum manual directional slew speed index (1x sidereal).
+pub const MANUAL_SLEW_MIN_SPEED: u8 = 1;
+/// Maximum manual directional slew speed index (max slew speed).
+pub const MANUAL_SLEW_MAX_SPEED: u8 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZeroAction {
+    Goto,
+    Search,
+}
+
+impl ZeroAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ZeroAction::Goto => "Go to Zero Position",
+            ZeroAction::Search => "Search Zero Position",
+        }
+    }
+}
+
+pub(super) enum MountCmd {
+    Configure(Option<MountConfig>),
+    Reconnect,
+    Suspend(u64),
+    Resume,
+    GoTo {
+        ra_j2000: f64,
+        dec_j2000: f64,
+        seq: u64,
+    },
+    ClearTarget {
+        seq: u64,
+    },
+    Calibrate {
+        seq: u64,
+    },
+    SetTracking {
+        enabled: bool,
+        seq: u64,
+    },
+    SetZeroPosition {
+        seq: u64,
+    },
+    ZeroSlew {
+        action: ZeroAction,
+        seq: u64,
+    },
+    Wake,
+    Solved {
+        ra_j2000: f64,
+        dec_j2000: f64,
+        epoch: u64,
+    },
+    TargetPixelChanged,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ManualSlewGoal {
+    pub(super) axis1_dir: i8,
+    pub(super) axis2_dir: i8,
+    pub(super) speed: u8,
+}
+
+impl ManualSlewGoal {
+    fn new(axis1_dir: i8, axis2_dir: i8, speed: u8) -> Self {
+        let a1 = axis1_dir.clamp(-1, 1);
+        let a2 = axis2_dir.clamp(-1, 1);
+        if (a1 == 0 && a2 == 0) || speed == 0 {
+            Self::default()
+        } else {
+            Self {
+                axis1_dir: a1,
+                axis2_dir: a2,
+                speed: speed.clamp(MANUAL_SLEW_MIN_SPEED, MANUAL_SLEW_MAX_SPEED),
+            }
+        }
+    }
+
+    pub(super) fn is_active(self) -> bool {
+        self.axis1_dir != 0 || self.axis2_dir != 0
+    }
+}
+
+#[derive(Default)]
+struct ManualSlewSlot {
+    goal: ManualSlewGoal,
+    expires_at: Option<Instant>,
+    /// Sequence bumped by `manual_slew()` on a fresh press, consumed by `sync_manual_slew()`
+    /// so a tap-and-release before `sync_manual_slew()` preserves any active GoTo / Target Lock.
+    pending_start_seq: Option<u64>,
+    active_config: Option<MountConfig>,
+}
+
+impl ManualSlewSlot {
+    fn stop(&mut self) -> bool {
+        let was_active = self.goal.is_active();
+        self.goal = ManualSlewGoal::default();
+        self.expires_at = None;
+        was_active
+    }
+
+    fn reset_all(&mut self) {
+        self.stop();
+        self.pending_start_seq = None;
+        self.active_config = None;
+    }
+}
+
+#[derive(Default)]
+struct FenceState {
+    physically_slewing: bool,
+    slew_epoch: u64,
+    last_solved_epoch: u64,
+    estimated_j2000: Option<(f64, f64)>,
+    last_slew_stop: Option<SystemTime>,
+}
+
+impl FenceState {
+    fn start_slew(&mut self) -> u64 {
+        self.slew_epoch += 1;
+        self.physically_slewing = true;
+        self.slew_epoch
+    }
+
+    fn stop_slew(&mut self, record_stop: bool, retire_estimate: bool) -> u64 {
+        if record_stop {
+            self.last_slew_stop = Some(SystemTime::now());
+        }
+        self.slew_epoch += 1;
+        self.physically_slewing = false;
+        if retire_estimate {
+            self.estimated_j2000 = None;
+            self.last_solved_epoch = self.slew_epoch;
+        }
+        self.slew_epoch
+    }
+}
+
+#[derive(Default)]
+struct LifecycleState {
+    exited: bool,
+    suspend_desired: bool,
+    suspend_epoch: u64,
+    suspended_epoch: u64,
+}
+
+struct ExitGuard {
+    handle: Arc<MountHandle>,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.handle.lifecycle.lock().unwrap();
+        st.exited = true;
+        self.handle.lifecycle_cv.notify_all();
+    }
+}
+
+/// Thread-safe handle shared across `Engine` (`t1`, `t2`, `polling_task`) and external callers/FFI.
+///
+/// All internal mutexes and atomics remain private to `handle.rs` so the
+/// `manual_slew -> fence -> telemetry` lock hierarchy cannot be inverted by callers.
+pub struct MountHandle {
+    cmd_tx: Sender<MountCmd>,
+    enabled: AtomicBool,
+    connected: AtomicBool,
+    /// Monotonic sequence bumped on control commands; kept separate from `slew_epoch`
+    /// so polls and reconnects never invalidate active commands.
+    cmd_seq: AtomicU64,
+    abort_flag: AtomicBool,
+    goto_active: AtomicBool,
+    target_lock_armed: AtomicBool,
+    wants_solve: AtomicBool,
+    cancel_signal: Arc<CancelSignal>,
+    lifecycle: Mutex<LifecycleState>,
+    lifecycle_cv: Condvar,
+    // Lock order: `manual_slew` -> `fence` -> `telemetry` (never invert).
+    manual_slew: Mutex<ManualSlewSlot>,
+    manual_deadman_timeout: Duration,
+    fence: Mutex<FenceState>,
+    telemetry: Mutex<(MountTelemetry, u64)>,
+    site_lat: AtomicOptionF64,
+    site_lon: AtomicOptionF64,
+    slew_limits: Mutex<(f64, f64)>,
+    expected_solve_window_ms: AtomicU64,
+    connector: Mutex<Option<TcpConnector>>,
+    udp_connector: Mutex<Option<UdpConnector>>,
+}
+
+impl MountHandle {
+    /// Spawns the background `MountController` thread (initially disabled until [`Self::configure`]).
+    pub fn start(timescale: Arc<Timescale>, connector: Option<TcpConnector>) -> Arc<Self> {
+        let (handle, _join) = Self::start_internal(
+            timescale,
+            connector,
+            Box::new(default_driver_factory),
+            ControllerTimings::default(),
+        );
+        handle
+    }
+
+    pub(super) fn start_internal(
+        timescale: Arc<Timescale>,
+        connector: Option<TcpConnector>,
+        factory: DriverFactory,
+        timings: ControllerTimings,
+    ) -> (Arc<Self>, JoinHandle<()>) {
+        let (cmd_tx, cmd_rx) = channel();
+        let handle = Arc::new(Self {
+            cmd_tx,
+            enabled: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            cmd_seq: AtomicU64::new(0),
+            abort_flag: AtomicBool::new(false),
+            goto_active: AtomicBool::new(false),
+            target_lock_armed: AtomicBool::new(false),
+            wants_solve: AtomicBool::new(false),
+            cancel_signal: Arc::new(CancelSignal::default()),
+            lifecycle: Mutex::new(LifecycleState::default()),
+            lifecycle_cv: Condvar::new(),
+            manual_slew: Mutex::new(ManualSlewSlot::default()),
+            manual_deadman_timeout: timings.manual_deadman_timeout,
+            fence: Mutex::new(FenceState::default()),
+            telemetry: Mutex::new((MountTelemetry::default(), 0)),
+            site_lat: AtomicOptionF64::new(None),
+            site_lon: AtomicOptionF64::new(None),
+            slew_limits: Mutex::new((0.0, 90.0)),
+            expected_solve_window_ms: AtomicU64::new(2_000),
+            connector: Mutex::new(connector),
+            udp_connector: Mutex::new(None),
+        });
+
+        let controller_handle = handle.clone();
+        let exit_handle = handle.clone();
+        let join = Builder::new()
+            .name("olive-mount".to_string())
+            .spawn(move || {
+                // Declare before `controller` so `controller` (and its socket) drops before signaling exit.
+                let _exit_guard = ExitGuard {
+                    handle: exit_handle,
+                };
+                let mut controller =
+                    MountController::new(controller_handle, cmd_rx, timescale, factory, timings);
+                controller.run();
+            })
+            .expect("Failed to spawn olive-mount thread");
+
+        (handle, join)
+    }
+
+    fn request_reconnect_if_enabled(&self) {
+        if self.enabled.load(Ordering::Acquire) {
+            let _ = self.cmd_tx.send(MountCmd::Reconnect);
+        }
+    }
+
+    /// Installs or clears an optional platform TCP socket connector (e.g. Android Wi-Fi socket).
+    pub fn set_tcp_connector(&self, connector: Option<TcpConnector>) {
+        *self.connector.lock().unwrap() = connector;
+        self.request_reconnect_if_enabled();
+    }
+
+    /// Installs or clears an optional platform UDP socket connector (e.g. Android/iOS Wi-Fi socket).
+    pub fn set_udp_connector(&self, connector: Option<UdpConnector>) {
+        *self.udp_connector.lock().unwrap() = connector;
+        self.request_reconnect_if_enabled();
+    }
+
+    /// Enables/updates motorized mount control, or disables and disconnects when `None`.
+    pub fn configure(&self, config: Option<MountConfig>) {
+        let mut slot = self.manual_slew.lock().unwrap();
+        if let Some(ref cfg) = config {
+            let same_ep = slot
+                .active_config
+                .as_ref()
+                .is_some_and(|prev| prev.same_endpoint(cfg));
+            let was_enabled = self.enabled.swap(true, Ordering::SeqCst);
+            // Preserve active manual slews and in-flight I/O across same-endpoint live updates (e.g. Target Lock).
+            if !same_ep {
+                slot.stop();
+                slot.active_config = Some(cfg.clone());
+                if was_enabled {
+                    self.cancel_signal.bump_config_gen();
+                }
+            }
+        } else {
+            self.reset_disabled_state_locked(&mut slot);
+        }
+        let _ = self.cmd_tx.send(MountCmd::Configure(config));
+    }
+
+    /// Returns `true` when motorized mount control is configured and enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the mount's latest J2000 sky position estimate while the mount has moved
+    /// since the last plate solve (from slew start through post-stop settling until a
+    /// post-stop `on_solved` matches `slew_epoch`), or `None` when stationary/solved/disabled.
+    pub fn active_estimate_j2000(&self) -> Option<(f64, f64)> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let f = self.fence.lock().unwrap();
+        (f.slew_epoch != f.last_solved_epoch)
+            .then_some(f.estimated_j2000)
+            .flatten()
+    }
+
+    /// Returns `true` strictly while the mount's physical motors are slewing.
+    pub fn is_physically_slewing(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && self.fence.lock().unwrap().physically_slewing
+    }
+
+    /// Returns `true` across the entire motorized GoTo sequence (Coarse -> Centering -> Fine).
+    pub fn is_goto_active(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && self.goto_active.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while an abort request is queued and awaiting controller processing.
+    pub fn is_abort_pending(&self) -> bool {
+        self.abort_flag.load(Ordering::Acquire)
+    }
+
+    /// Atomically evaluates the `t1` frame fence, returning `(should_drop, slew_epoch)`.
+    ///
+    /// Drops frames while motors are physically slewing or when the frame's estimated
+    /// exposure start (`img_timestamp - exposure/2 - 250ms`) precedes `last_slew_stop`.
+    pub fn frame_fence(&self, img_timestamp: SystemTime, exposure_us: i32) -> (bool, u64) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return (false, 0);
+        }
+        let f = self.fence.lock().unwrap();
+        if f.physically_slewing {
+            return (true, f.slew_epoch);
+        }
+        if let Some(t_stop) = f.last_slew_stop {
+            let half_exp = Duration::from_micros((exposure_us.max(0) as u64) / 2);
+            let lookback = half_exp + FRAME_FENCE_MARGIN;
+            let overlapped = img_timestamp
+                .checked_sub(lookback)
+                .is_none_or(|t_start| t_start < t_stop);
+            if overlapped {
+                return (true, f.slew_epoch);
+            }
+        }
+        (false, f.slew_epoch)
+    }
+
+    fn enqueue_cmd(
+        &self,
+        mark_slew: bool,
+        goto_active: Option<bool>,
+        make_cmd: impl FnOnce(u64) -> MountCmd,
+    ) {
+        let _slot = self.manual_slew.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.target_lock_armed.store(false, Ordering::Release);
+        if mark_slew {
+            self.mark_slew_started();
+        }
+        if let Some(active) = goto_active {
+            self.goto_active.store(active, Ordering::Release);
+        }
+        let _ = self.cmd_tx.send(make_cmd(seq));
+    }
+
+    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
+    pub fn goto(&self, ra_j2000: f64, dec_j2000: f64) {
+        self.enqueue_cmd(true, Some(true), |seq| MountCmd::GoTo {
+            ra_j2000,
+            dec_j2000,
+            seq,
+        });
+    }
+
+    /// Disarms Target Lock (and halts any active GoTo/centering slew while keeping sidereal tracking)
+    /// without interrupting physical Zero-Position homing or manual slewing.
+    pub fn clear_target(&self) {
+        self.enqueue_cmd(false, Some(false), |seq| MountCmd::ClearTarget { seq });
+    }
+
+    /// Initiates a safe 2-step mini-calibration (Axis 2 first, then adaptive Axis 1) for Class B mounts.
+    pub fn calibrate(&self) {
+        self.enqueue_cmd(false, None, |seq| MountCmd::Calibrate { seq });
+    }
+
+    /// Starts or stops sidereal tracking on the mount.
+    ///
+    /// For an uncalibrated Class B mount with at least one plate solve, enabling tracking
+    /// automatically runs the 2-step alignment probe and returns to track the aimed position.
+    pub fn set_tracking(&self, enabled: bool) {
+        self.enqueue_cmd(false, None, |seq| MountCmd::SetTracking { enabled, seq });
+    }
+
+    /// Registers the mount's current physical orientation as its Zero Position (`:SZP#`).
+    pub fn set_zero_position(&self) {
+        self.enqueue_cmd(false, None, |seq| MountCmd::SetZeroPosition { seq });
+    }
+
+    /// Slews open-loop back to the mount's stored Zero Position (`:MH#`).
+    pub fn goto_zero_position(&self) {
+        self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
+            action: ZeroAction::Goto,
+            seq,
+        });
+    }
+
+    /// Initiates a hardware home-sensor search to find mechanical Zero Position (`:MSH#`).
+    pub fn search_zero_position(&self) {
+        self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
+            action: ZeroAction::Search,
+            seq,
+        });
+    }
+
+    /// Commands continuous directional manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
+    /// working even before plate solving or calibration (e.g. pointing a strain-wave mount at clear sky).
+    ///
+    /// Call periodically (~250 ms) while a button is held to renew the dead-man watchdog; repeating
+    /// the same `(axis1_dir, axis2_dir, speed)` refreshes the timer without sending wire commands.
+    /// Passing `(0, 0, _)` or `speed == 0` stops manual movement cleanly.
+    pub fn manual_slew(&self, axis1_dir: i8, axis2_dir: i8, speed: u8) {
+        if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let goal = ManualSlewGoal::new(axis1_dir, axis2_dir, speed);
+        if !goal.is_active() {
+            self.stop_manual_slew();
+            return;
+        }
+
+        let mut slot = self.manual_slew.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let was_active = slot.goal.is_active();
+        let changed = slot.goal != goal;
+        slot.goal = goal;
+        slot.expires_at = Some(Instant::now() + self.manual_deadman_timeout);
+        if !was_active {
+            let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            slot.pending_start_seq = Some(seq);
+            self.target_lock_armed.store(false, Ordering::Release);
+            self.goto_active.store(false, Ordering::Release);
+            self.mark_slew_started();
+        }
+        if changed {
+            let _ = self.cmd_tx.send(MountCmd::Wake);
+        }
+    }
+
+    /// Immediately requests stopping any active manual directional slew.
+    pub fn stop_manual_slew(&self) {
+        if self.clear_manual_slew_slot() {
+            let _ = self.cmd_tx.send(MountCmd::Wake);
+        }
+    }
+
+    /// Requests immediate slew abort (`:Q#` / `:q#` / axis halt). Safe to call from any thread.
+    pub fn abort(&self) {
+        let mut slot = self.manual_slew.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        slot.stop();
+        slot.pending_start_seq = None;
+        self.cmd_seq.fetch_add(1, Ordering::SeqCst);
+        self.target_lock_armed.store(false, Ordering::Release);
+        self.goto_active.store(false, Ordering::Release);
+        self.abort_flag.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(MountCmd::Wake);
+    }
+
+    /// Aborts only if the mount is enabled, actively slewing, running a GoTo, or Target Lock is armed,
+    /// and no abort is pending.
+    pub fn abort_if_active(&self) {
+        if self.is_enabled()
+            && !self.is_abort_pending()
+            && (self.is_goto_active()
+                || self.is_physically_slewing()
+                || self.is_target_lock_armed())
+        {
+            self.abort();
+        }
+    }
+
+    /// Delivers a verified `t2` plate solve (`SolveStatus::MatchFound`) with its `slew_epoch`.
+    /// Records `last_solved_epoch` on matching epochs to retire live slew estimates, then
+    /// fast-paths out without queuing when the controller does not currently need a solve.
+    pub fn on_solved(&self, ra_j2000: f64, dec_j2000: f64, epoch: u64) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut f = self.fence.lock().unwrap();
+            if epoch == f.slew_epoch {
+                f.last_solved_epoch = epoch;
+            }
+        }
+        if !self.wants_solve.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.cmd_tx.send(MountCmd::Solved {
+            ra_j2000,
+            dec_j2000,
+            epoch,
+        });
+    }
+
+    /// Re-arms the background sync latch after `target_pixel` eyepiece alignment changes.
+    pub fn notify_target_pixel_changed(&self) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.cmd_tx.send(MountCmd::TargetPixelChanged);
+    }
+
+    /// Updates observer latitude/longitude (degrees, East positive) for slew limits,
+    /// GPS-unlocked seeding, and Class B site/GEM modeling.
+    pub fn set_site_location(&self, lat: Option<f64>, lon: Option<f64>) {
+        if lat.is_some() {
+            self.site_lat.store(lat, Ordering::Relaxed);
+        }
+        if lon.is_some() {
+            self.site_lon.store(lon, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets minimum and maximum target altitude limits (degrees, `-90..=90`) for automated GoTo commands.
+    pub fn set_slew_limits(&self, min_altitude_deg: f64, max_altitude_deg: f64) {
+        // Check finiteness before clamping: Rust's `f64::NAN.clamp(-90.0, 90.0)` returns `-90.0`.
+        if !min_altitude_deg.is_finite() || !max_altitude_deg.is_finite() {
+            return;
+        }
+        let min_alt = min_altitude_deg.clamp(-90.0, 90.0);
+        let max_alt = max_altitude_deg.clamp(-90.0, 90.0);
+        if min_alt <= max_alt {
+            *self.slew_limits.lock().unwrap() = (min_alt, max_alt);
+        }
+    }
+
+    /// Returns the currently configured `(min_altitude_deg, max_altitude_deg)` GoTo slew limits.
+    pub fn slew_limits(&self) -> (f64, f64) {
+        *self.slew_limits.lock().unwrap()
+    }
+
+    /// Updates the expected single-solve integration window (ms) so centering timeout adapts to exposure/stacking.
+    pub fn set_expected_solve_window_ms(&self, ms: u64) {
+        self.expected_solve_window_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Atomically returns a snapshot of mount UI telemetry and its monotonic revision number.
+    pub fn telemetry_with_seq(&self) -> (MountTelemetry, u64) {
+        let guard = self.telemetry.lock().unwrap();
+        (guard.0.clone(), guard.1)
+    }
+
+    /// Signals the background mount thread to abort any active slew and exit without blocking the caller.
+    pub fn shutdown(&self) {
+        if self.cancel_signal.request_shutdown() {
+            return;
+        }
+        let mut slot = self.manual_slew.lock().unwrap();
+        self.reset_disabled_state_locked(&mut slot);
+        let _ = self.cmd_tx.send(MountCmd::Shutdown);
+    }
+
+    fn wait_lifecycle(&self, timeout: Duration, done: impl Fn(&LifecycleState) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lifecycle.lock().unwrap();
+        while !done(&st) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = self.lifecycle_cv.wait_timeout(st, rem).unwrap();
+            st = next;
+            if res.timed_out() {
+                return done(&st);
+            }
+        }
+        true
+    }
+
+    /// Waits up to `timeout` for the background mount thread to drop its driver/socket and exit.
+    pub fn wait_until_exited(&self, timeout: Duration) -> bool {
+        self.wait_lifecycle(timeout, |st| st.exited)
+    }
+
+    /// Signals shutdown and waits up to `timeout` for the mount thread to close its socket and exit.
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.shutdown();
+        self.wait_until_exited(timeout)
+    }
+
+    /// Synchronously marks the mount connection for background suspension and cancels in-flight I/O.
+    ///
+    /// Returns a non-zero suspend epoch when mount control is enabled (for [`Self::wait_until_suspended`]),
+    /// or `0` when disabled/exited so mobile callers can skip acquiring a background task.
+    /// Callers must still pair this with [`Self::resume_connection`] on foreground entry.
+    pub fn begin_suspend(&self) -> u64 {
+        let epoch = {
+            let mut st = self.lifecycle.lock().unwrap();
+            if st.exited {
+                return 0;
+            }
+            st.suspend_desired = true;
+            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
+            self.cancel_signal.set_suspend_desired(true);
+            st.suspend_epoch
+        };
+        let _ = self.cmd_tx.send(MountCmd::Suspend(epoch));
+        if self.enabled.load(Ordering::Acquire) {
+            epoch
+        } else {
+            0
+        }
+    }
+
+    /// Waits up to `timeout` for the mount controller to halt active motion/host tracking and close its socket.
+    pub fn wait_until_suspended(&self, epoch: u64, timeout: Duration) -> bool {
+        if epoch == 0 {
+            return true;
+        }
+        self.wait_lifecycle(timeout, |st| {
+            st.suspended_epoch >= epoch || st.exited || !st.suspend_desired
+        })
+    }
+
+    /// Synchronously resumes mount connectivity after foregrounding and wakes any pending suspend wait.
+    pub fn resume_connection(&self) {
+        {
+            let mut st = self.lifecycle.lock().unwrap();
+            if !st.suspend_desired {
+                return;
+            }
+            st.suspend_desired = false;
+            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
+            self.cancel_signal.set_suspend_desired(false);
+            self.lifecycle_cv.notify_all();
+        }
+        let _ = self.cmd_tx.send(MountCmd::Resume);
+    }
+
+    pub(super) fn connectors(&self) -> (Option<TcpConnector>, Option<UdpConnector>) {
+        (
+            self.connector.lock().unwrap().clone(),
+            self.udp_connector.lock().unwrap().clone(),
+        )
+    }
+
+    pub(super) fn cancel_token(&self) -> MountCancel {
+        MountCancel::from_signal(&self.cancel_signal)
+    }
+
+    pub(super) fn is_shutdown_requested(&self) -> bool {
+        self.cancel_signal.is_shutdown_requested()
+    }
+
+    pub(super) fn is_suspend_desired(&self) -> bool {
+        self.cancel_signal.is_suspend_desired()
+    }
+
+    pub(super) fn is_suspend_current(&self, epoch: u64) -> bool {
+        let st = self.lifecycle.lock().unwrap();
+        st.suspend_desired && st.suspend_epoch == epoch
+    }
+
+    pub(super) fn mark_suspended(&self, epoch: u64) {
+        let mut st = self.lifecycle.lock().unwrap();
+        if epoch > st.suspended_epoch {
+            st.suspended_epoch = epoch;
+        }
+        self.lifecycle_cv.notify_all();
+    }
+
+    pub(super) fn mark_suspended_current(&self) {
+        let mut st = self.lifecycle.lock().unwrap();
+        if st.suspend_desired && st.suspend_epoch > st.suspended_epoch {
+            st.suspended_epoch = st.suspend_epoch;
+        }
+        self.lifecycle_cv.notify_all();
+    }
+
+    pub(super) fn cmd_seq(&self) -> u64 {
+        self.cmd_seq.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_stale_cmd(&self, seq: u64) -> bool {
+        !self.is_enabled()
+            || self.abort_flag.load(Ordering::Acquire)
+            || seq != self.cmd_seq.load(Ordering::Acquire)
+    }
+
+    /// Runs `f` while holding the `manual_slew` command-sequence lock if `seq` is still current.
+    pub(super) fn with_current_seq(&self, seq: u64, f: impl FnOnce()) -> bool {
+        let _slot = self.manual_slew.lock().unwrap();
+        if self.is_stale_cmd(seq) {
+            return false;
+        }
+        f();
+        true
+    }
+
+    pub(super) fn manual_slew_wait(&self, now: Instant) -> Duration {
+        self.manual_slew
+            .lock()
+            .unwrap()
+            .expires_at
+            .map_or(Duration::ZERO, |exp| exp.saturating_duration_since(now))
+    }
+
+    pub(super) fn poll_manual_slew_slot(
+        &self,
+        now: Instant,
+    ) -> (ManualSlewGoal, bool, Option<u64>) {
+        let mut slot = self.manual_slew.lock().unwrap();
+        let expired = slot.goal.is_active() && slot.expires_at.is_some_and(|exp| now >= exp);
+        if expired {
+            slot.stop();
+        }
+        (slot.goal, expired, slot.pending_start_seq.take())
+    }
+
+    pub(super) fn clear_manual_slew_slot(&self) -> bool {
+        self.manual_slew.lock().unwrap().stop()
+    }
+
+    pub(super) fn take_abort_request(&self) -> bool {
+        self.abort_flag.swap(false, Ordering::SeqCst)
+    }
+
+    pub(super) fn clear_abort_request(&self) {
+        self.abort_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+    }
+
+    pub(super) fn set_goto_active(&self, active: bool) {
+        self.goto_active.store(active, Ordering::Release);
+    }
+
+    pub(super) fn is_target_lock_armed(&self) -> bool {
+        self.target_lock_armed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_target_lock_armed(&self, armed: bool) {
+        self.target_lock_armed.store(armed, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wants_solve(&self) -> bool {
+        self.wants_solve.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_wants_solve(&self, wants: bool) {
+        self.wants_solve.store(wants, Ordering::Release);
+    }
+
+    pub(super) fn expected_solve_window_ms(&self) -> u64 {
+        self.expected_solve_window_ms.load(Ordering::Relaxed)
+    }
+
+    fn reset_disabled_state_locked(&self, slot: &mut ManualSlewSlot) {
+        slot.reset_all();
+        self.enabled.store(false, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
+        self.cancel_signal.bump_config_gen();
+        self.cmd_seq.fetch_add(1, Ordering::SeqCst);
+        self.target_lock_armed.store(false, Ordering::SeqCst);
+        self.goto_active.store(false, Ordering::SeqCst);
+        self.wants_solve.store(false, Ordering::SeqCst);
+        self.abort_flag.store(false, Ordering::SeqCst);
+        self.clear_slewing_and_estimate(false);
+        self.reset_telemetry_disabled();
+    }
+
+    pub(super) fn set_estimated_j2000(&self, pos: Option<(f64, f64)>) {
+        self.fence.lock().unwrap().estimated_j2000 = pos;
+    }
+
+    pub(super) fn clear_slewing_and_estimate(&self, record_stop: bool) {
+        self.fence.lock().unwrap().stop_slew(record_stop, true);
+    }
+
+    pub(super) fn slew_epoch(&self) -> u64 {
+        self.fence.lock().unwrap().slew_epoch
+    }
+
+    pub(super) fn telemetry(&self) -> MountTelemetry {
+        self.telemetry.lock().unwrap().0.clone()
+    }
+
+    pub(super) fn site_location(&self) -> Option<(f64, f64)> {
+        Some((
+            self.site_lat.load(Ordering::Relaxed)?,
+            self.site_lon.load(Ordering::Relaxed)?,
+        ))
+    }
+
+    pub(super) fn reset_telemetry_disabled(&self) {
+        let mut guard = self.telemetry.lock().unwrap();
+        guard.0 = MountTelemetry::default();
+        guard.1 += 1;
+    }
+
+    pub(super) fn set_connected_model(
+        &self,
+        model: Option<String>,
+        goto_ready: bool,
+        can_goto_zero: bool,
+        can_search_zero: bool,
+        can_set_zero: bool,
+    ) {
+        let mut guard = self.telemetry.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        guard.0.model = model;
+        guard.0.goto_ready = goto_ready;
+        guard.0.can_goto_zero = can_goto_zero;
+        guard.0.can_search_zero = can_search_zero;
+        guard.0.can_set_zero = can_set_zero;
+        guard.1 += 1;
+    }
+
+    pub(super) fn clear_connected_model(&self) {
+        self.set_connected_model(None, false, false, false, false);
+    }
+
+    pub(super) fn set_goto_ready(&self, goto_ready: bool) {
+        let mut guard = self.telemetry.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) || guard.0.goto_ready == goto_ready {
+            return;
+        }
+        guard.0.goto_ready = goto_ready;
+        guard.1 += 1;
+    }
+
+    pub(super) fn set_state_and_notice(&self, state: MountUiState, notice: Option<String>) {
+        let mut guard = self.telemetry.lock().unwrap();
+        if state != MountUiState::Disabled && !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if guard.0.state == state && guard.0.notice == notice {
+            return;
+        }
+        guard.0.state = state;
+        guard.0.notice = notice;
+        guard.1 += 1;
+    }
+
+    pub(super) fn mark_slew_started(&self) -> u64 {
+        self.fence.lock().unwrap().start_slew()
+    }
+
+    pub(super) fn clear_slewing(&self, record_stop: bool) -> u64 {
+        self.fence.lock().unwrap().stop_slew(record_stop, false)
+    }
+}

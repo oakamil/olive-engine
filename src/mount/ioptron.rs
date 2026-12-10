@@ -751,7 +751,6 @@ mod tests {
     use super::super::CancelSignal;
     use super::*;
     use std::net::TcpListener;
-    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::thread::{sleep, spawn};
 
@@ -1168,7 +1167,7 @@ mod tests {
         let signal_t = signal.clone();
         spawn(move || {
             sleep(Duration::from_millis(120));
-            signal_t.shutdown_requested.store(true, Ordering::Release);
+            signal_t.request_shutdown();
         });
         let t0 = Instant::now();
         assert!(IoptronMount::connect("127.0.0.1", silent_port, None, cancel).is_err());
