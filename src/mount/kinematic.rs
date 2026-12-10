@@ -92,7 +92,7 @@ pub(super) trait RawAxisMount: Send {
     fn is_alt_az(&self) -> bool;
     /// Returns unwrapped encoder shaft angles `(axis1_rad, axis2_rad)`.
     fn read_axes_rad(&mut self) -> IoResult<(f64, f64)>;
-    /// Returns `true` if either axis is currently executing a GoTo slew.
+    /// Returns `true` if either axis is currently executing a GoTo or high-speed slew.
     fn is_slewing(&mut self) -> IoResult<bool>;
     /// Commands both axes to slew to unwrapped target angles `(axis1_rad, axis2_rad)`.
     fn goto_axes_rad(&mut self, ax1_rad: f64, ax2_rad: f64) -> IoResult<()>;
@@ -112,8 +112,12 @@ pub(super) trait RawAxisMount: Send {
     /// Commands continuous manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
     /// or stops and waits for deceleration settle when `(0, 0, _)` or `speed == 0`.
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()>;
-    /// Halts all motion on both axes.
+    /// Bounded, non-cancellable emergency halt of all motion on both axes.
     fn abort(&mut self) -> IoResult<()>;
+    /// Normal live-link halt of active axis motion (defaults to [`Self::abort`]).
+    fn stop_axes(&mut self) -> IoResult<()> {
+        self.abort()
+    }
     /// Waits (bounded) for any decelerating axes to come to rest before sampling encoders.
     fn wait_until_stopped(&mut self) -> IoResult<()> {
         Ok(())
@@ -691,7 +695,8 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
     }
 
     fn stop_tracking(&mut self) -> IoResult<bool> {
-        self.abort()?;
+        self.clear_motion_state();
+        self.raw.stop_axes()?;
         Ok(true)
     }
 
@@ -943,6 +948,8 @@ mod tests {
         last_rates: Option<(f64, f64)>,
         rate_calls: usize,
         cache_invalidations: usize,
+        abort_calls: usize,
+        stop_axes_calls: usize,
     }
 
     impl CoastingSimMount {
@@ -957,6 +964,8 @@ mod tests {
                 last_rates: None,
                 rate_calls: 0,
                 cache_invalidations: 0,
+                abort_calls: 0,
+                stop_axes_calls: 0,
             }
         }
     }
@@ -1028,6 +1037,11 @@ mod tests {
             Ok(())
         }
         fn abort(&mut self) -> IoResult<()> {
+            self.abort_calls += 1;
+            Ok(())
+        }
+        fn stop_axes(&mut self) -> IoResult<()> {
+            self.stop_axes_calls += 1;
             Ok(())
         }
         fn wait_until_stopped(&mut self) -> IoResult<()> {
@@ -1156,8 +1170,12 @@ mod tests {
         let (st_coast, _) = poll_step(&mut km, 0.5 + 30.0 * ARCSEC_TO_RAD, pole_ax2, true, 200);
         assert!(!st_coast.is_slewing && st_coast.is_tracking);
 
-        // 5) Idle raw_slewing HC slew (:G3 / HC GoTo) does NOT auto-start tracking on settle.
+        // 5) Idle raw_slewing HC slew (:G3 / HC GoTo) does NOT auto-start tracking on settle,
+        //    and stop_tracking() routes through live stop_axes() rather than emergency abort().
+        let aborts_before_stop = km.raw.abort_calls;
         assert!(km.stop_tracking().unwrap());
+        assert_eq!(km.raw.stop_axes_calls, 1);
+        assert_eq!(km.raw.abort_calls, aborts_before_stop);
         km.raw.coast_delta_rad = 0.2_f64.to_radians();
         let idle_ax1 = decel_ax1 + 0.2_f64.to_radians();
         let (st_idle_hc, _) = poll_step(&mut km, idle_ax1, ax2_0, true, 100);

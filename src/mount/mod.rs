@@ -2473,7 +2473,7 @@ impl MountController {
                 }
                 let model = driver.model_name().to_string();
                 let init_res = (|| -> IoResult<(MountRawStatus, bool)> {
-                    // Halt any unmonitored Class B hardware guiderates left running across a Wi-Fi drop.
+                    // Halt any active Class B axis motion or hardware guiderates left running across a Wi-Fi drop.
                     if driver.requires_host_tracking() {
                         let _ = driver.stop_tracking()?;
                     }

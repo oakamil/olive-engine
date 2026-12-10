@@ -183,6 +183,20 @@ impl SkyWatcherMount {
         self.wait_axis_stopped(axis_num)
     }
 
+    fn ensure_axis_stopped(&mut self, idx: usize, st: AxisStatus) -> IoResult<()> {
+        if st.running {
+            let axis_num = (idx + 1) as u8;
+            if self.needs_stop_wait[idx] {
+                self.wait_axis_stopped(axis_num)?;
+            } else {
+                self.stop_axis_and_wait(axis_num)?;
+            }
+        }
+        self.last_high_speed_ticks[idx] = None;
+        self.needs_stop_wait[idx] = false;
+        Ok(())
+    }
+
     fn goto_axis_rad(&mut self, idx: usize, target_rad: f64) -> IoResult<()> {
         if !target_rad.is_finite() {
             return Err(Error::new(
@@ -194,11 +208,7 @@ impl SkyWatcherMount {
         // Stop any active tracking/slew before sampling position so coasting doesn't bias :H
         // and so an offset==0 move still halts a tracking axis.
         let st = self.query_status(axis_num)?;
-        if st.running {
-            self.stop_axis_and_wait(axis_num)?;
-        }
-        self.last_high_speed_ticks[idx] = None;
-        self.needs_stop_wait[idx] = false;
+        self.ensure_axis_stopped(idx, st)?;
 
         let _ = self.read_axis_rad(idx)?;
         let cpr = self.axes[idx].counts_per_rev;
@@ -242,15 +252,13 @@ impl SkyWatcherMount {
         let axis_num = (idx + 1) as u8;
         if !rate_rad_s.is_finite() || rate_rad_s.abs() < MIN_RATE_RAD_PER_SEC {
             let st = self.query_status(axis_num)?;
-            if st.running {
-                if wait_on_stop {
-                    self.stop_axis_and_wait(axis_num)?;
-                    self.needs_stop_wait[idx] = false;
-                } else {
-                    self.talk(axis_num, 'K', "")?;
-                    self.needs_stop_wait[idx] = true;
-                }
-            } else {
+            if wait_on_stop {
+                return self.ensure_axis_stopped(idx, st);
+            }
+            if st.running && !self.needs_stop_wait[idx] {
+                self.talk(axis_num, 'K', "")?;
+                self.needs_stop_wait[idx] = true;
+            } else if !st.running {
                 self.needs_stop_wait[idx] = false;
             }
             self.last_high_speed_ticks[idx] = None;
@@ -272,21 +280,21 @@ impl SkyWatcherMount {
             .clamp(MIN_TIMER_TICKS, 0xFF_FFFF) as u32;
 
         let st = self.query_status(axis_num)?;
-        let mode_matches =
-            st.running && st.rate_mode && st.forward == forward && st.high_speed == high_speed;
+        let mode_matches = !self.needs_stop_wait[idx]
+            && st.running
+            && st.rate_mode
+            && st.forward == forward
+            && st.high_speed == high_speed;
 
         if mode_matches && high_speed && self.last_high_speed_ticks[idx] == Some(t1_ticks) {
             return Ok(());
         }
 
         // Many Sky-Watcher MC firmwares only allow hot `:I` updates in low-speed (`:G1`) mode;
-        // changing speed while in high-speed (`:G3`) mode must stop first.
+        // changing speed while in high-speed (`:G3`) mode or decelerating after `:K` must stop first.
         let hot_update = mode_matches && !high_speed;
         if !hot_update {
-            if st.running {
-                self.stop_axis_and_wait(axis_num)?;
-                self.last_high_speed_ticks[idx] = None;
-            }
+            self.ensure_axis_stopped(idx, st)?;
             let mode = if high_speed { '3' } else { '1' };
             let dir = if forward { '0' } else { '1' };
             self.talk(axis_num, 'G', &format!("{}{}", mode, dir))?;
@@ -412,6 +420,10 @@ impl RawAxisMount for SkyWatcherMount {
         res
     }
 
+    fn stop_axes(&mut self) -> IoResult<()> {
+        self.set_rates_rad_per_sec(0.0, 0.0)
+    }
+
     fn wait_until_stopped(&mut self) -> IoResult<()> {
         self.halt_and_wait_axes(false)
     }
@@ -466,7 +478,8 @@ fn talk_axis_with_timeout(
     max_attempts: usize,
     cancel: &MountCancel,
 ) -> IoResult<String> {
-    let tx = format!(":{}{}{}\r", cmd, axis, params);
+    let cmd_str = format!(":{}{}{}", cmd, axis, params);
+    let tx = format!("{}\r", cmd_str);
     let mut buf = [0u8; UDP_RECV_BUF_SIZE];
     let attempts = max_attempts.max(1);
 
@@ -504,12 +517,12 @@ fn talk_axis_with_timeout(
                         } else if raw.starts_with('!') {
                             return Err(invalid_data(format!(
                                 "Sky-Watcher error reply {:?} to {:?}",
-                                raw, tx
+                                raw, cmd_str
                             )));
                         }
                         debug!(
                             "Skipping unexpected Sky-Watcher UDP packet {:?} for {:?}",
-                            raw, tx
+                            raw, cmd_str
                         );
                     }
                     skipped += 1;
@@ -528,7 +541,7 @@ fn talk_axis_with_timeout(
         if attempt + 1 < attempts && !cancel.is_cancelled() {
             debug!(
                 "Sky-Watcher {:?} got no valid reply on attempt {}/{}; retrying",
-                tx,
+                cmd_str,
                 attempt + 1,
                 attempts
             );
@@ -539,7 +552,7 @@ fn talk_axis_with_timeout(
     }
     Err(Error::new(
         ErrorKind::TimedOut,
-        format!("Sky-Watcher {:?} timed out", tx),
+        format!("Sky-Watcher {:?} timed out", cmd_str),
     ))
 }
 
@@ -678,6 +691,7 @@ fn hex_nibble(c: u8) -> IoResult<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::spawn;
 
@@ -721,11 +735,14 @@ mod tests {
         srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let log_c = log.clone();
+        let delay_next_k1 = Arc::new(AtomicBool::new(false));
+        let delay_next_k1_c = delay_next_k1.clone();
 
         spawn(move || {
             let mut pos = [0x80_0000_u32, 0x80_0000_u32];
             let mut initialized = [false, false];
             let mut running = [false, false];
+            let mut coast_polls = [0usize, 0usize];
             let mut rate_mode = [false, false];
             let mut forward = [true, true];
             let mut high_speed = [false, false];
@@ -747,10 +764,19 @@ mod tests {
                         "=\r".to_string()
                     }
                     b'f' => {
+                        let is_running = if coast_polls[axis] > 0 {
+                            coast_polls[axis] -= 1;
+                            if coast_polls[axis] == 0 {
+                                running[axis] = false;
+                            }
+                            true
+                        } else {
+                            running[axis]
+                        };
                         let n0 = u8::from(rate_mode[axis])
                             | (u8::from(!forward[axis]) << 1)
                             | (u8::from(high_speed[axis]) << 2);
-                        let n1 = u8::from(running[axis]);
+                        let n1 = u8::from(is_running);
                         let n2 = u8::from(initialized[axis]);
                         format!("={:X}{:X}{:X}\r", n0, n1, n2)
                     }
@@ -787,7 +813,12 @@ mod tests {
                         "=\r".to_string()
                     }
                     b'K' => {
-                        running[axis] = false;
+                        if axis == 0 && delay_next_k1_c.swap(false, Ordering::AcqRel) {
+                            sleep(Duration::from_millis(620));
+                            coast_polls[0] = 1;
+                        } else {
+                            running[axis] = false;
+                        }
                         "=\r".to_string()
                     }
                     _ => "=\r".to_string(),
@@ -800,6 +831,18 @@ mod tests {
             SkyWatcherMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
         assert_eq!(m.model_name(), "Sky-Watcher AZ-GTi");
         assert!(m.is_alt_az());
+
+        let k_count = || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == ":K1" || *c == ":K2")
+                .count()
+        };
+
+        // Stationary post-connect stop_axes() must not emit any :K commands.
+        m.stop_axes().unwrap();
+        assert_eq!(k_count(), 0);
 
         let (a1, a2) = m.read_axes_rad().unwrap();
         assert!(a1.abs() < 1e-6 && a2.abs() < 1e-6);
@@ -823,6 +866,21 @@ mod tests {
         assert!(!m.is_slewing().unwrap());
         m.set_rates_rad_per_sec(1.1 * SIDEREAL_RAD_PER_SEC, -0.6 * SIDEREAL_RAD_PER_SEC)
             .unwrap();
+        // Live stop_axes() while running uses the 3.0 s talk_axis budget (> 500 ms abort slice),
+        // and restarting :G1 while axis 1 is still coasting waits for stop (no duplicate :K1,
+        // no hot_update skipping :G110 + :J1).
+        delay_next_k1.store(true, Ordering::Release);
+        m.stop_axes().unwrap();
+        assert!(!delay_next_k1.load(Ordering::Acquire));
+        assert_eq!(k_count(), 2);
+        let j1_before_restart = log.lock().unwrap().iter().filter(|c| *c == ":J1").count();
+        m.set_rates_rad_per_sec(SIDEREAL_RAD_PER_SEC, -0.5 * SIDEREAL_RAD_PER_SEC)
+            .unwrap();
+        assert_eq!(k_count(), 2);
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|c| *c == ":J1").count(),
+            j1_before_restart + 1
+        );
         // Zero-offset goto on axis 2 while tracking must still stop axis 2!
         m.goto_axes_rad(target1 + 0.1, target2).unwrap();
         // Manual slew at speed 6 (128x) must enter :G3 high-speed (reported as slewing),
@@ -838,31 +896,15 @@ mod tests {
         // wait_until_stopped after abort() polls :f until stopped, and stationary fast-path
         // sends no extra :K commands.
         m.wait_until_stopped().unwrap();
-        let k_count_after_abort = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| *c == ":K1" || *c == ":K2")
-            .count();
+        let k_count_after_abort = k_count();
         m.wait_until_stopped().unwrap();
-        let k_count_after_stationary = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| *c == ":K1" || *c == ":K2")
-            .count();
+        let k_count_after_stationary = k_count();
         assert_eq!(k_count_after_stationary, k_count_after_abort);
 
         // Rate-mode axis running without prior abort: wait_until_stopped must issue :K first.
         m.set_rates_rad_per_sec(SIDEREAL_RAD_PER_SEC, 0.0).unwrap();
         m.wait_until_stopped().unwrap();
-        let k_count_after_rate = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| *c == ":K1" || *c == ":K2")
-            .count();
-        assert!(k_count_after_rate > k_count_after_stationary);
+        assert!(k_count() > k_count_after_stationary);
 
         let cmds = log.lock().unwrap();
         assert!(cmds.iter().any(|c| c == ":F1"));
@@ -953,6 +995,7 @@ mod tests {
         let t0 = Instant::now();
         let err = talk_axis(&cli, 1, 'I', "40420F", &MountCancel::never()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!err.to_string().contains("\\r"));
         assert!(t0.elapsed() < Duration::from_millis(300));
 
         handle.join().unwrap();
