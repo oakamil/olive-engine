@@ -5,7 +5,7 @@
 //!
 //! Speaks the native Sky-Watcher ASCII motor-controller protocol (`:a`, `:b`, `:e`,
 //! `:f`, `:F`, `:g`, `:G`, `:H`, `:I`, `:j`, `:J`, `:K`, `:M`) with 24-bit
-//! little-endian hex framing, stale-packet draining, and UDP timeout retries.
+//! little-endian hex framing, single-wire bus-echo filtering, and UDP timeout retries.
 
 use std::f64::consts::TAU;
 use std::io::{Error, ErrorKind, Result as IoResult};
@@ -36,10 +36,16 @@ const LOW_SPEED_RAMP_MAX: u32 = 200;
 /// `1/36` revolution (`10°`) threshold above which Sky-Watcher GoTos switch from low-speed (`:G2`) to high-speed (`:G0`).
 const LOW_SPEED_GOTO_REV_DIVISOR: u32 = 36;
 const MIN_TIMER_TICKS: u64 = 6;
-const UDP_RECV_BUF_SIZE: usize = 64;
+const UDP_RECV_BUF_SIZE: usize = 256;
 /// Initial send + 1 packet-loss retry, each waiting a full `MOUNT_IO_TIMEOUT` (3.0 s).
 const UDP_MAX_ATTEMPTS: usize = 2;
-const MAX_SKIPPED_PACKETS: usize = 8;
+const MAX_RECV_BYTES: usize = 512;
+const MAX_REPLY_FRAME_LEN: usize = 32;
+const ALT_AZ_MODEL_CODE_MIN: u8 = 0x80;
+const MODEL_80GT: u8 = 0x80;
+const MODEL_114GT: u8 = 0x82;
+const CPR_80GT: u32 = 0x16_2B97;
+const CPR_114GT: u32 = 0x20_5318;
 
 const MODE_GOTO_FAST: char = '0';
 const MODE_RATE_SLOW: char = '1';
@@ -99,10 +105,7 @@ impl SkyWatcherMount {
             return Err(cancelled_err());
         }
         if let Some(connect_fn) = connector {
-            let socket = connect_fn(host, port)?;
-            socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
-            socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
-            return Self::handshake(socket, cancel);
+            return Self::handshake(connect_fn(host, port)?, cancel);
         }
         let mut last_err = None;
         for remote in (host, port).to_socket_addrs()?.take(MAX_RESOLVE_ADDRS) {
@@ -116,8 +119,6 @@ impl SkyWatcherMount {
                     continue;
                 }
             };
-            socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
-            socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 
             match Self::handshake(socket, cancel.clone()) {
                 Ok(m) => return Ok(m),
@@ -134,11 +135,14 @@ impl SkyWatcherMount {
     }
 
     fn handshake(socket: UdpSocket, cancel: MountCancel) -> IoResult<Self> {
-        let ver_hex = talk_axis(&socket, 1, 'e', "", &cancel)?;
-        let (model_name, is_alt_az) = identify_mount(&ver_hex)?;
+        socket.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
+        socket.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 
-        let ax1 = init_axis(&socket, 1, &cancel)?;
-        let ax2 = init_axis(&socket, 2, &cancel)?;
+        let ver_hex = talk_axis(&socket, 1, 'e', "", &cancel)?;
+        let (model_name, is_alt_az, model_code) = identify_mount(&ver_hex)?;
+
+        let ax1 = init_axis(&socket, 1, model_code, &cancel)?;
+        let ax2 = init_axis(&socket, 2, model_code, &cancel)?;
 
         info!(
             "Sky-Watcher handshake OK: {} (alt_az={}, cpr=[{}, {}], freq=[{}, {}])",
@@ -479,6 +483,10 @@ fn is_valid_reply_payload(cmd: char, payload: &str) -> bool {
     }
 }
 
+fn is_valid_error_payload(payload: &str) -> bool {
+    payload.len() <= HEX_U8_LEN && payload.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn talk_axis(
     socket: &UdpSocket,
     axis: u8,
@@ -520,7 +528,8 @@ fn talk_axis_with_timeout(
         socket.send(tx.as_bytes())?;
 
         let deadline = Instant::now() + attempt_timeout;
-        let mut skipped = 0usize;
+        let mut frame = Vec::with_capacity(MAX_REPLY_FRAME_LEN);
+        let mut recv_bytes = 0usize;
         loop {
             if cancel.is_cancelled() {
                 return Err(cancelled_err());
@@ -533,27 +542,56 @@ fn talk_axis_with_timeout(
             socket.set_read_timeout(Some(slice))?;
             match socket.recv(&mut buf) {
                 Ok(n) => {
-                    if let Ok(s) = from_utf8(&buf[..n]) {
-                        let raw = s.trim_end_matches(['\r', '\n']);
-                        trace!("Sky-Watcher RX: {:?}", raw);
-                        if let Some(payload) = raw.strip_prefix('=') {
-                            if is_valid_reply_payload(cmd, payload) {
-                                return Ok(payload.to_string());
+                    trace!("Sky-Watcher RX ({} B): \"{}\"", n, buf[..n].escape_ascii());
+                    for &b in &buf[..n] {
+                        match b {
+                            b'=' | b'!' => {
+                                frame.clear();
+                                frame.push(b);
                             }
-                        } else if raw.starts_with('!') {
-                            debug!("Sky-Watcher rejected {:?} with {:?}", cmd_str, raw);
-                            return Err(invalid_data(format!(
-                                "Sky-Watcher error reply {:?} to {:?}",
-                                raw, cmd_str
-                            )));
+                            b':' => frame.clear(),
+                            b'\r' | b'\n' if !frame.is_empty() => {
+                                if frame[0] == b'!' {
+                                    if let Ok(err_reply) = from_utf8(&frame)
+                                        && is_valid_error_payload(&err_reply[1..])
+                                    {
+                                        debug!(
+                                            "Sky-Watcher rejected {:?} with {:?}",
+                                            cmd_str, err_reply
+                                        );
+                                        return Err(invalid_data(format!(
+                                            "Sky-Watcher error reply {:?} to {:?}",
+                                            err_reply, cmd_str
+                                        )));
+                                    }
+                                } else if let Ok(payload) = from_utf8(&frame[1..])
+                                    && is_valid_reply_payload(cmd, payload)
+                                {
+                                    return Ok(payload.to_string());
+                                }
+                                debug!(
+                                    "Skipping unexpected Sky-Watcher frame \"{}\" for {:?}",
+                                    frame.escape_ascii(),
+                                    cmd_str
+                                );
+                                frame.clear();
+                            }
+                            _ if !frame.is_empty() => {
+                                if frame.len() < MAX_REPLY_FRAME_LEN {
+                                    frame.push(b);
+                                } else {
+                                    debug!(
+                                        "Dropping oversized Sky-Watcher frame for {:?}",
+                                        cmd_str
+                                    );
+                                    frame.clear();
+                                }
+                            }
+                            _ => {}
                         }
-                        debug!(
-                            "Skipping unexpected Sky-Watcher UDP packet {:?} for {:?}",
-                            raw, cmd_str
-                        );
                     }
-                    skipped += 1;
-                    if skipped >= MAX_SKIPPED_PACKETS {
+                    recv_bytes += n;
+                    if recv_bytes >= MAX_RECV_BYTES {
                         break;
                     }
                 }
@@ -583,8 +621,19 @@ fn talk_axis_with_timeout(
     ))
 }
 
-fn init_axis(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<AxisParams> {
-    let cpr = decode_le24(&talk_axis(socket, axis, 'a', "", cancel)?)?;
+fn init_axis(
+    socket: &UdpSocket,
+    axis: u8,
+    model_code: Option<u8>,
+    cancel: &MountCancel,
+) -> IoResult<AxisParams> {
+    let raw_cpr = decode_le24(&talk_axis(socket, axis, 'a', "", cancel)?)?;
+    // MC001 80GT (0x80) and 114GT (0x82) boards misreport `:a` counts_per_rev in firmware.
+    let cpr = match model_code {
+        Some(MODEL_80GT) => CPR_80GT,
+        Some(MODEL_114GT) => CPR_114GT,
+        _ => raw_cpr,
+    };
     if cpr == 0 {
         return Err(invalid_data("Sky-Watcher counts_per_rev is zero"));
     }
@@ -635,7 +684,7 @@ fn parse_axis_status(reply: &str) -> IoResult<AxisStatus> {
     })
 }
 
-fn identify_mount(ver_hex: &str) -> IoResult<(String, bool)> {
+fn identify_mount(ver_hex: &str) -> IoResult<(String, bool, Option<u8>)> {
     if !ver_hex.is_ascii() {
         return Err(invalid_data("Non-ASCII Sky-Watcher :e1 reply"));
     }
@@ -647,34 +696,45 @@ fn identify_mount(ver_hex: &str) -> IoResult<(String, bool)> {
         )));
     }
     if bytes.len() < HEX_U24_LEN {
-        return Ok((format!("Sky-Watcher ({})", ver_hex), false));
+        return Ok((format!("Sky-Watcher ({})", ver_hex), false, None));
     }
     let model_code = decode_u8_hex(&ver_hex[VERSION_MIN_HEX_LEN..HEX_U24_LEN])?;
-    Ok(match model_code {
-        0x00 => ("Sky-Watcher EQ6".to_string(), false),
-        0x01 => ("Sky-Watcher HEQ5".to_string(), false),
-        0x02 => ("Sky-Watcher EQ5".to_string(), false),
-        0x03 => ("Sky-Watcher EQ3".to_string(), false),
-        0x04 => ("Sky-Watcher EQ8".to_string(), false),
-        0x05 => ("Sky-Watcher AZ-EQ6".to_string(), true),
-        0x06 => ("Sky-Watcher AZ-EQ5".to_string(), true),
-        0x0A => ("Sky-Watcher Star Adventurer".to_string(), false),
-        0x20 => ("Sky-Watcher EQ8-R Pro".to_string(), false),
-        0x22 => ("Sky-Watcher AZ-EQ6 Pro".to_string(), true),
-        0x23 => ("Sky-Watcher EQ6-R Pro".to_string(), false),
-        0x31 => ("Sky-Watcher EQ5 Pro".to_string(), false),
-        0x44 => ("Sky-Watcher Wave 100i".to_string(), false),
-        0x45 => ("Sky-Watcher Wave 150i".to_string(), false),
-        0x80 => ("Sky-Watcher GT".to_string(), true),
-        0x81 => ("Sky-Watcher MF".to_string(), true),
-        0x82 => ("Sky-Watcher 114GT".to_string(), true),
-        0x90 => ("Sky-Watcher Dobsonian".to_string(), true),
-        0xA0 => ("Sky-Watcher AllView / Virtuoso".to_string(), true),
-        0xA2 => ("Sky-Watcher AZ-GTe".to_string(), true),
-        0xA5 => ("Sky-Watcher AZ-GTi".to_string(), true),
-        0xA6 => ("Sky-Watcher AZ-GTiX".to_string(), true),
-        _ => (format!("Sky-Watcher (0x{:02X})", model_code), false),
-    })
+    let (label, is_alt_az) = match model_code {
+        0x00 => ("Sky-Watcher EQ6", false),
+        0x01 => ("Sky-Watcher HEQ5", false),
+        0x02 => ("Sky-Watcher EQ5", false),
+        0x03 => ("Sky-Watcher EQ3", false),
+        0x04 => ("Sky-Watcher EQ8", false),
+        0x05 => ("Sky-Watcher AZ-EQ6", true),
+        0x06 => ("Sky-Watcher AZ-EQ5", true),
+        0x0A => ("Sky-Watcher Star Adventurer", false),
+        0x0C => ("Sky-Watcher Star Adventurer GTi", false),
+        0x20 => ("Sky-Watcher EQ8-R Pro", false),
+        0x22 => ("Sky-Watcher AZ-EQ6 Pro", true),
+        0x23 => ("Sky-Watcher EQ6-R Pro", false),
+        0x24 => ("Sky-Watcher EQ6 Pro", false),
+        0x25 => ("Sky-Watcher CQ350 Pro", false),
+        0x31 => ("Sky-Watcher EQ5 Pro", false),
+        0x44 => ("Sky-Watcher Wave 100i", false),
+        0x45 => ("Sky-Watcher Wave 150i", false),
+        MODEL_80GT => ("Sky-Watcher GT", true),
+        0x81 => ("Sky-Watcher MF", true),
+        MODEL_114GT => ("Sky-Watcher 114GT", true),
+        0x83..=0x85 => ("Sky-Watcher AZ GoTo", true),
+        0x90 => ("Sky-Watcher Dobsonian", true),
+        0xA0 => ("Sky-Watcher AllView / Virtuoso", true),
+        0xA2 => ("Sky-Watcher AZ-GTe", true),
+        0xA5 => ("Sky-Watcher AZ-GTi", true),
+        0xA6 => ("Sky-Watcher AZ-GTiX", true),
+        _ => {
+            return Ok((
+                format!("Sky-Watcher (0x{:02X})", model_code),
+                model_code >= ALT_AZ_MODEL_CODE_MIN,
+                Some(model_code),
+            ));
+        }
+    };
+    Ok((label.to_string(), is_alt_az, Some(model_code)))
 }
 
 fn encode_le24(value: u32) -> String {
@@ -733,23 +793,43 @@ mod tests {
 
         assert_eq!(
             identify_mount("0305A5").unwrap(),
-            ("Sky-Watcher AZ-GTi".to_string(), true)
+            ("Sky-Watcher AZ-GTi".to_string(), true, Some(0xA5))
+        );
+        assert_eq!(
+            identify_mount("020C85").unwrap(),
+            ("Sky-Watcher AZ GoTo".to_string(), true, Some(0x85))
+        );
+        assert_eq!(
+            identify_mount("03000C").unwrap(),
+            (
+                "Sky-Watcher Star Adventurer GTi".to_string(),
+                false,
+                Some(0x0C)
+            )
         );
         assert_eq!(
             identify_mount("020705").unwrap(),
-            ("Sky-Watcher AZ-EQ6".to_string(), true)
+            ("Sky-Watcher AZ-EQ6".to_string(), true, Some(0x05))
         );
         assert_eq!(
             identify_mount("020706").unwrap(),
-            ("Sky-Watcher AZ-EQ5".to_string(), true)
+            ("Sky-Watcher AZ-EQ5".to_string(), true, Some(0x06))
         );
         assert_eq!(
             identify_mount("020790").unwrap(),
-            ("Sky-Watcher Dobsonian".to_string(), true)
+            ("Sky-Watcher Dobsonian".to_string(), true, Some(0x90))
+        );
+        assert_eq!(
+            identify_mount("02008F").unwrap(),
+            ("Sky-Watcher (0x8F)".to_string(), true, Some(0x8F))
+        );
+        assert_eq!(
+            identify_mount("02001F").unwrap(),
+            ("Sky-Watcher (0x1F)".to_string(), false, Some(0x1F))
         );
         assert_eq!(
             identify_mount("0106").unwrap(),
-            ("Sky-Watcher (0106)".to_string(), false)
+            ("Sky-Watcher (0106)".to_string(), false, None)
         );
     }
 
@@ -967,21 +1047,45 @@ mod tests {
                         sleep(Duration::from_millis(620));
                         srv.send_to(b"=101\r", peer).unwrap();
                     }
-                    // 2) Stale 3-char `:f` reply ("=101\r") arriving ahead of 6-char `:j1` reply.
-                    ":j1" => {
-                        srv.send_to(b"=101\r", peer).unwrap();
-                        srv.send_to(b"=40420F\r", peer).unwrap();
+                    // 2) Coalesced single-wire DC-motor bus echo + empty ack (`":F1\r=\r"`), and
+                    //    power-on `0xFF` + stray `'!'` cancelled by `':'` echo + `\r\n` (`"\xff!:F2\r\n=\r\n"`).
+                    ":F1" => {
+                        srv.send_to(b":F1\r=\r", peer).unwrap();
                     }
-                    // 3) Genuinely dropped UDP packet on attempt 1 -> single retry recovers cleanly.
+                    ":F2" => {
+                        srv.send_to(b"\xff!:F2\r\n=\r\n", peer).unwrap();
+                    }
+                    // 3) Coalesced stale 3-char `:f` reply + `:j1` echo + mid-frame fragmented 6-char `:j1` reply.
+                    ":j1" => {
+                        srv.send_to(b"=101\r:j1\r=404", peer).unwrap();
+                        srv.send_to(b"20F\r", peer).unwrap();
+                    }
+                    // 4) Genuinely dropped UDP packet on attempt 1 -> single retry recovers cleanly.
                     ":j2" => {
                         j2_seen += 1;
                         if j2_seen >= 2 {
-                            srv.send_to(b"=000080\r", peer).unwrap();
+                            srv.send_to(b":j2\r=000080\r", peer).unwrap();
                         }
                     }
-                    // 4) Firmware rejection on setter (`:I1`) still fails fast without waiting for timeout.
+                    // 5) MC001 `:a1` returning `=000000\r` is overridden for 80GT/114GT and rejected for others.
+                    ":a1" => {
+                        srv.send_to(b":a1\r=000000\r", peer).unwrap();
+                    }
+                    ":b1" => {
+                        srv.send_to(b"=40420F\r", peer).unwrap();
+                    }
+                    ":g1" => {
+                        srv.send_to(b"=10\r", peer).unwrap();
+                    }
+                    ":f1" => {
+                        srv.send_to(b"=001\r", peer).unwrap();
+                    }
+                    // 6) Coalesced echo + bare `"!\r"` and `"!0\r"` rejections fail fast without waiting for timeout.
+                    ":G130" => {
+                        srv.send_to(b":G130\r!\r", peer).unwrap();
+                    }
                     ":I140420F" => {
-                        srv.send_to(b"!0\r", peer).unwrap();
+                        srv.send_to(b":I140420F\r!0\r", peer).unwrap();
                         break;
                     }
                     _ => {}
@@ -995,6 +1099,15 @@ mod tests {
             count_cmd(":f2"),
             1,
             "620ms Wi-Fi delay within 3.0s budget must not trigger a premature duplicate :f2"
+        );
+
+        assert_eq!(
+            talk_axis(&cli, 1, 'F', "", &MountCancel::never()).unwrap(),
+            ""
+        );
+        assert_eq!(
+            talk_axis(&cli, 2, 'F', "", &MountCancel::never()).unwrap(),
+            ""
         );
 
         let pos1 = talk_axis(&cli, 1, 'j', "", &MountCancel::never()).unwrap();
@@ -1017,7 +1130,23 @@ mod tests {
             "Dropped UDP packet should retry once and recover"
         );
 
+        let ax_80gt = init_axis(&cli, 1, Some(MODEL_80GT), &MountCancel::never()).unwrap();
+        assert_eq!(ax_80gt.counts_per_rev, CPR_80GT);
+        let ax_114gt = init_axis(&cli, 1, Some(MODEL_114GT), &MountCancel::never()).unwrap();
+        assert_eq!(ax_114gt.counts_per_rev, CPR_114GT);
+        assert_eq!(
+            init_axis(&cli, 1, Some(0x85), &MountCancel::never())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+
         let t0 = Instant::now();
+        let bare_err = talk_axis(&cli, 1, 'G', "30", &MountCancel::never()).unwrap_err();
+        assert_eq!(bare_err.kind(), ErrorKind::InvalidData);
+        assert!(!bare_err.to_string().contains("\\r"));
+
         let err = talk_axis(&cli, 1, 'I', "40420F", &MountCancel::never()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(!err.to_string().contains("\\r"));
