@@ -121,24 +121,29 @@ impl AtomicOptionI64 {
 pub struct AtomicTargetOp(AtomicU8);
 
 impl AtomicTargetOp {
+    const OP_NONE: u8 = 0;
+    const OP_SYNC: u8 = 1;
+    const OP_SLEW: u8 = 2;
+    const OP_ABORT: u8 = 3;
+
     pub fn new(val: Option<TargetOp>) -> Self {
         AtomicTargetOp(AtomicU8::new(Self::to_u8(val)))
     }
 
     fn to_u8(val: Option<TargetOp>) -> u8 {
         match val {
-            None => 0,
-            Some(TargetOp::Sync) => 1,
-            Some(TargetOp::Slew) => 2,
-            Some(TargetOp::Abort) => 3,
+            None => Self::OP_NONE,
+            Some(TargetOp::Sync) => Self::OP_SYNC,
+            Some(TargetOp::Slew) => Self::OP_SLEW,
+            Some(TargetOp::Abort) => Self::OP_ABORT,
         }
     }
 
     fn from_u8(raw: u8) -> Option<TargetOp> {
         match raw {
-            1 => Some(TargetOp::Sync),
-            2 => Some(TargetOp::Slew),
-            3 => Some(TargetOp::Abort),
+            Self::OP_SYNC => Some(TargetOp::Sync),
+            Self::OP_SLEW => Some(TargetOp::Slew),
+            Self::OP_ABORT => Some(TargetOp::Abort),
             _ => None,
         }
     }
@@ -151,6 +156,7 @@ impl AtomicTargetOp {
         self.0.store(Self::to_u8(val), order);
     }
 
+    /// Atomically replaces the stored operation with `new` when it equals `current`.
     pub fn compare_exchange(
         &self,
         current: Option<TargetOp>,

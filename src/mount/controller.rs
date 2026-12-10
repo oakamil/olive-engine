@@ -9,7 +9,7 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
-use std::io::Result as IoResult;
+use std::io::{Error, Result as IoResult};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -22,7 +22,9 @@ use starfield::time::Timescale;
 use crate::engine::calculate_alt_az;
 
 use super::celestron_aux::CelestronAuxMount;
-use super::handle::{ManualSlewGoal, MountCmd, MountHandle, ZeroAction};
+#[cfg(test)]
+use super::handle::MountHandle;
+use super::handle::{ManualSlewGoal, MountCmd, MountShared, ZeroAction};
 use super::ioptron::IoptronMount;
 use super::kinematic::KinematicMount;
 use super::net::{MountCancel, TcpConnector, UdpConnector};
@@ -35,6 +37,16 @@ use super::{
 use calibration::{CalPostAction, CalStep};
 use solve::{MAX_CENTERING_PASSES, TARGET_LOCK_MIN_RECENTER_INTERVAL};
 
+const DEFAULT_POLL_INTERVAL_SLEWING: Duration = Duration::from_millis(200);
+const DEFAULT_POLL_INTERVAL_IDLE: Duration = Duration::from_millis(500);
+const DEFAULT_COARSE_START_GRACE: Duration = Duration::from_millis(400);
+const DEFAULT_FINE_START_GRACE: Duration = Duration::from_millis(400);
+const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const DEFAULT_MIN_SOLVE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_MAX_SOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_MANUAL_DEADMAN_TIMEOUT: Duration = Duration::from_secs(1);
+const MIN_SOLVE_WINDOW_MS: u64 = 1_000;
+const SOLVE_TIMEOUT_MULTIPLIER: u64 = 3;
 const HOMING_START_GRACE: Duration = Duration::from_millis(1_500);
 const HOMING_AT_ZERO_CONFIRM_POLLS: u8 = 2;
 const HOMING_NONZERO_STOP_POLLS: u8 = 8;
@@ -119,16 +131,16 @@ pub(super) struct ControllerTimings {
 impl Default for ControllerTimings {
     fn default() -> Self {
         Self {
-            poll_interval_slewing: Duration::from_millis(200),
-            poll_interval_idle: Duration::from_millis(500),
-            coarse_start_grace: Duration::from_millis(400),
-            fine_start_grace: Duration::from_millis(400),
+            poll_interval_slewing: DEFAULT_POLL_INTERVAL_SLEWING,
+            poll_interval_idle: DEFAULT_POLL_INTERVAL_IDLE,
+            coarse_start_grace: DEFAULT_COARSE_START_GRACE,
+            fine_start_grace: DEFAULT_FINE_START_GRACE,
             homing_start_grace: HOMING_START_GRACE,
             target_lock_cooldown: TARGET_LOCK_MIN_RECENTER_INTERVAL,
-            reconnect_backoff: Duration::from_secs(2),
-            min_solve_timeout: Duration::from_secs(8),
-            max_solve_timeout: Duration::from_secs(20),
-            manual_deadman_timeout: Duration::from_secs(1),
+            reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
+            min_solve_timeout: DEFAULT_MIN_SOLVE_TIMEOUT,
+            max_solve_timeout: DEFAULT_MAX_SOLVE_TIMEOUT,
+            manual_deadman_timeout: DEFAULT_MANUAL_DEADMAN_TIMEOUT,
         }
     }
 }
@@ -179,7 +191,7 @@ pub(super) fn default_driver_factory(
 }
 
 pub(super) struct MountController {
-    handle: Arc<MountHandle>,
+    handle: Arc<MountShared>,
     cmd_rx: Receiver<MountCmd>,
     timescale: Arc<Timescale>,
     factory: DriverFactory,
@@ -195,7 +207,7 @@ pub(super) struct MountController {
     site_synced: bool,
     needs_bg_sync: bool,
     sync_rejected: bool,
-    /// Persistent Class A rotation mapping shifted readback -> true JNow sky when firmware rejects `:CM#`.
+    /// Persistent Class A rotation mapping shifted readback -> true JNow sky when firmware rejects hardware sync.
     sky_offset: Option<Matrix3<f64>>,
     tracking_paused: bool,
     target_lock: TargetLockState,
@@ -209,12 +221,13 @@ pub(super) struct MountController {
 
 impl MountController {
     pub(super) fn new(
-        handle: Arc<MountHandle>,
+        handle: Arc<MountShared>,
         cmd_rx: Receiver<MountCmd>,
         timescale: Arc<Timescale>,
         factory: DriverFactory,
         timings: ControllerTimings,
     ) -> Self {
+        let suspended = handle.is_suspend_desired();
         Self {
             handle,
             cmd_rx,
@@ -238,8 +251,16 @@ impl MountController {
             next_poll_at: Instant::now(),
             next_reconnect_at: None,
             reconnect_failures: 0,
-            suspended: false,
+            suspended,
             last_connect_err: None,
+        }
+    }
+
+    pub(super) fn log_io_error(&self, context: &str, err: &Error) {
+        if self.active_cancel.is_cancelled() {
+            debug!("{}: {}", context, err);
+        } else {
+            warn!("{}: {}", context, err);
         }
     }
 
@@ -313,8 +334,11 @@ impl MountController {
     }
 
     fn compute_solve_timeout(&self) -> Duration {
-        let win_ms = self.handle.expected_solve_window_ms().max(1_000);
-        Duration::from_millis(win_ms.saturating_mul(3)).clamp(
+        let win_ms = self
+            .handle
+            .expected_solve_window_ms()
+            .max(MIN_SOLVE_WINDOW_MS);
+        Duration::from_millis(win_ms.saturating_mul(SOLVE_TIMEOUT_MULTIPLIER)).clamp(
             self.timings.min_solve_timeout,
             self.timings.max_solve_timeout,
         )
@@ -343,20 +367,28 @@ impl MountController {
                 self.handle_abort();
             }
 
-            let wait = self.next_wait_duration();
-            match self.cmd_rx.recv_timeout(wait) {
-                Ok(cmd) => {
-                    if !self.process_command(cmd) {
+            let first_cmd = match self.next_wait_duration() {
+                Some(wait) => match self.cmd_rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        self.disconnect(DisconnectMode::Teardown);
                         return;
                     }
-                    while let Ok(next) = self.cmd_rx.try_recv() {
-                        if !self.process_command(next) {
-                            return;
-                        }
+                },
+                None => match self.cmd_rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => {
+                        self.disconnect(DisconnectMode::Teardown);
+                        return;
                     }
+                },
+            };
+            let mut pending = first_cmd;
+            while let Some(next) = pending.take().or_else(|| self.cmd_rx.try_recv().ok()) {
+                if !self.process_command(next) {
+                    return;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
             }
 
             if self.handle.take_abort_request() {
@@ -368,12 +400,12 @@ impl MountController {
         }
     }
 
-    fn next_wait_duration(&self) -> Duration {
+    fn next_wait_duration(&self) -> Option<Duration> {
         if self.config.is_none() || self.suspended {
-            return Duration::from_secs(60);
+            return None;
         }
         let now = Instant::now();
-        match self.state {
+        let wait = match self.state {
             ControllerState::Disconnected => self
                 .next_reconnect_at
                 .map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
@@ -389,7 +421,8 @@ impl MountController {
             ControllerState::Slewing { .. }
             | ControllerState::Homing { .. }
             | ControllerState::Idle => self.next_poll_at.saturating_duration_since(now),
-        }
+        };
+        Some(wait)
     }
 
     fn process_command(&mut self, cmd: MountCmd) -> bool {
@@ -511,11 +544,16 @@ impl MountController {
             return;
         }
 
+        let had_config = self.config.is_some();
         self.disconnect(DisconnectMode::Teardown);
         self.reconnect_failures = 0;
         self.last_connect_err = None;
         self.config = new_cfg;
-        if self.config.is_some() {
+        if let Some(ref cfg) = self.config {
+            info!(
+                "Mount control configured: {:?} {}:{} (target_lock={}, gem_flip={})",
+                cfg.protocol, cfg.host, cfg.port, cfg.keep_target_centered, cfg.gem_meridian_flip
+            );
             self.handle.clear_connected_model();
             if paused {
                 self.suspended = true;
@@ -531,6 +569,9 @@ impl MountController {
                 self.try_connect();
             }
         } else {
+            if had_config {
+                info!("Mount control disabled");
+            }
             self.handle.reset_telemetry_disabled();
         }
     }
@@ -584,7 +625,7 @@ impl MountController {
         let raw = match poll_res {
             Ok(s) => s,
             Err(e) => {
-                warn!("Mount poll error: {}", e);
+                self.log_io_error("Mount poll error", &e);
                 self.disconnect_on_io_error();
                 return;
             }
@@ -604,7 +645,7 @@ impl MountController {
         }
 
         if let Err(e) = self.sync_site_if_needed(raw.gps_locked) {
-            warn!("Mount site/time sync error: {}", e);
+            self.log_io_error("Mount site/time sync error", &e);
             self.disconnect_on_io_error();
             return;
         }
@@ -818,18 +859,19 @@ impl MountController {
         {
             return;
         }
-        let Some(cfg) = self.config.clone() else {
+        let Some(ref cfg) = self.config else {
             return;
         };
         let (connector, udp_connector) = self.handle.connectors();
         let cancel = self.handle.cancel_token();
-        match (self.factory)(
-            &cfg,
+        let connect_res = (self.factory)(
+            cfg,
             connector.as_ref(),
             udp_connector.as_ref(),
             &self.timescale,
             &cancel,
-        ) {
+        );
+        match connect_res {
             Ok(mut driver) => {
                 if cancel.is_cancelled() {
                     drop(driver);
@@ -918,8 +960,9 @@ impl MountController {
                     }
                     Err(e) => {
                         drop(driver);
-                        warn!("Mount initialization failed: {}", e);
-                        self.schedule_reconnect(format!("Mount connection error: {}", e));
+                        let err_msg = e.to_string();
+                        self.log_connect_error(format!("Mount initialization failed: {}", err_msg));
+                        self.schedule_reconnect(format!("Mount connection error: {}", err_msg));
                     }
                 }
             }
@@ -928,21 +971,23 @@ impl MountController {
                     self.handle_cancelled_connect();
                     return;
                 }
-                let err_msg = e.to_string();
-                if self.last_connect_err.as_deref() != Some(err_msg.as_str()) {
-                    warn!(
-                        "Mount connect to {}:{} failed: {}",
-                        cfg.host, cfg.port, err_msg
-                    );
-                    self.last_connect_err = Some(err_msg);
-                } else {
-                    debug!(
-                        "Mount connect to {}:{} failed: {}",
-                        cfg.host, cfg.port, err_msg
-                    );
-                }
-                self.schedule_reconnect(format!("Connecting to {}:{}...", cfg.host, cfg.port));
+                let Some(ref cfg) = self.config else {
+                    return;
+                };
+                let notice = format!("Connecting to {}:{}...", cfg.host, cfg.port);
+                let log_msg = format!("Mount connect to {}:{} failed: {}", cfg.host, cfg.port, e);
+                self.log_connect_error(log_msg);
+                self.schedule_reconnect(notice);
             }
+        }
+    }
+
+    fn log_connect_error(&mut self, msg: String) {
+        if self.last_connect_err.as_deref() != Some(msg.as_str()) {
+            warn!("{}", msg);
+            self.last_connect_err = Some(msg);
+        } else {
+            debug!("{}", msg);
         }
     }
 
@@ -982,6 +1027,13 @@ impl MountController {
     }
 
     fn disconnect(&mut self, mode: DisconnectMode) {
+        if let Some(driver) = self.driver.as_ref() {
+            info!(
+                "Disconnecting mount {} (mode={:?})",
+                driver.model_name(),
+                mode
+            );
+        }
         let was_slewing = self.is_motor_slewing() || self.handle.is_physically_slewing();
         let needs_track_halt = self
             .driver

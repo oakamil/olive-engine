@@ -3,10 +3,8 @@
 
 //! Wireless motorized telescope mount control and closed-loop astrometric GoTo.
 //!
-//! Runs a single blocking `std::thread` controller (`MountController`) over a
-//! small synchronous `MountDriver` trait. Keeping the mount loop off Tokio
-//! avoids cancelling half-duplex TCP/UDP exchanges mid-flight and keeps aborts
-//! serialized on the same socket.
+//! Supports Class A sky-coordinate mounts (iOptron) and Class B raw two-axis motor
+//! controllers (Sky-Watcher SynScan, Celestron NexStar AUX) behind [`MountHandle`].
 
 mod celestron_aux;
 mod controller;
@@ -36,12 +34,14 @@ pub use net::{
 #[cfg(test)]
 use net::CancelSignal;
 use net::{
-    MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS, MOUNT_IO_TIMEOUT, TCP_DRAIN_BUF_SIZE,
-    close_tcp_cleanly, connect_tcp_stream, invalid_data,
+    MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS, MOUNT_IO_TIMEOUT,
+    TCP_DRAIN_BUF_SIZE, bind_udp_to_addr, close_tcp_cleanly, connect_tcp_stream, invalid_data,
 };
 use sky_model::{GimbalSkyModel, rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 
-const SYNC_READBACK_MAX_ERROR_DEG: f64 = 0.25;
+const IOPTRON_DEFAULT_PORT: u16 = 8899;
+const SKYWATCHER_DEFAULT_PORT: u16 = 11880;
+const CELESTRON_AUX_DEFAULT_PORT: u16 = 2000;
 const J2000_EPOCH: f64 = 2000.0;
 const J2000_JULIAN_DATE: f64 = 2_451_545.0;
 const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
@@ -74,9 +74,9 @@ impl MountProtocol {
     /// Returns the default network port for this mount protocol.
     pub fn default_port(self) -> u16 {
         match self {
-            MountProtocol::Ioptron => 8899,
-            MountProtocol::SkyWatcher => 11880,
-            MountProtocol::CelestronAux => 2000,
+            MountProtocol::Ioptron => IOPTRON_DEFAULT_PORT,
+            MountProtocol::SkyWatcher => SKYWATCHER_DEFAULT_PORT,
+            MountProtocol::CelestronAux => CELESTRON_AUX_DEFAULT_PORT,
         }
     }
 }
@@ -88,14 +88,16 @@ fn default_true() -> bool {
 /// Runtime configuration for motorized mount control.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountConfig {
+    /// Wireless mount protocol dialect.
     pub protocol: MountProtocol,
+    /// Mount IPv4/IPv6 address or hostname.
     pub host: String,
+    /// Mount TCP or UDP port.
     pub port: u16,
-    /// When `true` (default), automatically re-centers the GoTo target if it drifts while tracking.
+    /// Automatically re-centers the GoTo target if it drifts while tracking (`true` by default).
     #[serde(default = "default_true")]
     pub keep_target_centered: bool,
-    /// When `true` (default), enforces counterweight-down pier-side meridian flips on GoTo
-    /// and a `+10°` past-meridian tracking safety halt for Class B German Equatorial mounts.
+    /// Enforces counterweight-down GEM pier-side flips and `+10°` meridian tracking halt (`true` by default).
     #[serde(default = "default_true")]
     pub gem_meridian_flip: bool,
 }
@@ -135,35 +137,49 @@ impl MountConfig {
 /// High-level mount state published in [`crate::engine::EngineStateData`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MountUiState {
+    /// Motorized mount control is not configured.
     #[default]
     Disabled,
+    /// Initial connection and protocol handshake in progress.
     Connecting,
+    /// Connected, stationary, and ready to accept GoTo commands.
     Connected,
+    /// Connected Class B mount awaiting its initial stationary plate solve before GoTo.
     NeedsCalibration,
+    /// Executing the 2-step Class B alignment calibration probe.
     Calibrating,
+    /// Stationary at the mount's mechanical or registered Zero / Home Position.
     AtZero,
+    /// Mount is parked.
     Parked,
+    /// Physical motors are actively slewing (coarse GoTo, homing, manual, or external slew).
     Slewing,
+    /// Waiting for a post-slew plate solve or executing a fine closed-loop centering pass.
     Centering,
+    /// Actively tracking the sky at sidereal rate.
     Tracking,
+    /// Tracking open-loop after closed-loop centering timed out waiting for a plate solve.
     TrackingNoSolve,
+    /// Disconnected or background-suspended; waiting to reconnect.
     Reconnecting,
 }
 
 /// Snapshot of mount telemetry exposed to the UI and engine state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountTelemetry {
+    /// Current high-level mount state.
     pub state: MountUiState,
+    /// Connected mount model identifier reported during handshake.
     pub model: Option<String>,
+    /// Concise user-facing status or error notice.
     pub notice: Option<String>,
-    /// `true` when the mount is ready to accept GoTo commands (always `true` when connected
-    /// for Class A mounts; `true` after the first stationary plate solve for Class B mounts).
+    /// `true` when the mount is ready to accept GoTo commands.
     pub goto_ready: bool,
-    /// `true` when the connected mount supports Go to Zero Position (`:MH#`).
+    /// `true` when the connected mount supports slewing to its stored Zero / Home Position.
     pub can_goto_zero: bool,
-    /// `true` when the connected mount has mechanical home sensors supporting Search Zero (`:MSH#`).
+    /// `true` when the connected mount has home sensors supporting Search Zero / Home Position.
     pub can_search_zero: bool,
-    /// `true` when the connected mount supports manually setting Zero Position (`:SZP#`).
+    /// `true` when the connected mount supports manually setting Zero / Home Position.
     pub can_set_zero: bool,
 }
 
@@ -236,43 +252,45 @@ impl MountRawStatus {
     }
 }
 
+/// Synchronous protocol-agnostic motorized mount driver contract.
 trait MountDriver: Send {
+    /// Human-readable mount model name identified during handshake.
     fn model_name(&self) -> &str;
+    /// Returns `true` when the mount is operating in Alt-Az geometry (`false` for Equatorial).
     fn is_alt_az(&self) -> bool;
-    /// Returns `true` when the mount has a complete alignment/sky model.
-    /// Class A mounts return `true` unconditionally; Class B mounts return `true` once fitted.
+    /// Returns `true` when the mount has a complete sky model (`true` for Class A; post-fit for Class B).
     fn is_calibrated(&self) -> bool {
         true
     }
-    /// Returns `true` when the mount can accept a GoTo command.
-    /// Class A mounts return `true` unconditionally; Class B mounts return `true` once at least
-    /// one stationary plate solve has been recorded (auto-calibrating on the first GoTo).
+    /// Returns `true` when the mount can accept a GoTo (`true` for Class A; after `>= 1` solve for Class B).
     fn is_goto_ready(&self) -> bool {
         true
     }
-    /// Returns `true` for Class B mounts whose tracking is host-driven (halted on disconnect;
-    /// syncs without hardware tracking active).
+    /// Returns `true` for Class B mounts whose sidereal tracking rates are driven by the host.
     fn requires_host_tracking(&self) -> bool {
         false
     }
-    /// Returns `true` if the mount supports Go to Zero Position (`:MH#`).
+    /// Returns `true` if the mount supports slewing to its stored Zero / Home Position.
     fn can_goto_zero(&self) -> bool {
         false
     }
-    /// Returns `true` if the mount has home sensors supporting Search Zero Position (`:MSH#`).
+    /// Returns `true` if the mount has home sensors supporting Search Zero / Home Position.
     fn can_search_zero(&self) -> bool {
         false
     }
-    /// Returns `true` if the mount supports manually setting Zero Position (`:SZP#`).
+    /// Returns `true` if the mount supports manually setting Zero / Home Position.
     fn can_set_zero(&self) -> bool {
         false
     }
+    /// Registers the current orientation as Zero Position (`Ok(false)` if unsupported/refused).
     fn set_zero_position(&mut self) -> IoResult<bool> {
         Ok(false)
     }
+    /// Starts slewing to stored Zero Position (`Ok(false)` if unsupported/refused).
     fn goto_zero_position(&mut self) -> IoResult<bool> {
         Ok(false)
     }
+    /// Starts a mechanical home-sensor search for Zero Position (`Ok(false)` if unsupported/refused).
     fn search_zero_position(&mut self) -> IoResult<bool> {
         Ok(false)
     }
@@ -286,22 +304,28 @@ trait MountDriver: Send {
     }
     /// Restores a previously calibrated Class B sky model pending 1-solve verification.
     fn restore_sky_model(&mut self, _saved: GimbalSkyModel) {}
+    /// Polls current motion flags and JNow pointing coordinates (refreshing Class B tracking rates).
     fn poll(&mut self) -> IoResult<MountRawStatus>;
+    /// Commands a slew to `(ra_deg, dec_deg)` JNow (`centering` preserves current pier side; `Ok(false)` if refused).
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool>;
-    /// Syncs the mount to `(ra_deg, dec_deg)` JNow (trusting Class A accept acks on wire and
-    /// updating/resetting Class B calibration). Returns `Ok(Err(SyncRejection))` if sync is rejected.
+    /// Syncs pointing alignment to `(ra_deg, dec_deg)` JNow, returning `Ok(Err(SyncRejection))` if rejected.
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>>;
+    /// Enables sidereal tracking.
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome>;
+    /// Stops sidereal tracking (`Ok(false)` if refused by firmware).
     fn stop_tracking(&mut self) -> IoResult<bool>;
+    /// Bounded, non-cancellable emergency halt of all active mount motion.
     fn abort(&mut self) -> IoResult<()>;
+    /// Unparks the mount (`Ok(false)` if refused by firmware).
     fn unpark(&mut self) -> IoResult<bool>;
+    /// Seeds observer latitude/longitude (degrees, East positive) and UTC Unix timestamp (ms).
     fn sync_site_time(&mut self, lat_deg: f64, lon_deg: f64, utc_ms: i64) -> IoResult<()>;
     /// Relative axis slew in radians for Class B mini-calibration.
     fn jog_axes_rad(&mut self, _d_ax1: f64, _d_ax2: f64) -> IoResult<bool> {
         Ok(false)
     }
     /// Commands continuous directional manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
-    /// or stops when `(0, 0, _)` or `speed == 0`. Works even before plate solving or calibration.
+    /// or stops when `(0, 0, _)` or `speed == 0`.
     fn manual_slew(&mut self, _axis1_dir: i8, _axis2_dir: i8, _speed: u8) -> IoResult<()> {
         Ok(())
     }
@@ -317,9 +341,7 @@ fn angular_separation_deg(ra1_deg: f64, dec1_deg: f64, ra2_deg: f64, dec2_deg: f
         .to_degrees()
 }
 
-/// Transports `pt` by the shortest 3D celestial rotation mapping `from -> to`
-/// (`R(u_from -> u_to) * u_pt`). Used for Class A syncless GoTo offsets and
-/// preserving off-center `target_pixel` optical-center geometry during slews.
+/// Transports `pt` by the shortest 3D rotation mapping `from` onto `to` (`R(u_from -> u_to) * u_pt`).
 pub(crate) fn transport_sky_coord(
     from_ra_deg: f64,
     from_dec_deg: f64,

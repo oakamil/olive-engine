@@ -12,17 +12,45 @@ use std::str::from_utf8;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Timelike};
-use log::{info, trace};
+use log::{debug, info, trace};
 
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
-    MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome, SyncRejection, TcpConnector,
-    angular_separation_deg, cancelled_err, close_tcp_cleanly, connect_tcp_stream, invalid_data,
+    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
+    MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome,
+    SyncRejection, TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly,
+    connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
+const MOUNT_INFO_LEN: usize = 4;
+const HASH_TERM: u8 = b'#';
+const ACK_OK: u8 = b'1';
+const ACK_REJECT: u8 = b'0';
+const INITIAL_HASH_BUF_CAP: usize = 32;
 const MAX_HASH_REPLY_LEN: usize = 64;
+
+const GLS_V25_LEN: usize = 19;
+const GLS_V25_GPS_IDX: usize = 13;
+const GLS_V25_SYS_IDX: usize = 14;
+const GLS_V310_LEN: usize = 23;
+const GLS_V310_GPS_IDX: usize = 17;
+const GLS_V310_SYS_IDX: usize = 18;
 const GPS_LOCKED_BYTE: u8 = b'2';
+
+const SYS_STOPPED: u8 = b'0';
+const SYS_TRACKING_NO_PEC: u8 = b'1';
+const SYS_SLEWING: u8 = b'2';
+const SYS_GUIDING: u8 = b'3';
+const SYS_MERIDIAN_FLIPPING: u8 = b'4';
+const SYS_TRACKING_PEC: u8 = b'5';
+const SYS_PARKED: u8 = b'6';
+const SYS_AT_ZERO: u8 = b'7';
+
+const GEC_V25_LEN: usize = 17;
+const GEP_V310_LEN: usize = 20;
+const EQ_DEC_LEN: usize = 9;
+const GEP_V310_RA_END: usize = 18;
+
 const CENTI_ARCSEC_PER_DEG: f64 = 360_000.0;
 const RA_MS_PER_DEG: f64 = 240_000.0;
 const MS_PER_DAY: u64 = 86_400_000;
@@ -54,7 +82,7 @@ pub(super) struct IoptronMount {
     model_name: String,
     is_alt_az: bool,
     zero_support: ZeroSupport,
-    manual_axes: (i8, i8),
+    manual_axes: [i8; 2],
     last_manual_speed: Option<u8>,
 }
 
@@ -78,13 +106,12 @@ impl IoptronMount {
 
     fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
         let init_res = (|| -> IoResult<(IoptronDialect, String)> {
-            stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
             if cancel.is_cancelled() {
                 return Err(cancelled_err());
             }
             send_raw(&mut stream, b":MountInfo#")?;
-            let mut info_buf = [0u8; 4];
+            let mut info_buf = [0u8; MOUNT_INFO_LEN];
             read_exact_cancellable(&mut stream, &mut info_buf, MOUNT_IO_TIMEOUT, &cancel)?;
             if !info_buf.iter().all(u8::is_ascii_digit) {
                 return Err(invalid_data("Non-numeric :MountInfo# reply"));
@@ -124,48 +151,23 @@ impl IoptronMount {
             model_name,
             is_alt_az,
             zero_support,
-            manual_axes: (0, 0),
+            manual_axes: [0, 0],
             last_manual_speed: None,
         })
     }
 
     fn send_action(&mut self, cmd: &str) -> IoResult<bool> {
-        let cancel = self.cancel.clone();
-        self.send_action_with(cmd, MOUNT_IO_TIMEOUT, &cancel)
-    }
-
-    fn send_action_with(
-        &mut self,
-        cmd: &str,
-        timeout: Duration,
-        cancel: &MountCancel,
-    ) -> IoResult<bool> {
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
-        trace!("iOptron TX: {}", cmd);
-        send_raw(&mut self.stream, cmd.as_bytes())?;
-        let mut reply = [0u8; 1];
-        read_exact_cancellable(&mut self.stream, &mut reply, timeout, cancel)?;
-        trace!("iOptron RX: {:?}", reply[0] as char);
-        match reply[0] {
-            b'1' => Ok(true),
-            b'0' => Ok(false),
-            other => Err(invalid_data(format!(
-                "Unexpected 1-byte iOptron reply 0x{:02x} to {}",
-                other, cmd
-            ))),
-        }
+        send_action_on(&mut self.stream, cmd, MOUNT_IO_TIMEOUT, &self.cancel)
     }
 
     fn require_action(&mut self, cmd: &str) -> IoResult<()> {
         if self.send_action(cmd)? {
             Ok(())
         } else {
-            Err(Error::new(
-                ErrorKind::Other,
-                format!("iOptron mount rejected command {}", cmd),
-            ))
+            Err(Error::other(format!(
+                "iOptron mount rejected command {}",
+                cmd
+            )))
         }
     }
 
@@ -199,14 +201,17 @@ impl IoptronMount {
     }
 
     fn stop_manual_axes(&mut self) -> IoResult<()> {
-        let cancel = self.cancel.clone();
-        self.stop_manual_axes_with(MOUNT_IO_TIMEOUT, &cancel)
+        if self.manual_axes != [0, 0] {
+            let _ = send_action_on(&mut self.stream, ":q#", MOUNT_IO_TIMEOUT, &self.cancel)?;
+            self.manual_axes = [0, 0];
+        }
+        Ok(())
     }
 
     fn stop_manual_axes_with(&mut self, timeout: Duration, cancel: &MountCancel) -> IoResult<()> {
-        if self.manual_axes != (0, 0) {
-            let _ = self.send_action_with(":q#", timeout, cancel)?;
-            self.manual_axes = (0, 0);
+        if self.manual_axes != [0, 0] {
+            let _ = send_action_on(&mut self.stream, ":q#", timeout, cancel)?;
+            self.manual_axes = [0, 0];
         }
         Ok(())
     }
@@ -216,38 +221,26 @@ impl IoptronMount {
         axis_idx: usize,
         target: i8,
         stop_cmd: &str,
-        pos_cmd: &[u8],
-        neg_cmd: &[u8],
+        pos_cmd: &str,
+        neg_cmd: &str,
     ) -> IoResult<()> {
-        let cur = if axis_idx == 0 {
-            self.manual_axes.0
-        } else {
-            self.manual_axes.1
-        };
+        let cur = self.manual_axes[axis_idx];
         if cur == target {
             return Ok(());
         }
         if cur != 0 {
             let _ = self.send_action(stop_cmd)?;
-            if axis_idx == 0 {
-                self.manual_axes.0 = 0;
-            } else {
-                self.manual_axes.1 = 0;
-            }
+            self.manual_axes[axis_idx] = 0;
         }
         // Directional arrow commands (:me/mw/mn/ms#) produce no reply on V2.5/V3.10.
         if target > 0 {
-            trace!("iOptron TX: {}", from_utf8(pos_cmd).unwrap_or("?"));
-            send_raw(&mut self.stream, pos_cmd)?;
+            trace!("iOptron TX: {}", pos_cmd);
+            send_raw(&mut self.stream, pos_cmd.as_bytes())?;
         } else if target < 0 {
-            trace!("iOptron TX: {}", from_utf8(neg_cmd).unwrap_or("?"));
-            send_raw(&mut self.stream, neg_cmd)?;
+            trace!("iOptron TX: {}", neg_cmd);
+            send_raw(&mut self.stream, neg_cmd.as_bytes())?;
         }
-        if axis_idx == 0 {
-            self.manual_axes.0 = target;
-        } else {
-            self.manual_axes.1 = target;
-        }
+        self.manual_axes[axis_idx] = target;
         Ok(())
     }
 }
@@ -310,10 +303,13 @@ impl MountDriver for IoptronMount {
         let (ra_jnow_deg, dec_jnow_deg) = self.read_equatorial_jnow()?;
 
         Ok(MountRawStatus {
-            is_slewing: matches!(sys_status, b'2' | b'4'),
-            is_tracking: matches!(sys_status, b'1' | b'3' | b'5'),
-            is_parked: sys_status == b'6',
-            at_zero: sys_status == b'7',
+            is_slewing: matches!(sys_status, SYS_SLEWING | SYS_MERIDIAN_FLIPPING),
+            is_tracking: matches!(
+                sys_status,
+                SYS_TRACKING_NO_PEC | SYS_GUIDING | SYS_TRACKING_PEC
+            ),
+            is_parked: sys_status == SYS_PARKED,
+            at_zero: sys_status == SYS_AT_ZERO,
             gps_locked,
             ra_jnow_deg,
             dec_jnow_deg,
@@ -367,12 +363,17 @@ impl MountDriver for IoptronMount {
             .set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
         let no_cancel = MountCancel::never();
         let res = (|| -> IoResult<()> {
-            let _ = self.send_action_with(":Q#", MOUNT_IO_ATTEMPT_TIMEOUT, &no_cancel)?;
+            let _ = send_action_on(
+                &mut self.stream,
+                ":Q#",
+                MOUNT_IO_ATTEMPT_TIMEOUT,
+                &no_cancel,
+            )?;
             self.stop_manual_axes_with(MOUNT_IO_ATTEMPT_TIMEOUT, &no_cancel)
         })();
         let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
         let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
-        self.manual_axes = (0, 0);
+        self.manual_axes = [0, 0];
         res
     }
 
@@ -392,8 +393,8 @@ impl MountDriver for IoptronMount {
             self.last_manual_speed = Some(spd);
         }
 
-        self.set_manual_axis(0, a1, ":qR#", b":me#", b":mw#")?;
-        self.set_manual_axis(1, a2, ":qD#", b":mn#", b":ms#")
+        self.set_manual_axis(0, a1, ":qR#", ":me#", ":mw#")?;
+        self.set_manual_axis(1, a2, ":qD#", ":mn#", ":ms#")
     }
 
     fn unpark(&mut self) -> IoResult<bool> {
@@ -431,6 +432,71 @@ fn send_raw(stream: &mut TcpStream, bytes: &[u8]) -> IoResult<()> {
     stream.flush()
 }
 
+fn send_action_on(
+    stream: &mut TcpStream,
+    cmd: &str,
+    timeout: Duration,
+    cancel: &MountCancel,
+) -> IoResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
+    trace!("iOptron TX: {}", cmd);
+    send_raw(stream, cmd.as_bytes())?;
+    let mut reply = [0u8; 1];
+    read_exact_cancellable(stream, &mut reply, timeout, cancel)?;
+    trace!("iOptron RX: {:?}", reply[0] as char);
+    match reply[0] {
+        ACK_OK => Ok(true),
+        ACK_REJECT => {
+            debug!("iOptron mount rejected command {} ('0')", cmd);
+            Ok(false)
+        }
+        other => Err(invalid_data(format!(
+            "Unexpected 1-byte iOptron reply 0x{:02x} to {}",
+            other, cmd
+        ))),
+    }
+}
+
+fn poll_read_cancellable(
+    stream: &mut TcpStream,
+    dst: &mut [u8],
+    deadline: Instant,
+    shrunk_timeout: &mut bool,
+    cancel: &MountCancel,
+    timeout_msg: &'static str,
+) -> IoResult<usize> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, timeout_msg));
+        }
+        if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
+            stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
+            *shrunk_timeout = true;
+        }
+        match stream.read(dst) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "iOptron peer closed connection",
+                ));
+            }
+            Ok(n) => return Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_exact_cancellable(
     stream: &mut TcpStream,
     buf: &mut [u8],
@@ -440,39 +506,23 @@ fn read_exact_cancellable(
     let deadline = Instant::now() + total_timeout;
     let mut read_so_far = 0usize;
     let mut shrunk_timeout = false;
-    let res = (|| -> IoResult<()> {
-        while read_so_far < buf.len() {
-            if cancel.is_cancelled() {
-                return Err(cancelled_err());
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(Error::new(
-                    ErrorKind::TimedOut,
-                    "iOptron fixed-length reply timed out",
-                ));
-            }
-            if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
-                stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
-                shrunk_timeout = true;
-            }
-            match stream.read(&mut buf[read_so_far..]) {
-                Ok(0) => {
-                    return Err(Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "iOptron peer closed connection",
-                    ));
-                }
-                Ok(n) => read_so_far += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) => return Err(e),
+    let mut res = Ok(());
+    while read_so_far < buf.len() {
+        match poll_read_cancellable(
+            stream,
+            &mut buf[read_so_far..],
+            deadline,
+            &mut shrunk_timeout,
+            cancel,
+            "iOptron fixed-length reply timed out",
+        ) {
+            Ok(n) => read_so_far += n,
+            Err(e) => {
+                res = Err(e);
+                break;
             }
         }
-        Ok(())
-    })();
+    }
     if shrunk_timeout {
         let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
     }
@@ -485,49 +535,28 @@ fn read_until_hash_cancellable(
     cancel: &MountCancel,
 ) -> IoResult<Vec<u8>> {
     let deadline = Instant::now() + total_timeout;
-    let mut buf = Vec::with_capacity(32);
+    let mut buf = Vec::with_capacity(INITIAL_HASH_BUF_CAP);
     let mut byte = [0u8; 1];
     let mut shrunk_timeout = false;
-    let res = (|| -> IoResult<Vec<u8>> {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(cancelled_err());
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(Error::new(
-                    ErrorKind::TimedOut,
-                    "iOptron '#' reply timed out",
-                ));
-            }
-            if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
-                stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
-                shrunk_timeout = true;
-            }
-            match stream.read(&mut byte) {
-                Ok(0) => {
-                    return Err(Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "iOptron peer closed connection",
-                    ));
-                }
-                Ok(_) => {
-                    if byte[0] == b'#' {
-                        return Ok(buf);
-                    }
-                    if buf.len() >= MAX_HASH_REPLY_LEN {
-                        return Err(invalid_data("iOptron '#' reply exceeded maximum length"));
-                    }
-                    buf.push(byte[0]);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+    let res = loop {
+        if let Err(e) = poll_read_cancellable(
+            stream,
+            &mut byte,
+            deadline,
+            &mut shrunk_timeout,
+            cancel,
+            "iOptron '#' reply timed out",
+        ) {
+            break Err(e);
         }
-    })();
+        if byte[0] == HASH_TERM {
+            break Ok(buf);
+        }
+        if buf.len() >= MAX_HASH_REPLY_LEN {
+            break Err(invalid_data("iOptron '#' reply exceeded maximum length"));
+        }
+        buf.push(byte[0]);
+    };
     if shrunk_timeout {
         let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
     }
@@ -589,25 +618,25 @@ fn identify_model(code: &str) -> (String, bool, ZeroSupport) {
 
 fn parse_gls(payload: &[u8]) -> IoResult<(IoptronDialect, bool, u8)> {
     match payload.len() {
-        19 => {
-            let (gps, sys) = (payload[13], payload[14]);
+        GLS_V25_LEN => {
+            let (gps, sys) = (payload[GLS_V25_GPS_IDX], payload[GLS_V25_SYS_IDX]);
             validate_sys_status(sys)?;
             Ok((IoptronDialect::V25, gps == GPS_LOCKED_BYTE, sys))
         }
-        23 => {
-            let (gps, sys) = (payload[17], payload[18]);
+        GLS_V310_LEN => {
+            let (gps, sys) = (payload[GLS_V310_GPS_IDX], payload[GLS_V310_SYS_IDX]);
             validate_sys_status(sys)?;
             Ok((IoptronDialect::V310, gps == GPS_LOCKED_BYTE, sys))
         }
         len => Err(invalid_data(format!(
-            "Unexpected :GLS# payload length {} (expected 19 or 23)",
-            len
+            "Unexpected :GLS# payload length {} (expected {} or {})",
+            len, GLS_V25_LEN, GLS_V310_LEN
         ))),
     }
 }
 
 fn validate_sys_status(sys: u8) -> IoResult<()> {
-    if (b'0'..=b'7').contains(&sys) {
+    if (SYS_STOPPED..=SYS_AT_ZERO).contains(&sys) {
         Ok(())
     } else {
         Err(invalid_data(format!(
@@ -623,27 +652,29 @@ fn parse_dec_centi_arcsec(bytes: &[u8]) -> IoResult<f64> {
 }
 
 fn parse_gec_v25(payload: &[u8]) -> IoResult<(f64, f64)> {
-    if payload.len() != 17 {
+    if payload.len() != GEC_V25_LEN {
         return Err(invalid_data(format!(
-            "Expected 17-byte :GEC# payload, got {}",
+            "Expected {}-byte :GEC# payload, got {}",
+            GEC_V25_LEN,
             payload.len()
         )));
     }
-    let dec_deg = parse_dec_centi_arcsec(&payload[0..9])?;
-    let ra_ms = parse_unsigned_ascii_u64(&payload[9..17])?;
+    let dec_deg = parse_dec_centi_arcsec(&payload[..EQ_DEC_LEN])?;
+    let ra_ms = parse_unsigned_ascii_u64(&payload[EQ_DEC_LEN..GEC_V25_LEN])?;
     let ra_deg = (ra_ms as f64 / RA_MS_PER_DEG).rem_euclid(360.0);
     Ok((ra_deg, dec_deg))
 }
 
 fn parse_gep_v310(payload: &[u8]) -> IoResult<(f64, f64)> {
-    if payload.len() != 20 {
+    if payload.len() != GEP_V310_LEN {
         return Err(invalid_data(format!(
-            "Expected 20-byte :GEP# payload, got {}",
+            "Expected {}-byte :GEP# payload, got {}",
+            GEP_V310_LEN,
             payload.len()
         )));
     }
-    let dec_deg = parse_dec_centi_arcsec(&payload[0..9])?;
-    let ra_centi = parse_unsigned_ascii_u64(&payload[9..18])?;
+    let dec_deg = parse_dec_centi_arcsec(&payload[..EQ_DEC_LEN])?;
+    let ra_centi = parse_unsigned_ascii_u64(&payload[EQ_DEC_LEN..GEP_V310_RA_END])?;
     let ra_deg = (ra_centi as f64 / CENTI_ARCSEC_PER_DEG).rem_euclid(360.0);
     Ok((ra_deg, dec_deg))
 }

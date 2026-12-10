@@ -15,6 +15,8 @@ use olive_engine::engine::{Engine, EngineConfig};
 use olive_engine::mount::{MOUNT_SHUTDOWN_GRACE, MountConfig, MountProtocol};
 use olive_engine::uvc_camera::Camera as UvcCamera;
 
+const EXIT_INVALID_ARGS: i32 = 2;
+
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -207,7 +209,7 @@ async fn main() {
             }
             Err(err) => {
                 error!("Invalid --mount-host: {}", err);
-                exit(2);
+                exit(EXIT_INVALID_ARGS);
             }
         }
     }
@@ -219,7 +221,9 @@ async fn main() {
         .await
         .expect("Failed to listen for Ctrl-C");
     info!("Received Ctrl-C, shutting down...");
-    // Wait boundedly for MountController to send abort/halt commands and close its socket before exit.
-    let _ = spawn_blocking(move || mount_handle.shutdown_and_wait(MOUNT_SHUTDOWN_GRACE)).await;
+    if args.mount_host.is_some() {
+        // Wait boundedly for MountController to send abort/halt commands and close its socket before exit.
+        let _ = spawn_blocking(move || mount_handle.shutdown_and_wait(MOUNT_SHUTDOWN_GRACE)).await;
+    }
     exit(0);
 }

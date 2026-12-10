@@ -5,7 +5,7 @@ use std::io::{Error, ErrorKind, Read, Result as IoResult};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{JoinHandle, sleep, spawn};
+use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
@@ -54,6 +54,7 @@ struct MockMountState {
     manual_slew_calls: Vec<(i8, i8, u8)>,
     block_poll_until_cancel: bool,
     in_blocked_poll: bool,
+    driver_dropped: bool,
 }
 
 impl MockMountState {
@@ -94,6 +95,7 @@ impl MockMountState {
             manual_slew_calls: Vec::new(),
             block_poll_until_cancel: false,
             in_blocked_poll: false,
+            driver_dropped: false,
         }))
     }
 }
@@ -101,6 +103,14 @@ impl MockMountState {
 struct MockMountDriver {
     shared: Arc<Mutex<MockMountState>>,
     cancel: MountCancel,
+}
+
+impl Drop for MockMountDriver {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.driver_dropped = true;
+        }
+    }
 }
 
 impl MockMountDriver {
@@ -184,9 +194,8 @@ impl MountDriver for MockMountDriver {
         }
         let mut st = self.shared.lock().unwrap();
         st.poll_calls += 1;
-        if st.slew_polls_remaining > 0 {
+        if st.status.is_slewing && st.slew_polls_remaining > 0 {
             st.slew_polls_remaining -= 1;
-            st.status.is_slewing = true;
         } else {
             if st.status.is_slewing && !st.status.is_tracking && st.homing_finishes_at_zero {
                 st.status.at_zero = true;
@@ -288,7 +297,6 @@ impl MountDriver for MockMountDriver {
 
 struct TestMount {
     handle: Arc<MountHandle>,
-    join: Option<JoinHandle<()>>,
 }
 
 impl TestMount {
@@ -334,10 +342,7 @@ impl TestMount {
 
 impl Drop for TestMount {
     fn drop(&mut self) {
-        self.handle.shutdown();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        assert!(self.handle.shutdown_and_wait(WAIT_TIMEOUT));
     }
 }
 
@@ -368,13 +373,10 @@ fn start_mock_controller(
             cancel: cancel.clone(),
         }))
     });
-    let (handle, join) = MountHandle::start_internal(ts, None, factory, timings);
+    let handle = MountHandle::start_internal(ts, None, factory, timings);
     handle.configure(Some(MountConfig::ioptron("127.0.0.1", 8899)));
     wait_for(|| handle.telemetry().model.is_some());
-    TestMount {
-        handle,
-        join: Some(join),
-    }
+    TestMount { handle }
 }
 
 fn wait_until(cond: impl Fn() -> bool, timeout: Duration) {
@@ -567,11 +569,8 @@ fn test_configure_then_immediate_goto_and_goto_then_immediate_abort() {
             cancel: cancel.clone(),
         }))
     });
-    let (handle, join) = MountHandle::start_internal(ts, None, factory, fast_timings());
-    let tm = TestMount {
-        handle,
-        join: Some(join),
-    };
+    let handle = MountHandle::start_internal(ts, None, factory, fast_timings());
+    let tm = TestMount { handle };
 
     // configure(Some) immediately followed by goto() must NOT drop the GoTo.
     mock.lock().unwrap().slew_polls_remaining = 2;
@@ -642,7 +641,11 @@ fn test_goto_while_slewing_goto_rejected_and_hc_cancels_centering() {
     }
     handle.goto(60.0, 30.0);
     tm.wait_state(MountUiState::Centering);
-    mock.lock().unwrap().slew_polls_remaining = 10;
+    {
+        let mut st = mock.lock().unwrap();
+        st.status.is_slewing = true;
+        st.slew_polls_remaining = 10;
+    }
     wait_for(|| !handle.is_goto_active() && tm.state() == MountUiState::Slewing);
 
     let aborts_before = mock.lock().unwrap().abort_calls;
@@ -689,21 +692,6 @@ fn test_solves_do_not_flood_tcp_polling() {
     assert_eq!(mock.lock().unwrap().poll_calls, polls_after_connect);
 
     tm.stop();
-}
-
-#[test]
-fn test_disabled_push_to_passthrough() {
-    let ts = Arc::new(Timescale::default());
-    let handle = MountHandle::start(ts, None);
-    assert!(!handle.is_enabled());
-    assert!(!handle.is_goto_active());
-    assert!(!handle.is_physically_slewing());
-    assert_eq!(handle.telemetry().state, MountUiState::Disabled);
-    assert!(!handle.telemetry().goto_ready);
-    assert_eq!(handle.frame_fence(SystemTime::now(), 1_000_000), (false, 0));
-    handle.goto(10.0, 20.0);
-    assert!(!handle.is_goto_active());
-    handle.shutdown();
 }
 
 struct SimRawState {
@@ -842,11 +830,8 @@ fn start_sim_class_b(
             cfg.gem_meridian_flip,
         )))
     });
-    let (handle, join) = MountHandle::start_internal(ts.clone(), None, factory, fast_timings());
-    let tm = TestMount {
-        handle,
-        join: Some(join),
-    };
+    let handle = MountHandle::start_internal(ts.clone(), None, factory, fast_timings());
+    let tm = TestMount { handle };
     if let Some((lat, lon)) = site {
         tm.handle.set_site_location(Some(lat), Some(lon));
     }
@@ -1565,11 +1550,8 @@ fn test_reconnect_exponential_backoff_and_reset() {
     let mut timings = fast_timings();
     timings.reconnect_backoff = Duration::from_millis(40);
     let ts = Arc::new(Timescale::default());
-    let (handle, join) = MountHandle::start_internal(ts, None, factory, timings);
-    let tm = TestMount {
-        handle,
-        join: Some(join),
-    };
+    let handle = MountHandle::start_internal(ts, None, factory, timings);
+    let tm = TestMount { handle };
 
     tm.handle
         .configure(Some(MountConfig::celestron_aux("127.0.0.1", 2000)));
@@ -2024,11 +2006,8 @@ fn test_disconnect_and_endpoint_switch_cancel_poll_and_abort_slew() {
         }))
     });
 
-    let (handle, join) = MountHandle::start_internal(ts, None, factory, fast_timings());
-    let tm = TestMount {
-        handle,
-        join: Some(join),
-    };
+    let handle = MountHandle::start_internal(ts, None, factory, fast_timings());
+    let tm = TestMount { handle };
     let handle = &tm.handle;
 
     // 1) Disconnect (`configure(None)`) while `poll()` is blocked mid-slew must cancel `poll()`,
@@ -2254,4 +2233,58 @@ fn test_reconnect_mid_centering_rearms_target_lock_and_disarms_when_far_or_clear
     assert_eq!(sim.lock().unwrap().goto_count, gotos_after_drop);
 
     tm.stop();
+}
+
+#[test]
+fn test_dormant_handle_spawns_no_worker_and_drop_tears_down_active_worker() {
+    let ts = Arc::new(Timescale::default());
+    let dormant = MountHandle::start(ts.clone(), None);
+    assert!(!dormant.is_worker_spawned());
+    assert!(!dormant.is_enabled());
+
+    // Push-To / unconfigured lifecycle calls must remain 100% dormant (zero background threads).
+    assert!(!dormant.is_goto_active());
+    assert!(!dormant.is_physically_slewing());
+    assert_eq!(dormant.telemetry().state, MountUiState::Disabled);
+    assert!(!dormant.telemetry().goto_ready);
+    dormant.goto(10.0, 20.0);
+    assert!(!dormant.is_goto_active());
+    dormant.configure(None);
+    dormant.clear_target();
+    dormant.abort_if_active();
+    assert_eq!(dormant.frame_fence(SystemTime::now(), 100_000), (false, 0));
+    dormant.on_solved(120.0, 30.0, 0);
+    let ep = dormant.begin_suspend();
+    assert_eq!(ep, 0);
+    assert!(dormant.wait_until_suspended(ep, WAIT_TIMEOUT));
+    dormant.resume_connection();
+    assert!(!dormant.is_worker_spawned());
+    assert!(dormant.shutdown_and_wait(WAIT_TIMEOUT));
+    assert!(!dormant.is_worker_spawned());
+
+    // Once configured, dropping the last Arc<MountHandle> without calling shutdown() must
+    // automatically cancel/abort active motion and exit the worker thread.
+    let mock = MockMountState::idle_tracking(true, 45.0, 20.0);
+    let mock_factory = mock.clone();
+    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
+        Ok(Box::new(MockMountDriver {
+            shared: mock_factory.clone(),
+            cancel: cancel.clone(),
+        }))
+    });
+    let active = MountHandle::start_internal(ts, None, factory, fast_timings());
+    assert!(!active.is_worker_spawned());
+    active.configure(Some(MountConfig::ioptron("127.0.0.1", 8899)));
+    assert!(active.is_worker_spawned());
+    wait_for(|| active.telemetry().state == MountUiState::Tracking);
+
+    mock.lock().unwrap().slew_polls_remaining = 50;
+    active.goto(90.0, 25.0);
+    wait_for(|| active.telemetry().state == MountUiState::Slewing);
+    mock.lock().unwrap().block_poll_until_cancel = true;
+    wait_for(|| mock.lock().unwrap().in_blocked_poll);
+
+    drop(active);
+    wait_for(|| mock.lock().unwrap().driver_dropped);
+    assert_eq!(mock.lock().unwrap().abort_calls, 1);
 }

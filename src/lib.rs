@@ -9,6 +9,7 @@
 //! - Lost-in-space plate solving (`tetra3`, `olive-solve`).
 //! - IMU sensor fusion (BNO085, BMI160).
 //! - Telescope server protocols: Meade LX200 (TCP 4030) and ASCOM Alpaca (HTTP 11111 / UDP 32227).
+//! - Optional wireless motorized mount control and closed-loop astrometric GoTo (`mount`).
 //! - Web management UI and diagnostic MJPEG stream (HTTP 8080).
 
 use std::sync::Arc;

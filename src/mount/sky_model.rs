@@ -30,6 +30,7 @@ const TRACKING_RATE_INV_DT_SECS: f64 = 1000.0 / TRACKING_RATE_DT_MS as f64;
 const COARSE_THETA2_STEPS: usize = 72;
 const GOLDEN_ITERS: usize = 28;
 const GOLDEN_RATIO_INV: f64 = 0.618_033_988_749_894_9;
+const DEG_PER_SIDEREAL_HOUR: f64 = 15.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -50,19 +51,17 @@ struct FitSolution {
 }
 
 fn is_better_fit(cand: &FitSolution, prev: Option<&FitSolution>) -> bool {
-    match prev {
-        None => true,
-        Some(p) => {
-            if (cand.rms_rad - p.rms_rad).abs() <= 1e-6 {
-                if cand.s0_unflipped != p.s0_unflipped {
-                    cand.s0_unflipped
-                } else {
-                    cand.mean_abs_elev < p.mean_abs_elev
-                }
-            } else {
-                cand.rms_rad < p.rms_rad
-            }
+    let Some(p) = prev else {
+        return true;
+    };
+    if (cand.rms_rad - p.rms_rad).abs() <= 1e-6 {
+        if cand.s0_unflipped != p.s0_unflipped {
+            cand.s0_unflipped
+        } else {
+            cand.mean_abs_elev < p.mean_abs_elev
         }
+    } else {
+        cand.rms_rad < p.rms_rad
     }
 }
 
@@ -159,15 +158,18 @@ pub(super) fn rotation_between_unit_vecs(from: Vector3<f64>, to: Vector3<f64>) -
     Matrix3::identity() + k_mat * angle.sin() + k_mat * k_mat * (1.0 - angle.cos())
 }
 
+fn gast_deg(time: DateTime<Utc>, ts: &Timescale) -> f64 {
+    ts.from_datetime(time).gast() * DEG_PER_SIDEREAL_HOUR
+}
+
 fn jnow_to_earth_vec(
     ra_jnow_deg: f64,
     dec_jnow_deg: f64,
     time: DateTime<Utc>,
     ts: &Timescale,
 ) -> Vector3<f64> {
-    let gast_deg = ts.from_datetime(time).gast() * 15.0;
     sph_to_unit_vec(
-        (ra_jnow_deg - gast_deg).to_radians(),
+        (ra_jnow_deg - gast_deg(time, ts)).to_radians(),
         dec_jnow_deg.to_radians(),
     )
 }
@@ -177,9 +179,8 @@ pub(super) fn earth_vec_to_jnow(
     time: DateTime<Utc>,
     ts: &Timescale,
 ) -> (f64, f64) {
-    let gast_deg = ts.from_datetime(time).gast() * 15.0;
     let (lon_deg, dec_deg) = unit_vec_to_sph_deg(u);
-    ((lon_deg + gast_deg).rem_euclid(360.0), dec_deg)
+    ((lon_deg + gast_deg(time, ts)).rem_euclid(360.0), dec_deg)
 }
 
 /// Wraps an angle delta into `(-PI, PI]`.
@@ -526,6 +527,10 @@ impl GimbalSkyModel {
         self.samples.len()
     }
 
+    pub(super) fn fit_rms_deg(&self) -> Option<f64> {
+        Some(self.solution?.rms_rad.to_degrees())
+    }
+
     pub(super) fn set_gem_meridian_flip(&mut self, enabled: bool) {
         self.gem_meridian_flip = enabled;
         self.refresh_gem_state();
@@ -865,7 +870,7 @@ impl GimbalSkyModel {
         Some((t1_0, t2_0))
     }
 
-    /// Inverse kinematics for GoTo across the full `0°–90°` sky, selecting the
+    /// Inverse kinematics for GoTo across the full celestial sphere, selecting the
     /// counterweight-down GEM pier side with safe over-pole / CW-down unwrapping.
     #[cfg(test)]
     pub(super) fn jnow_to_axes(

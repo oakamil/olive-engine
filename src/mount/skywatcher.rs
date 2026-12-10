@@ -15,12 +15,14 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use log::{debug, info, trace};
-use socket2::{Domain, Protocol, Socket, Type};
 
-use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount, SIDEREAL_RAD_PER_SEC};
+use super::kinematic::{
+    AxisUnwrapper, ENCODER_24BIT_MASK, MIN_RATE_RAD_PER_SEC, RawAxisMount, SIDEREAL_RAD_PER_SEC,
+};
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_TIMEOUT, MountCancel, UdpConnector, bind_and_connect_udp, cancelled_err, invalid_data,
+    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MIN_SOCKET_TIMEOUT,
+    MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT, MountCancel, UdpConnector, bind_udp_to_addr,
+    cancelled_err, invalid_data,
 };
 
 const STOP_POLL_MAX: usize = 60;
@@ -31,11 +33,31 @@ const LOW_SPEED_RATE_LIMIT: f64 = 128.0 * SIDEREAL_RAD_PER_SEC;
 const MANUAL_SPEED_MULTIPLIERS: [f64; 9] = [1.0, 2.0, 8.0, 16.0, 64.0, 128.0, 256.0, 512.0, 800.0];
 const HIGH_SPEED_RAMP_MAX: u32 = 3_200;
 const LOW_SPEED_RAMP_MAX: u32 = 200;
+/// `1/36` revolution (`10°`) threshold above which Sky-Watcher GoTos switch from low-speed (`:G2`) to high-speed (`:G0`).
+const LOW_SPEED_GOTO_REV_DIVISOR: u32 = 36;
 const MIN_TIMER_TICKS: u64 = 6;
 const UDP_RECV_BUF_SIZE: usize = 64;
 /// Initial send + 1 packet-loss retry, each waiting a full `MOUNT_IO_TIMEOUT` (3.0 s).
 const UDP_MAX_ATTEMPTS: usize = 2;
 const MAX_SKIPPED_PACKETS: usize = 8;
+
+const MODE_GOTO_FAST: char = '0';
+const MODE_RATE_SLOW: char = '1';
+const MODE_GOTO_SLOW: char = '2';
+const MODE_RATE_FAST: char = '3';
+const DIR_FORWARD: char = '0';
+const DIR_REVERSE: char = '1';
+
+const HEX_U8_LEN: usize = 2;
+const STATUS_HEX_LEN: usize = 3;
+const VERSION_MIN_HEX_LEN: usize = 4;
+const HEX_U24_LEN: usize = 6;
+
+const STATUS_RATE_MODE: u8 = 0x01;
+const STATUS_REVERSE: u8 = 0x02;
+const STATUS_HIGH_SPEED: u8 = 0x04;
+const STATUS_RUNNING: u8 = 0x01;
+const STATUS_INITIALIZED: u8 = 0x01;
 
 struct AxisParams {
     counts_per_rev: u32,
@@ -87,13 +109,7 @@ impl SkyWatcherMount {
             if cancel.is_cancelled() {
                 return Err(cancelled_err());
             }
-            let socket = match Socket::new(
-                Domain::for_address(remote),
-                Type::DGRAM,
-                Some(Protocol::UDP),
-            )
-            .and_then(|sock| bind_and_connect_udp(sock, remote))
-            {
+            let socket = match bind_udp_to_addr(remote) {
                 Ok(s) => s,
                 Err(e) => {
                     last_err = Some(e);
@@ -219,16 +235,24 @@ impl SkyWatcherMount {
         }
 
         let abs_u64 = offset.unsigned_abs();
-        if abs_u64 > 0xFF_FFFF {
+        if abs_u64 > ENCODER_24BIT_MASK as u64 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!("Sky-Watcher goto offset {} exceeds 24-bit limit", abs_u64),
             ));
         }
         let abs_off = abs_u64 as u32;
-        let dir = if offset >= 0 { '0' } else { '1' };
+        let dir = if offset >= 0 {
+            DIR_FORWARD
+        } else {
+            DIR_REVERSE
+        };
         let high_speed = abs_off > self.axes[idx].low_speed_goto_margin;
-        let mode = if high_speed { '0' } else { '2' };
+        let mode = if high_speed {
+            MODE_GOTO_FAST
+        } else {
+            MODE_GOTO_SLOW
+        };
         let ramp_cap = if high_speed {
             HIGH_SPEED_RAMP_MAX
         } else {
@@ -277,7 +301,7 @@ impl SkyWatcherMount {
 
         let steps_per_sec = adj_rate * (ax.counts_per_rev as f64 / TAU);
         let t1_ticks = ((ax.timer_freq as f64 / steps_per_sec).round() as u64)
-            .clamp(MIN_TIMER_TICKS, 0xFF_FFFF) as u32;
+            .clamp(MIN_TIMER_TICKS, ENCODER_24BIT_MASK as u64) as u32;
 
         let st = self.query_status(axis_num)?;
         let mode_matches = !self.needs_stop_wait[idx]
@@ -295,8 +319,12 @@ impl SkyWatcherMount {
         let hot_update = mode_matches && !high_speed;
         if !hot_update {
             self.ensure_axis_stopped(idx, st)?;
-            let mode = if high_speed { '3' } else { '1' };
-            let dir = if forward { '0' } else { '1' };
+            let mode = if high_speed {
+                MODE_RATE_FAST
+            } else {
+                MODE_RATE_SLOW
+            };
+            let dir = if forward { DIR_FORWARD } else { DIR_REVERSE };
             self.talk(axis_num, 'G', &format!("{}{}", mode, dir))?;
         }
 
@@ -443,10 +471,10 @@ fn is_valid_reply_payload(cmd: char, payload: &str) -> bool {
     let all_hex = payload.bytes().all(|b| b.is_ascii_hexdigit());
     match cmd {
         'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'M' => len == 0,
-        'f' => len == 3 && all_hex,
-        'a' | 'b' | 'j' => len == 6 && all_hex,
-        'g' => (len == 2 || len == 6) && all_hex,
-        'e' => (len == 4 || len >= 6) && all_hex,
+        'f' => len == STATUS_HEX_LEN && all_hex,
+        'a' | 'b' | 'j' => len == HEX_U24_LEN && all_hex,
+        'g' => (len == HEX_U8_LEN || len == HEX_U24_LEN) && all_hex,
+        'e' => (len == VERSION_MIN_HEX_LEN || len >= HEX_U24_LEN) && all_hex,
         _ => payload.is_ascii(),
     }
 }
@@ -501,9 +529,7 @@ fn talk_axis_with_timeout(
             if rem.is_zero() {
                 break;
             }
-            let slice = rem
-                .min(MOUNT_IO_ATTEMPT_TIMEOUT)
-                .max(Duration::from_millis(1));
+            let slice = rem.min(MOUNT_IO_ATTEMPT_TIMEOUT).max(MIN_SOCKET_TIMEOUT);
             socket.set_read_timeout(Some(slice))?;
             match socket.recv(&mut buf) {
                 Ok(n) => {
@@ -515,6 +541,7 @@ fn talk_axis_with_timeout(
                                 return Ok(payload.to_string());
                             }
                         } else if raw.starts_with('!') {
+                            debug!("Sky-Watcher rejected {:?} with {:?}", cmd_str, raw);
                             return Err(invalid_data(format!(
                                 "Sky-Watcher error reply {:?} to {:?}",
                                 raw, cmd_str
@@ -570,6 +597,7 @@ fn init_axis(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<Axi
 
     let st = query_axis_status(socket, axis, cancel)?;
     if !st.initialized {
+        debug!("Sky-Watcher axis {} uninitialized; sending :F", axis);
         talk_axis(socket, axis, 'F', "", cancel)?;
     }
 
@@ -578,7 +606,7 @@ fn init_axis(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoResult<Axi
         counts_per_rev: cpr,
         timer_freq,
         high_speed_ratio,
-        low_speed_goto_margin: (cpr / 36).max(3_200),
+        low_speed_goto_margin: (cpr / LOW_SPEED_GOTO_REV_DIVISOR).max(HIGH_SPEED_RAMP_MAX),
         unwrapper: AxisUnwrapper::new(initial_raw, ENCODER_ORIGIN),
     })
 }
@@ -589,22 +617,21 @@ fn query_axis_status(socket: &UdpSocket, axis: u8, cancel: &MountCancel) -> IoRe
 }
 
 fn parse_axis_status(reply: &str) -> IoResult<AxisStatus> {
-    let bytes = reply.as_bytes();
-    if bytes.len() < 3 {
+    let &[c0, c1, c2, ..] = reply.as_bytes() else {
         return Err(invalid_data(format!(
             "Short Sky-Watcher :f reply {:?}",
             reply
         )));
-    }
-    let n0 = hex_nibble(bytes[0])?;
-    let n1 = hex_nibble(bytes[1])?;
-    let n2 = hex_nibble(bytes[2])?;
+    };
+    let n0 = hex_nibble(c0)?;
+    let n1 = hex_nibble(c1)?;
+    let n2 = hex_nibble(c2)?;
     Ok(AxisStatus {
-        running: (n1 & 0x01) != 0,
-        rate_mode: (n0 & 0x01) != 0,
-        forward: (n0 & 0x02) == 0,
-        high_speed: (n0 & 0x04) != 0,
-        initialized: (n2 & 0x01) != 0,
+        running: (n1 & STATUS_RUNNING) != 0,
+        rate_mode: (n0 & STATUS_RATE_MODE) != 0,
+        forward: (n0 & STATUS_REVERSE) == 0,
+        high_speed: (n0 & STATUS_HIGH_SPEED) != 0,
+        initialized: (n2 & STATUS_INITIALIZED) != 0,
     })
 }
 
@@ -613,16 +640,16 @@ fn identify_mount(ver_hex: &str) -> IoResult<(String, bool)> {
         return Err(invalid_data("Non-ASCII Sky-Watcher :e1 reply"));
     }
     let bytes = ver_hex.as_bytes();
-    if bytes.len() < 4 {
+    if bytes.len() < VERSION_MIN_HEX_LEN {
         return Err(invalid_data(format!(
             "Short Sky-Watcher :e1 reply {:?}",
             ver_hex
         )));
     }
-    if bytes.len() < 6 {
+    if bytes.len() < HEX_U24_LEN {
         return Ok((format!("Sky-Watcher ({})", ver_hex), false));
     }
-    let model_code = decode_u8_hex(&ver_hex[4..6])?;
+    let model_code = decode_u8_hex(&ver_hex[VERSION_MIN_HEX_LEN..HEX_U24_LEN])?;
     Ok(match model_code {
         0x00 => ("Sky-Watcher EQ6".to_string(), false),
         0x01 => ("Sky-Watcher HEQ5".to_string(), false),
@@ -651,7 +678,7 @@ fn identify_mount(ver_hex: &str) -> IoResult<(String, bool)> {
 }
 
 fn encode_le24(value: u32) -> String {
-    let v = value & 0xFF_FFFF;
+    let v = value & ENCODER_24BIT_MASK;
     format!(
         "{:02X}{:02X}{:02X}",
         v & 0xFF,
@@ -661,22 +688,20 @@ fn encode_le24(value: u32) -> String {
 }
 
 fn decode_le24(hex: &str) -> IoResult<u32> {
-    let b = hex.as_bytes();
-    if b.len() != 6 {
+    let &[c0, c1, c2, c3, c4, c5] = hex.as_bytes() else {
         return Err(invalid_data(format!("Expected 6 hex chars, got {:?}", hex)));
-    }
-    let b0 = (hex_nibble(b[0])? << 4) | hex_nibble(b[1])?;
-    let b1 = (hex_nibble(b[2])? << 4) | hex_nibble(b[3])?;
-    let b2 = (hex_nibble(b[4])? << 4) | hex_nibble(b[5])?;
+    };
+    let b0 = (hex_nibble(c0)? << 4) | hex_nibble(c1)?;
+    let b1 = (hex_nibble(c2)? << 4) | hex_nibble(c3)?;
+    let b2 = (hex_nibble(c4)? << 4) | hex_nibble(c5)?;
     Ok((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16))
 }
 
 fn decode_u8_hex(hex: &str) -> IoResult<u8> {
-    let b = hex.as_bytes();
-    if b.len() < 2 {
+    let &[hi, lo, ..] = hex.as_bytes() else {
         return Err(invalid_data(format!("Expected 2 hex chars, got {:?}", hex)));
-    }
-    Ok((hex_nibble(b[0])? << 4) | hex_nibble(b[1])?)
+    };
+    Ok((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
 }
 
 fn hex_nibble(c: u8) -> IoResult<u8> {

@@ -266,7 +266,7 @@ impl MountController {
             // starts with zero residual trim (or resets calibration cleanly if the mount moved).
             if is_class_b && let Some(driver) = self.driver.as_mut() {
                 if let Err(e) = driver.sync_jnow(solved_ra_jnow, solved_dec_jnow) {
-                    warn!("Post-centering Class B sync I/O error: {}", e);
+                    self.log_io_error("Post-centering Class B sync I/O error", &e);
                     self.disconnect_on_io_error();
                     return;
                 }
@@ -313,8 +313,8 @@ impl MountController {
             return;
         };
 
-        // Class A mounts require tracking active before accepting `:CM#`; Class B mounts update
-        // their internal sky model directly without moving motors.
+        // Class A mounts require tracking active before accepting hardware sync; Class B mounts
+        // update their internal sky model directly without moving motors.
         if !is_class_b && !self.sync_rejected {
             match self.ensure_tracking() {
                 Ok(StartTrackingOutcome::Started) => {}
@@ -336,7 +336,7 @@ impl MountController {
                     return;
                 }
                 Err(e) => {
-                    warn!("Mount start tracking before sync failed: {}", e);
+                    self.log_io_error("Mount start tracking before sync failed", &e);
                     self.disconnect_on_io_error();
                     return;
                 }
@@ -391,7 +391,7 @@ impl MountController {
                     sync_rejection = Some(rej);
                 }
                 Err(e) => {
-                    warn!("Mount sync I/O error: {}", e);
+                    self.log_io_error("Mount sync I/O error", &e);
                     self.disconnect_on_io_error();
                     return;
                 }
@@ -409,9 +409,9 @@ impl MountController {
                 let status = match driver.poll() {
                     Ok(s) => s,
                     Err(e) => {
-                        warn!(
-                            "Mount readback poll before syncless offset GoTo failed: {}",
-                            e
+                        self.log_io_error(
+                            "Mount readback poll before syncless offset GoTo failed",
+                            &e,
                         );
                         self.disconnect_on_io_error();
                         return;
@@ -487,7 +487,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Mount fine re-GoTo I/O error: {}", e);
+                self.log_io_error("Mount fine re-GoTo I/O error", &e);
                 self.disconnect_on_io_error();
             }
         }
@@ -652,7 +652,10 @@ impl MountController {
                                     );
                                 }
                                 Err(e) => {
-                                    warn!("Start tracking after passive calibration failed: {}", e);
+                                    self.log_io_error(
+                                        "Start tracking after passive calibration failed",
+                                        &e,
+                                    );
                                     self.disconnect_on_io_error();
                                     return;
                                 }
@@ -667,7 +670,7 @@ impl MountController {
                     }
                 }
                 Err(e) => {
-                    warn!("Passive Class B calibration sample I/O error: {}", e);
+                    self.log_io_error("Passive Class B calibration sample I/O error", &e);
                     self.disconnect_on_io_error();
                 }
             }
@@ -710,7 +713,7 @@ impl MountController {
                     return;
                 }
                 Err(e) => {
-                    warn!("Mount start tracking before background sync failed: {}", e);
+                    self.log_io_error("Mount start tracking before background sync failed", &e);
                     self.disconnect_on_io_error();
                     return;
                 }
@@ -766,7 +769,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Background mount sync I/O error: {}", e);
+                self.log_io_error("Background mount sync I/O error", &e);
                 self.disconnect_on_io_error();
             }
         }

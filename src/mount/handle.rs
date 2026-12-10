@@ -3,10 +3,11 @@
 
 //! Thread-safe `MountHandle` coordinating `Engine` threads, mobile FFI, and `MountController`.
 
+use std::mem::replace;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{Builder, JoinHandle};
+use std::thread::Builder;
 use std::time::{Duration, Instant, SystemTime};
 
 use starfield::time::Timescale;
@@ -20,6 +21,7 @@ use super::net::{CancelSignal, MountCancel, TcpConnector, UdpConnector};
 use super::{MountConfig, MountTelemetry, MountUiState};
 
 const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
+const DEFAULT_EXPECTED_SOLVE_WINDOW_MS: u64 = 2_000;
 
 /// Grace period for `MountHandle::shutdown_and_wait()` to abort motion and close sockets cleanly.
 pub const MOUNT_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
@@ -172,23 +174,27 @@ struct LifecycleState {
 }
 
 struct ExitGuard {
-    handle: Arc<MountHandle>,
+    shared: Arc<MountShared>,
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        let mut st = self.handle.lifecycle.lock().unwrap();
-        st.exited = true;
-        self.handle.lifecycle_cv.notify_all();
+        self.shared.mark_exited();
     }
 }
 
-/// Thread-safe handle shared across `Engine` (`t1`, `t2`, `polling_task`) and external callers/FFI.
-///
-/// All internal mutexes and atomics remain private to `handle.rs` so the
-/// `manual_slew -> fence -> telemetry` lock hierarchy cannot be inverted by callers.
-pub struct MountHandle {
-    cmd_tx: Sender<MountCmd>,
+enum WorkerSlot {
+    Dormant {
+        timescale: Arc<Timescale>,
+        factory: DriverFactory,
+        timings: ControllerTimings,
+    },
+    Active(Sender<MountCmd>),
+    ShutDown,
+}
+
+/// Controller-shared mount state (held via `Arc<MountShared>` so `MountController` never retains `Sender<MountCmd>`).
+pub(super) struct MountShared {
     enabled: AtomicBool,
     connected: AtomicBool,
     /// Monotonic sequence bumped on control commands; kept separate from `slew_epoch`
@@ -201,7 +207,7 @@ pub struct MountHandle {
     cancel_signal: Arc<CancelSignal>,
     lifecycle: Mutex<LifecycleState>,
     lifecycle_cv: Condvar,
-    // Lock order: `manual_slew` -> `fence` -> `telemetry` (never invert).
+    // Lock order: `manual_slew` -> `fence` -> `telemetry` -> `MountHandle.worker` (never invert).
     manual_slew: Mutex<ManualSlewSlot>,
     manual_deadman_timeout: Duration,
     fence: Mutex<FenceState>,
@@ -214,16 +220,30 @@ pub struct MountHandle {
     udp_connector: Mutex<Option<UdpConnector>>,
 }
 
+/// Thread-safe handle for configuring and controlling an optional motorized telescope mount.
+///
+/// Remains completely dormant (zero background threads or channels) until [`Self::configure`]
+/// is called with `Some(MountConfig)`, and automatically tears down any active worker on drop.
+pub struct MountHandle {
+    shared: Arc<MountShared>,
+    worker: Mutex<WorkerSlot>,
+}
+
+impl Drop for MountHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl MountHandle {
-    /// Spawns the background `MountController` thread (initially disabled until [`Self::configure`]).
+    /// Creates a dormant mount handle (spawns the background worker lazily on [`Self::configure`]).
     pub fn start(timescale: Arc<Timescale>, connector: Option<TcpConnector>) -> Arc<Self> {
-        let (handle, _join) = Self::start_internal(
+        Self::start_internal(
             timescale,
             connector,
             Box::new(default_driver_factory),
             ControllerTimings::default(),
-        );
-        handle
+        )
     }
 
     pub(super) fn start_internal(
@@ -231,10 +251,8 @@ impl MountHandle {
         connector: Option<TcpConnector>,
         factory: DriverFactory,
         timings: ControllerTimings,
-    ) -> (Arc<Self>, JoinHandle<()>) {
-        let (cmd_tx, cmd_rx) = channel();
-        let handle = Arc::new(Self {
-            cmd_tx,
+    ) -> Arc<Self> {
+        let shared = Arc::new(MountShared {
             enabled: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             cmd_seq: AtomicU64::new(0),
@@ -252,83 +270,119 @@ impl MountHandle {
             site_lat: AtomicOptionF64::new(None),
             site_lon: AtomicOptionF64::new(None),
             slew_limits: Mutex::new((0.0, 90.0)),
-            expected_solve_window_ms: AtomicU64::new(2_000),
+            expected_solve_window_ms: AtomicU64::new(DEFAULT_EXPECTED_SOLVE_WINDOW_MS),
             connector: Mutex::new(connector),
             udp_connector: Mutex::new(None),
         });
-
-        let controller_handle = handle.clone();
-        let exit_handle = handle.clone();
-        let join = Builder::new()
-            .name("olive-mount".to_string())
-            .spawn(move || {
-                // Declare before `controller` so `controller` (and its socket) drops before signaling exit.
-                let _exit_guard = ExitGuard {
-                    handle: exit_handle,
-                };
-                let mut controller =
-                    MountController::new(controller_handle, cmd_rx, timescale, factory, timings);
-                controller.run();
-            })
-            .expect("Failed to spawn olive-mount thread");
-
-        (handle, join)
+        Arc::new(Self {
+            shared,
+            worker: Mutex::new(WorkerSlot::Dormant {
+                timescale,
+                factory,
+                timings,
+            }),
+        })
     }
 
-    fn request_reconnect_if_enabled(&self) {
-        if self.enabled.load(Ordering::Acquire) {
-            let _ = self.cmd_tx.send(MountCmd::Reconnect);
+    fn send_or_spawn(&self, cmd: MountCmd) {
+        let mut worker = self.worker.lock().unwrap();
+        if matches!(*worker, WorkerSlot::Dormant { .. }) {
+            let WorkerSlot::Dormant {
+                timescale,
+                factory,
+                timings,
+            } = replace(&mut *worker, WorkerSlot::ShutDown)
+            else {
+                return;
+            };
+            let (cmd_tx, cmd_rx) = channel();
+            let controller_shared = self.shared.clone();
+            let exit_shared = self.shared.clone();
+            Builder::new()
+                .name("olive-mount".to_string())
+                .spawn(move || {
+                    // Declare before `MountController` so its socket drops before signaling exit.
+                    let _exit_guard = ExitGuard {
+                        shared: exit_shared,
+                    };
+                    MountController::new(controller_shared, cmd_rx, timescale, factory, timings)
+                        .run();
+                })
+                .expect("Failed to spawn olive-mount thread");
+            *worker = WorkerSlot::Active(cmd_tx);
+        }
+        if let WorkerSlot::Active(ref tx) = *worker {
+            let _ = tx.send(cmd);
         }
     }
 
-    /// Installs or clears an optional platform TCP socket connector (e.g. Android Wi-Fi socket).
+    fn send_if_active(&self, cmd: MountCmd) -> bool {
+        let guard = self.worker.lock().unwrap();
+        if let WorkerSlot::Active(ref tx) = *guard {
+            let _ = tx.send(cmd);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn request_reconnect_if_enabled(&self) {
+        if self.shared.is_enabled() {
+            let _ = self.send_if_active(MountCmd::Reconnect);
+        }
+    }
+
+    /// Installs or clears an optional platform TCP socket connector (e.g. Android/iOS Wi-Fi socket).
     pub fn set_tcp_connector(&self, connector: Option<TcpConnector>) {
-        *self.connector.lock().unwrap() = connector;
+        *self.shared.connector.lock().unwrap() = connector;
         self.request_reconnect_if_enabled();
     }
 
     /// Installs or clears an optional platform UDP socket connector (e.g. Android/iOS Wi-Fi socket).
     pub fn set_udp_connector(&self, connector: Option<UdpConnector>) {
-        *self.udp_connector.lock().unwrap() = connector;
+        *self.shared.udp_connector.lock().unwrap() = connector;
         self.request_reconnect_if_enabled();
     }
 
-    /// Enables/updates motorized mount control, or disables and disconnects when `None`.
+    /// Enables or updates motorized mount control, or disables and disconnects when `None`.
     pub fn configure(&self, config: Option<MountConfig>) {
-        let mut slot = self.manual_slew.lock().unwrap();
+        let mut slot = self.shared.manual_slew.lock().unwrap();
+        if self.shared.cancel_signal.is_shutdown_requested() {
+            return;
+        }
         if let Some(ref cfg) = config {
             let same_ep = slot
                 .active_config
                 .as_ref()
                 .is_some_and(|prev| prev.same_endpoint(cfg));
-            let was_enabled = self.enabled.swap(true, Ordering::SeqCst);
+            let was_enabled = self.shared.enabled.swap(true, Ordering::SeqCst);
             // Preserve active manual slews and in-flight I/O across same-endpoint live updates (e.g. Target Lock).
             if !same_ep {
                 slot.stop();
                 slot.active_config = Some(cfg.clone());
                 if was_enabled {
-                    self.cancel_signal.bump_config_gen();
+                    self.shared.cancel_signal.bump_config_gen();
                 }
             }
+            self.send_or_spawn(MountCmd::Configure(config));
         } else {
-            self.reset_disabled_state_locked(&mut slot);
+            self.shared.reset_disabled_state_locked(&mut slot);
+            let _ = self.send_if_active(MountCmd::Configure(None));
         }
-        let _ = self.cmd_tx.send(MountCmd::Configure(config));
     }
 
     /// Returns `true` when motorized mount control is configured and enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.shared.is_enabled()
     }
 
-    /// Returns the mount's latest J2000 sky position estimate while the mount has moved
-    /// since the last plate solve (from slew start through post-stop settling until a
-    /// post-stop `on_solved` matches `slew_epoch`), or `None` when stationary/solved/disabled.
+    /// Returns the mount's live J2000 pointing estimate while slewing or settling prior to the
+    /// first post-stop plate solve, or `None` when stationary, solved, or disabled.
     pub fn active_estimate_j2000(&self) -> Option<(f64, f64)> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
             return None;
         }
-        let f = self.fence.lock().unwrap();
+        let f = self.shared.fence.lock().unwrap();
         (f.slew_epoch != f.last_solved_epoch)
             .then_some(f.estimated_j2000)
             .flatten()
@@ -336,28 +390,26 @@ impl MountHandle {
 
     /// Returns `true` strictly while the mount's physical motors are slewing.
     pub fn is_physically_slewing(&self) -> bool {
-        self.enabled.load(Ordering::Acquire) && self.fence.lock().unwrap().physically_slewing
+        self.shared.is_physically_slewing()
     }
 
-    /// Returns `true` across the entire motorized GoTo sequence (Coarse -> Centering -> Fine).
+    /// Returns `true` across an active motorized GoTo and closed-loop centering sequence.
     pub fn is_goto_active(&self) -> bool {
-        self.enabled.load(Ordering::Acquire) && self.goto_active.load(Ordering::Acquire)
+        self.shared.is_enabled() && self.shared.goto_active.load(Ordering::Acquire)
     }
 
     /// Returns `true` while an abort request is queued and awaiting controller processing.
     pub fn is_abort_pending(&self) -> bool {
-        self.abort_flag.load(Ordering::Acquire)
+        self.shared.abort_flag.load(Ordering::Acquire)
     }
 
-    /// Atomically evaluates the `t1` frame fence, returning `(should_drop, slew_epoch)`.
-    ///
-    /// Drops frames while motors are physically slewing or when the frame's estimated
-    /// exposure start (`img_timestamp - exposure/2 - 250ms`) precedes `last_slew_stop`.
+    /// Evaluates whether a captured camera frame overlapped active or recently stopped mount motion,
+    /// returning `(should_drop, slew_epoch)`.
     pub fn frame_fence(&self, img_timestamp: SystemTime, exposure_us: i32) -> (bool, u64) {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
             return (false, 0);
         }
-        let f = self.fence.lock().unwrap();
+        let f = self.shared.fence.lock().unwrap();
         if f.physically_slewing {
             return (true, f.slew_epoch);
         }
@@ -380,19 +432,24 @@ impl MountHandle {
         goto_active: Option<bool>,
         make_cmd: impl FnOnce(u64) -> MountCmd,
     ) {
-        let _slot = self.manual_slew.lock().unwrap();
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
             return;
         }
-        let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.target_lock_armed.store(false, Ordering::Release);
+        let _slot = self.shared.manual_slew.lock().unwrap();
+        if !self.shared.is_enabled() {
+            return;
+        }
+        let seq = self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared
+            .target_lock_armed
+            .store(false, Ordering::Release);
         if mark_slew {
-            self.mark_slew_started();
+            self.shared.mark_slew_started();
         }
         if let Some(active) = goto_active {
-            self.goto_active.store(active, Ordering::Release);
+            self.shared.goto_active.store(active, Ordering::Release);
         }
-        let _ = self.cmd_tx.send(make_cmd(seq));
+        let _ = self.send_if_active(make_cmd(seq));
     }
 
     /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
@@ -404,31 +461,28 @@ impl MountHandle {
         });
     }
 
-    /// Disarms Target Lock (and halts any active GoTo/centering slew while keeping sidereal tracking)
-    /// without interrupting physical Zero-Position homing or manual slewing.
+    /// Disarms Target Lock and halts any active GoTo/centering slew without interrupting
+    /// Zero-Position homing or manual slewing.
     pub fn clear_target(&self) {
         self.enqueue_cmd(false, Some(false), |seq| MountCmd::ClearTarget { seq });
     }
 
-    /// Initiates a safe 2-step mini-calibration (Axis 2 first, then adaptive Axis 1) for Class B mounts.
+    /// Initiates a 2-step alignment calibration probe for Class B mounts.
     pub fn calibrate(&self) {
         self.enqueue_cmd(false, None, |seq| MountCmd::Calibrate { seq });
     }
 
-    /// Starts or stops sidereal tracking on the mount.
-    ///
-    /// For an uncalibrated Class B mount with at least one plate solve, enabling tracking
-    /// automatically runs the 2-step alignment probe and returns to track the aimed position.
+    /// Starts or stops sidereal tracking (auto-calibrating uncalibrated Class B mounts after an initial solve).
     pub fn set_tracking(&self, enabled: bool) {
         self.enqueue_cmd(false, None, |seq| MountCmd::SetTracking { enabled, seq });
     }
 
-    /// Registers the mount's current physical orientation as its Zero Position (`:SZP#`).
+    /// Registers the mount's current physical orientation as its Zero / Home Position.
     pub fn set_zero_position(&self) {
         self.enqueue_cmd(false, None, |seq| MountCmd::SetZeroPosition { seq });
     }
 
-    /// Slews open-loop back to the mount's stored Zero Position (`:MH#`).
+    /// Slews the mount back to its stored Zero / Home Position.
     pub fn goto_zero_position(&self) {
         self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
             action: ZeroAction::Goto,
@@ -436,7 +490,7 @@ impl MountHandle {
         });
     }
 
-    /// Initiates a hardware home-sensor search to find mechanical Zero Position (`:MSH#`).
+    /// Initiates a hardware home-sensor search to locate mechanical Zero / Home Position.
     pub fn search_zero_position(&self) {
         self.enqueue_cmd(true, Some(false), |seq| MountCmd::ZeroSlew {
             action: ZeroAction::Search,
@@ -445,13 +499,9 @@ impl MountHandle {
     }
 
     /// Commands continuous directional manual slewing (`axis*_dir` in `-1..=1`, `speed` in `1..=9`),
-    /// working even before plate solving or calibration (e.g. pointing a strain-wave mount at clear sky).
-    ///
-    /// Call periodically (~250 ms) while a button is held to renew the dead-man watchdog; repeating
-    /// the same `(axis1_dir, axis2_dir, speed)` refreshes the timer without sending wire commands.
-    /// Passing `(0, 0, _)` or `speed == 0` stops manual movement cleanly.
+    /// renewing the dead-man watchdog when called periodically; `(0, 0, _)` or `speed == 0` stops motion.
     pub fn manual_slew(&self, axis1_dir: i8, axis2_dir: i8, speed: u8) {
-        if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() || !self.shared.connected.load(Ordering::Acquire) {
             return;
         }
         let goal = ManualSlewGoal::new(axis1_dir, axis2_dir, speed);
@@ -460,100 +510,104 @@ impl MountHandle {
             return;
         }
 
-        let mut slot = self.manual_slew.lock().unwrap();
-        if !self.enabled.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+        let mut slot = self.shared.manual_slew.lock().unwrap();
+        if !self.shared.is_enabled() || !self.shared.connected.load(Ordering::Acquire) {
             return;
         }
         let was_active = slot.goal.is_active();
         let changed = slot.goal != goal;
         slot.goal = goal;
-        slot.expires_at = Some(Instant::now() + self.manual_deadman_timeout);
+        slot.expires_at = Some(Instant::now() + self.shared.manual_deadman_timeout);
         if !was_active {
-            let seq = self.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let seq = self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
             slot.pending_start_seq = Some(seq);
-            self.target_lock_armed.store(false, Ordering::Release);
-            self.goto_active.store(false, Ordering::Release);
-            self.mark_slew_started();
+            self.shared
+                .target_lock_armed
+                .store(false, Ordering::Release);
+            self.shared.goto_active.store(false, Ordering::Release);
+            self.shared.mark_slew_started();
         }
         if changed {
-            let _ = self.cmd_tx.send(MountCmd::Wake);
+            let _ = self.send_if_active(MountCmd::Wake);
         }
     }
 
     /// Immediately requests stopping any active manual directional slew.
     pub fn stop_manual_slew(&self) {
-        if self.clear_manual_slew_slot() {
-            let _ = self.cmd_tx.send(MountCmd::Wake);
+        if self.shared.clear_manual_slew_slot() {
+            let _ = self.send_if_active(MountCmd::Wake);
         }
     }
 
-    /// Requests immediate slew abort (`:Q#` / `:q#` / axis halt). Safe to call from any thread.
+    /// Requests an immediate halt of all active mount motion. Safe to call from any thread.
     pub fn abort(&self) {
-        let mut slot = self.manual_slew.lock().unwrap();
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
+            return;
+        }
+        let mut slot = self.shared.manual_slew.lock().unwrap();
+        if !self.shared.is_enabled() {
             return;
         }
         slot.stop();
         slot.pending_start_seq = None;
-        self.cmd_seq.fetch_add(1, Ordering::SeqCst);
-        self.target_lock_armed.store(false, Ordering::Release);
-        self.goto_active.store(false, Ordering::Release);
-        self.abort_flag.store(true, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(MountCmd::Wake);
+        self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .target_lock_armed
+            .store(false, Ordering::Release);
+        self.shared.goto_active.store(false, Ordering::Release);
+        self.shared.abort_flag.store(true, Ordering::SeqCst);
+        let _ = self.send_if_active(MountCmd::Wake);
     }
 
-    /// Aborts only if the mount is enabled, actively slewing, running a GoTo, or Target Lock is armed,
-    /// and no abort is pending.
+    /// Aborts active motion or disarms Target Lock if enabled and no abort is already pending.
     pub fn abort_if_active(&self) {
         if self.is_enabled()
             && !self.is_abort_pending()
             && (self.is_goto_active()
                 || self.is_physically_slewing()
-                || self.is_target_lock_armed())
+                || self.shared.is_target_lock_armed())
         {
             self.abort();
         }
     }
 
-    /// Delivers a verified `t2` plate solve (`SolveStatus::MatchFound`) with its `slew_epoch`.
-    /// Records `last_solved_epoch` on matching epochs to retire live slew estimates, then
-    /// fast-paths out without queuing when the controller does not currently need a solve.
+    /// Delivers a verified plate solve (`(ra_j2000, dec_j2000)` in degrees) stamped with `epoch`.
     pub fn on_solved(&self, ra_j2000: f64, dec_j2000: f64, epoch: u64) {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
             return;
         }
         {
-            let mut f = self.fence.lock().unwrap();
+            let mut f = self.shared.fence.lock().unwrap();
             if epoch == f.slew_epoch {
                 f.last_solved_epoch = epoch;
             }
         }
-        if !self.wants_solve.load(Ordering::Acquire) {
+        if !self.shared.wants_solve.load(Ordering::Acquire) {
             return;
         }
-        let _ = self.cmd_tx.send(MountCmd::Solved {
+        let _ = self.send_if_active(MountCmd::Solved {
             ra_j2000,
             dec_j2000,
             epoch,
         });
     }
 
-    /// Re-arms the background sync latch after `target_pixel` eyepiece alignment changes.
+    /// Re-arms background mount sync after `target_pixel` eyepiece alignment changes.
     pub fn notify_target_pixel_changed(&self) {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.shared.is_enabled() {
             return;
         }
-        let _ = self.cmd_tx.send(MountCmd::TargetPixelChanged);
+        let _ = self.send_if_active(MountCmd::TargetPixelChanged);
     }
 
     /// Updates observer latitude/longitude (degrees, East positive) for slew limits,
     /// GPS-unlocked seeding, and Class B site/GEM modeling.
     pub fn set_site_location(&self, lat: Option<f64>, lon: Option<f64>) {
         if lat.is_some() {
-            self.site_lat.store(lat, Ordering::Relaxed);
+            self.shared.site_lat.store(lat, Ordering::Relaxed);
         }
         if lon.is_some() {
-            self.site_lon.store(lon, Ordering::Relaxed);
+            self.shared.site_lon.store(lon, Ordering::Relaxed);
         }
     }
 
@@ -566,34 +620,147 @@ impl MountHandle {
         let min_alt = min_altitude_deg.clamp(-90.0, 90.0);
         let max_alt = max_altitude_deg.clamp(-90.0, 90.0);
         if min_alt <= max_alt {
-            *self.slew_limits.lock().unwrap() = (min_alt, max_alt);
+            *self.shared.slew_limits.lock().unwrap() = (min_alt, max_alt);
         }
     }
 
     /// Returns the currently configured `(min_altitude_deg, max_altitude_deg)` GoTo slew limits.
     pub fn slew_limits(&self) -> (f64, f64) {
-        *self.slew_limits.lock().unwrap()
+        self.shared.slew_limits()
     }
 
     /// Updates the expected single-solve integration window (ms) so centering timeout adapts to exposure/stacking.
     pub fn set_expected_solve_window_ms(&self, ms: u64) {
-        self.expected_solve_window_ms.store(ms, Ordering::Relaxed);
+        if self.shared.expected_solve_window_ms.load(Ordering::Relaxed) != ms {
+            self.shared
+                .expected_solve_window_ms
+                .store(ms, Ordering::Relaxed);
+        }
     }
 
     /// Atomically returns a snapshot of mount UI telemetry and its monotonic revision number.
     pub fn telemetry_with_seq(&self) -> (MountTelemetry, u64) {
-        let guard = self.telemetry.lock().unwrap();
+        let guard = self.shared.telemetry.lock().unwrap();
         (guard.0.clone(), guard.1)
     }
 
-    /// Signals the background mount thread to abort any active slew and exit without blocking the caller.
+    /// Signals the background mount worker (if active) to abort any active slew and exit without blocking.
     pub fn shutdown(&self) {
-        if self.cancel_signal.request_shutdown() {
+        if self.shared.cancel_signal.request_shutdown() {
             return;
         }
-        let mut slot = self.manual_slew.lock().unwrap();
-        self.reset_disabled_state_locked(&mut slot);
-        let _ = self.cmd_tx.send(MountCmd::Shutdown);
+        {
+            let mut slot = self.shared.manual_slew.lock().unwrap();
+            self.shared.reset_disabled_state_locked(&mut slot);
+        }
+        let prev = replace(&mut *self.worker.lock().unwrap(), WorkerSlot::ShutDown);
+        match prev {
+            WorkerSlot::Active(tx) => {
+                let _ = tx.send(MountCmd::Shutdown);
+            }
+            WorkerSlot::Dormant { .. } | WorkerSlot::ShutDown => {
+                self.shared.mark_exited();
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for the background mount worker to drop its driver/socket and exit.
+    pub fn wait_until_exited(&self, timeout: Duration) -> bool {
+        self.shared.wait_lifecycle(timeout, |st| st.exited)
+    }
+
+    /// Signals shutdown and waits up to `timeout` for the mount worker to close its socket and exit.
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.shutdown();
+        self.wait_until_exited(timeout)
+    }
+
+    /// Marks the mount connection for background suspension and cancels in-flight I/O.
+    /// Returns a non-zero suspend epoch when enabled, or `0` when disabled/exited.
+    pub fn begin_suspend(&self) -> u64 {
+        let epoch = {
+            let mut st = self.shared.lifecycle.lock().unwrap();
+            if st.exited {
+                return 0;
+            }
+            st.suspend_desired = true;
+            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
+            self.shared.cancel_signal.set_suspend_desired(true);
+            st.suspend_epoch
+        };
+        if !self.send_if_active(MountCmd::Suspend(epoch)) {
+            self.shared.mark_suspended(epoch);
+        }
+        if self.shared.is_enabled() { epoch } else { 0 }
+    }
+
+    /// Waits up to `timeout` for the mount controller to halt active motion/host tracking and close its socket.
+    pub fn wait_until_suspended(&self, epoch: u64, timeout: Duration) -> bool {
+        if epoch == 0 {
+            return true;
+        }
+        self.shared.wait_lifecycle(timeout, |st| {
+            st.suspended_epoch >= epoch || st.exited || !st.suspend_desired
+        })
+    }
+
+    /// Resumes mount connectivity after foregrounding and wakes any pending suspend wait.
+    pub fn resume_connection(&self) {
+        {
+            let mut st = self.shared.lifecycle.lock().unwrap();
+            if !st.suspend_desired {
+                return;
+            }
+            st.suspend_desired = false;
+            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
+            self.shared.cancel_signal.set_suspend_desired(false);
+            self.shared.lifecycle_cv.notify_all();
+        }
+        let _ = self.send_if_active(MountCmd::Resume);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_worker_spawned(&self) -> bool {
+        matches!(*self.worker.lock().unwrap(), WorkerSlot::Active(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn telemetry(&self) -> MountTelemetry {
+        self.shared.telemetry()
+    }
+
+    #[cfg(test)]
+    pub(super) fn slew_epoch(&self) -> u64 {
+        self.shared.slew_epoch()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wants_solve(&self) -> bool {
+        self.shared.wants_solve()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_target_lock_armed(&self) -> bool {
+        self.shared.is_target_lock_armed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_slew_started(&self) -> u64 {
+        self.shared.mark_slew_started()
+    }
+}
+
+impl MountShared {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_physically_slewing(&self) -> bool {
+        self.is_enabled() && self.fence.lock().unwrap().physically_slewing
+    }
+
+    pub(super) fn slew_limits(&self) -> (f64, f64) {
+        *self.slew_limits.lock().unwrap()
     }
 
     fn wait_lifecycle(&self, timeout: Duration, done: impl Fn(&LifecycleState) -> bool) -> bool {
@@ -613,64 +780,10 @@ impl MountHandle {
         true
     }
 
-    /// Waits up to `timeout` for the background mount thread to drop its driver/socket and exit.
-    pub fn wait_until_exited(&self, timeout: Duration) -> bool {
-        self.wait_lifecycle(timeout, |st| st.exited)
-    }
-
-    /// Signals shutdown and waits up to `timeout` for the mount thread to close its socket and exit.
-    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
-        self.shutdown();
-        self.wait_until_exited(timeout)
-    }
-
-    /// Synchronously marks the mount connection for background suspension and cancels in-flight I/O.
-    ///
-    /// Returns a non-zero suspend epoch when mount control is enabled (for [`Self::wait_until_suspended`]),
-    /// or `0` when disabled/exited so mobile callers can skip acquiring a background task.
-    /// Callers must still pair this with [`Self::resume_connection`] on foreground entry.
-    pub fn begin_suspend(&self) -> u64 {
-        let epoch = {
-            let mut st = self.lifecycle.lock().unwrap();
-            if st.exited {
-                return 0;
-            }
-            st.suspend_desired = true;
-            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
-            self.cancel_signal.set_suspend_desired(true);
-            st.suspend_epoch
-        };
-        let _ = self.cmd_tx.send(MountCmd::Suspend(epoch));
-        if self.enabled.load(Ordering::Acquire) {
-            epoch
-        } else {
-            0
-        }
-    }
-
-    /// Waits up to `timeout` for the mount controller to halt active motion/host tracking and close its socket.
-    pub fn wait_until_suspended(&self, epoch: u64, timeout: Duration) -> bool {
-        if epoch == 0 {
-            return true;
-        }
-        self.wait_lifecycle(timeout, |st| {
-            st.suspended_epoch >= epoch || st.exited || !st.suspend_desired
-        })
-    }
-
-    /// Synchronously resumes mount connectivity after foregrounding and wakes any pending suspend wait.
-    pub fn resume_connection(&self) {
-        {
-            let mut st = self.lifecycle.lock().unwrap();
-            if !st.suspend_desired {
-                return;
-            }
-            st.suspend_desired = false;
-            st.suspend_epoch = st.suspend_epoch.wrapping_add(1).max(1);
-            self.cancel_signal.set_suspend_desired(false);
-            self.lifecycle_cv.notify_all();
-        }
-        let _ = self.cmd_tx.send(MountCmd::Resume);
+    fn mark_exited(&self) {
+        let mut st = self.lifecycle.lock().unwrap();
+        st.exited = true;
+        self.lifecycle_cv.notify_all();
     }
 
     pub(super) fn connectors(&self) -> (Option<TcpConnector>, Option<UdpConnector>) {

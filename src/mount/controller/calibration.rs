@@ -113,8 +113,7 @@ fn calibration_ax2_step_deg(dec_jnow_deg: f64) -> f64 {
 fn calibration_ax1_step_deg(dec_jnow_deg: f64, alt_deg: Option<f64>) -> f64 {
     let cos_dec = dec_jnow_deg.to_radians().cos().abs();
     let cos_min = alt_deg
-        .map(|a| cos_dec.min(a.to_radians().cos().abs()))
-        .unwrap_or(cos_dec)
+        .map_or(cos_dec, |a| cos_dec.min(a.to_radians().cos().abs()))
         .max(CALIBRATION_STEP_DEG / CALIBRATION_MAX_AX1_STEP_DEG);
     (CALIBRATION_STEP_DEG / cos_min).clamp(CALIBRATION_STEP_DEG, CALIBRATION_MAX_AX1_STEP_DEG)
 }
@@ -258,7 +257,7 @@ impl MountController {
                 return;
             }
             Err(e) => {
-                warn!("Calibration sample failed: {}", e);
+                self.log_io_error("Calibration sample failed", &e);
                 self.disconnect_on_io_error();
                 return;
             }
@@ -284,7 +283,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Calibration jog failed: {}", e);
+                self.log_io_error("Calibration jog failed", &e);
                 self.disconnect_on_io_error();
             }
         }
@@ -445,7 +444,7 @@ impl MountController {
                         false
                     }
                     Err(e) => {
-                        warn!("Calibration final sample failed: {}", e);
+                        self.log_io_error("Calibration final sample failed", &e);
                         self.disconnect_on_io_error();
                         return;
                     }

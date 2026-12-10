@@ -19,14 +19,21 @@ use starfield::time::Timescale;
 
 use super::sky_model::{GimbalSkyModel, TrackingHaltReason, wrap_pi};
 use super::{
-    MountDriver, MountRawStatus, SYNC_READBACK_MAX_ERROR_DEG, SafetyEvent, StartTrackingOutcome,
-    SyncRejection, angular_separation_deg,
+    MountDriver, MountRawStatus, SafetyEvent, StartTrackingOutcome, SyncRejection,
+    angular_separation_deg,
 };
 
 /// Sidereal angular rate (rad/s). Shared with `SkyWatcherMount`.
 pub(super) const SIDEREAL_RAD_PER_SEC: f64 = 7.292_115_855_3e-5;
 /// Minimum non-zero tracking velocity below which axes are commanded to halt (rad/s).
 pub(super) const MIN_RATE_RAD_PER_SEC: f64 = 1e-7;
+/// Bitmask for 24-bit unsigned motor encoder counts and step offsets (`0..2^24`).
+pub(super) const ENCODER_24BIT_MASK: u32 = 0x00FF_FFFF;
+/// Modulus (`2^24`) for single-turn 24-bit motor encoder positions.
+pub(super) const ENCODER_24BIT_MOD: i64 = 1 << 24;
+const ENCODER_24BIT_SIGN_SHIFT: u32 = 8;
+/// Maximum residual sky error allowed after a single-point Class B local sync before re-calibrating.
+const MAX_LOCAL_SYNC_ERROR_DEG: f64 = 0.25;
 /// Combined tracking + trim shaft ceiling (`100x` sidereal, below Sky-Watcher's `128x` `:G1` cap).
 const MAX_TRACK_RATE_RAD_PER_SEC: f64 = 100.0 * SIDEREAL_RAD_PER_SEC;
 /// Minimum `|cos(phi2)|` denominator so Axis-1 sky trim saturates smoothly at `MAX_TRACK_RATE_RAD_PER_SEC`.
@@ -58,6 +65,12 @@ fn axis_exceeded_expected(delta: f64, dt: f64, cmd_rate: f64) -> bool {
     excess > EXT_SLEW_START_BASE_RAD + rate_tol
 }
 
+/// Computes the shortest signed 24-bit step delta (`-2^23..2^23`) from `from_raw` to `to_raw`.
+pub(super) fn signed_delta_24bit(from_raw: u32, to_raw: u32) -> i32 {
+    let d = (to_raw & ENCODER_24BIT_MASK).wrapping_sub(from_raw & ENCODER_24BIT_MASK);
+    ((d << ENCODER_24BIT_SIGN_SHIFT) as i32) >> ENCODER_24BIT_SIGN_SHIFT
+}
+
 /// Unwraps 24-bit unsigned motor encoder counts (`0..2^24`) into continuous signed steps.
 pub(super) struct AxisUnwrapper {
     last_raw: u32,
@@ -66,7 +79,7 @@ pub(super) struct AxisUnwrapper {
 
 impl AxisUnwrapper {
     pub(super) fn new(initial_raw: u32, origin: i64) -> Self {
-        let r = initial_raw & 0xFF_FFFF;
+        let r = initial_raw & ENCODER_24BIT_MASK;
         Self {
             last_raw: r,
             unwrapped: r as i64 - origin,
@@ -74,8 +87,8 @@ impl AxisUnwrapper {
     }
 
     pub(super) fn update(&mut self, raw: u32) -> i64 {
-        let r = raw & 0xFF_FFFF;
-        let delta = ((r.wrapping_sub(self.last_raw) << 8) as i32) >> 8;
+        let r = raw & ENCODER_24BIT_MASK;
+        let delta = signed_delta_24bit(self.last_raw, r);
         self.last_raw = r;
         self.unwrapped += delta as i64;
         self.unwrapped
@@ -88,7 +101,9 @@ impl AxisUnwrapper {
 
 /// Minimal synchronous two-axis raw motor controller interface.
 pub(super) trait RawAxisMount: Send {
+    /// Human-readable motor-controller model name identified during handshake.
     fn model_name(&self) -> &str;
+    /// Protocol-level Alt-Az fallback prior used before [`GimbalSkyModel`] infers physical mount geometry.
     fn is_alt_az(&self) -> bool;
     /// Returns unwrapped encoder shaft angles `(axis1_rad, axis2_rad)`.
     fn read_axes_rad(&mut self) -> IoResult<(f64, f64)>;
@@ -479,12 +494,10 @@ impl<M: RawAxisMount> KinematicMount<M> {
                     self.cmd_rates = None;
                     is_slewing = true;
                 } else {
-                    if let Some(was_tracking) = self.ext_slew_was_tracking.take() {
-                        if was_tracking && self.is_calibrated() {
-                            self.track_target_jnow =
-                                self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
-                            self.tracking = self.track_target_jnow.is_some();
-                        }
+                    if self.ext_slew_was_tracking.take() == Some(true) && self.is_calibrated() {
+                        self.track_target_jnow =
+                            self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
+                        self.tracking = self.track_target_jnow.is_some();
                     }
                     if self.tracking && self.is_calibrated() {
                         safety_notice = self
@@ -635,7 +648,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 .model
                 .sync_local(ax1, ax2, ra_deg, dec_deg, now, &self.timescale);
             let err = self.model_sky_error_deg(ax1, ax2, ra_deg, dec_deg, now);
-            if !accepted || err >= SYNC_READBACK_MAX_ERROR_DEG {
+            if !accepted || err >= MAX_LOCAL_SYNC_ERROR_DEG {
                 info!(
                     "Class B sky model diverged (offset {:.1}°); resetting calibration",
                     err
@@ -664,7 +677,16 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
             return Ok(Ok(()));
         }
 
-        info!("Class B SO(3) sky model calibrated — GoTo & tracking ready");
+        let mode_label = match self.model.detected_alt_az() {
+            Some(true) => "Alt-Az",
+            Some(false) => "EQ",
+            None => "Unconstrained",
+        };
+        info!(
+            "Class B SO(3) sky model calibrated (mode={}, rms={:.3}°) — GoTo & tracking ready",
+            mode_label,
+            self.model.fit_rms_deg().unwrap_or(0.0)
+        );
         Ok(Ok(()))
     }
 

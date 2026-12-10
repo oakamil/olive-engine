@@ -28,6 +28,8 @@ pub(super) const MOUNT_IO_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const MOUNT_IO_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) const MOUNT_IO_MAX_ATTEMPTS: usize =
     (MOUNT_IO_TIMEOUT.as_millis() / MOUNT_IO_ATTEMPT_TIMEOUT.as_millis()) as usize;
+/// Minimum non-zero socket timeout passed to `SO_RCVTIMEO` (POSIX treats `0` as infinite block).
+pub(super) const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 const TCP_DRAIN_MAX_CHUNKS: usize = 16;
 pub(super) const TCP_DRAIN_BUF_SIZE: usize = 256;
 
@@ -120,7 +122,7 @@ pub(super) fn close_tcp_cleanly(stream: &mut TcpStream) {
 }
 
 /// Connects a pre-configured `socket2::Socket` to `addr` within `timeout`, aborting promptly
-/// (within `<= 150 ms`) if `cancel` is triggered. Restores blocking mode before returning `Ok(())`.
+/// if `cancel` is triggered. Restores blocking mode before returning `Ok(())`.
 #[cfg(unix)]
 pub fn connect_socket_cancellable(
     sock: &Socket,
@@ -259,17 +261,20 @@ pub fn bind_and_connect_udp(sock: Socket, remote: SocketAddr) -> IoResult<UdpSoc
     Ok(UdpSocket::from(sock))
 }
 
+pub(super) fn bind_udp_to_addr(remote: SocketAddr) -> IoResult<UdpSocket> {
+    let sock = Socket::new(
+        Domain::for_address(remote),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    bind_and_connect_udp(sock, remote)
+}
+
 /// Default local UDP socket connector used by `olive-engine` and loopback/test fallbacks.
 pub fn connect_udp_default(host: &str, port: u16) -> IoResult<UdpSocket> {
     let mut last_err = None;
     for remote in (host, port).to_socket_addrs()?.take(MAX_RESOLVE_ADDRS) {
-        let attempt = Socket::new(
-            Domain::for_address(remote),
-            Type::DGRAM,
-            Some(Protocol::UDP),
-        )
-        .and_then(|sock| bind_and_connect_udp(sock, remote));
-        match attempt {
+        match bind_udp_to_addr(remote) {
             Ok(sock) => return Ok(sock),
             Err(e) => last_err = Some(e),
         }
@@ -293,7 +298,7 @@ pub(super) fn connect_tcp_stream(
         connect_tcp_default(host, port, cancel)?
     };
     let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(MOUNT_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
     stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT))?;
     Ok(stream)
 }

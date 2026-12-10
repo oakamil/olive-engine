@@ -15,11 +15,14 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, trace};
 
-use super::kinematic::{AxisUnwrapper, MIN_RATE_RAD_PER_SEC, RawAxisMount};
+use super::kinematic::{
+    AxisUnwrapper, ENCODER_24BIT_MASK, ENCODER_24BIT_MOD, MIN_RATE_RAD_PER_SEC, RawAxisMount,
+    signed_delta_24bit,
+};
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS,
-    MountCancel, TCP_DRAIN_BUF_SIZE, TcpConnector, cancelled_err, close_tcp_cleanly,
-    connect_tcp_stream, invalid_data,
+    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
+    MOUNT_IO_MAX_ATTEMPTS, MountCancel, TCP_DRAIN_BUF_SIZE, TcpConnector, cancelled_err,
+    close_tcp_cleanly, connect_tcp_stream, invalid_data,
 };
 
 const SLOW_GOTO_THRESHOLD_RAD: f64 = PI / 180.0;
@@ -32,6 +35,8 @@ const MAX_PREAMBLE_NOISE_BYTES: usize = 128;
 const AUX_DRAIN_MAX_CHUNKS: usize = 8;
 const AUX_MIN_PACKET_LEN: usize = 3;
 const AUX_MAX_PACKET_LEN: usize = 32;
+const AUX_FRAME_OVERHEAD: usize = 3;
+const AUX_POS_BYTES: usize = 3;
 const AUX_SLEW_DONE_BYTE: u8 = 0xFF;
 
 const PREAMBLE: u8 = 0x3B;
@@ -86,12 +91,11 @@ impl CelestronAuxMount {
 
     fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
         let init_res = (|| -> IoResult<(String, u32, u32)> {
-            stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
             stream.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
 
             let ver = exchange_aux(&mut stream, DEV_AZM, CMD_GET_VER, &[], &cancel)?;
-            let model_name = if ver.len() >= 2 {
-                format!("Celestron AUX (MC v{}.{})", ver[0], ver[1])
+            let model_name = if let &[major, minor, ..] = ver.as_slice() {
+                format!("Celestron AUX (MC v{}.{})", major, minor)
             } else {
                 "Celestron AUX".to_string()
             };
@@ -138,7 +142,7 @@ impl CelestronAuxMount {
         } else {
             CMD_SET_POS_GUIDERATE
         };
-        let mag = rate_lsb.unsigned_abs().min(0xFF_FFFF);
+        let mag = rate_lsb.unsigned_abs().min(ENCODER_24BIT_MASK);
         let data = encode_be24(mag);
         let attempts = if retry { MOUNT_IO_MAX_ATTEMPTS } else { 1 };
         let no_cancel = MountCancel::never();
@@ -188,10 +192,10 @@ impl CelestronAuxMount {
         self.set_axis_rate_steps(idx, 0, true, true)?;
 
         let cur_steps = self.read_axis_steps(idx)?;
-        let raw_cur = cur_steps.rem_euclid(1 << 24) as u32;
-        let raw_target =
-            ((target_rad * STEPS_PER_REV / TAU).round() as i64).rem_euclid(1 << 24) as u32;
-        let delta_steps = (((raw_target.wrapping_sub(raw_cur)) << 8) as i32) >> 8;
+        let raw_cur = cur_steps.rem_euclid(ENCODER_24BIT_MOD) as u32;
+        let raw_target = ((target_rad * STEPS_PER_REV / TAU).round() as i64)
+            .rem_euclid(ENCODER_24BIT_MOD) as u32;
+        let delta_steps = signed_delta_24bit(raw_cur, raw_target);
         if delta_steps == 0 {
             return Ok(());
         }
@@ -345,8 +349,8 @@ impl RawAxisMount for CelestronAuxMount {
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()> {
         let hi0 = self.manual_slew_axis(0, axis1_dir, speed)?;
         let hi1 = self.manual_slew_axis(1, axis2_dir, speed)?;
-        if (hi0 || hi1) && self.manual_state == [(0, 0); 2] {
-            let _ = self.wait_for_manual_settle()?;
+        if (hi0 || hi1) && self.manual_state == [(0, 0); 2] && !self.wait_for_manual_settle()? {
+            debug!("Celestron AUX high-speed manual slew still settling after poll cap");
         }
         Ok(())
     }
@@ -399,8 +403,8 @@ fn rad_per_sec_to_aux_rate(rate_rad_s: f64) -> i32 {
         .clamp(-MAX_RATE_LSB, MAX_RATE_LSB) as i32
 }
 
-fn encode_be24(val: u32) -> [u8; 3] {
-    let v = val & 0xFF_FFFF;
+fn encode_be24(val: u32) -> [u8; AUX_POS_BYTES] {
+    let v = val & ENCODER_24BIT_MASK;
     [
         ((v >> 16) & 0xFF) as u8,
         ((v >> 8) & 0xFF) as u8,
@@ -409,13 +413,14 @@ fn encode_be24(val: u32) -> [u8; 3] {
 }
 
 fn decode_be24(bytes: &[u8]) -> IoResult<u32> {
-    if bytes.len() < 3 {
+    let &[b0, b1, b2, ..] = bytes else {
         return Err(invalid_data(format!(
-            "Expected 3-byte AUX position, got {}",
+            "Expected {}-byte AUX position, got {}",
+            AUX_POS_BYTES,
             bytes.len()
         )));
-    }
-    Ok(((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32))
+    };
+    Ok(((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32))
 }
 
 fn aux_checksum(fields: &[u8]) -> u8 {
@@ -425,7 +430,7 @@ fn aux_checksum(fields: &[u8]) -> u8 {
 
 fn build_aux_packet(src: u8, dst: u8, cmd: u8, data: &[u8]) -> Vec<u8> {
     let len = (AUX_MIN_PACKET_LEN + data.len()) as u8;
-    let mut pkt = Vec::with_capacity(5 + data.len() + 1);
+    let mut pkt = Vec::with_capacity(AUX_MIN_PACKET_LEN + AUX_FRAME_OVERHEAD + data.len());
     pkt.push(PREAMBLE);
     pkt.push(len);
     pkt.push(src);
@@ -474,25 +479,21 @@ fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, 
         return Err(invalid_data(format!("Invalid AUX packet length {}", len)));
     }
 
-    let mut body = vec![0u8; len + 1];
-    reader.read_exact(&mut body)?;
+    let mut frame = [0u8; AUX_MAX_PACKET_LEN + 2];
+    frame[0] = len as u8;
+    reader.read_exact(&mut frame[1..=len + 1])?;
 
-    let mut sum = len as u8;
-    for &byte in &body[..len] {
-        sum = sum.wrapping_add(byte);
-    }
-    let expected = 0u8.wrapping_sub(sum);
-    if body[len] != expected {
+    let expected = aux_checksum(&frame[..=len]);
+    let got = frame[len + 1];
+    if got != expected {
         return Err(invalid_data(format!(
             "AUX checksum mismatch: expected 0x{:02X}, got 0x{:02X}",
-            expected, body[len]
+            expected, got
         )));
     }
 
-    let src = body[0];
-    let dst = body[1];
-    let cmd = body[2];
-    let data = body[3..len].to_vec();
+    let [src, dst, cmd] = [frame[1], frame[2], frame[3]];
+    let data = frame[1 + AUX_MIN_PACKET_LEN..=len].to_vec();
     Ok((src, dst, cmd, data))
 }
 
@@ -562,7 +563,7 @@ fn exchange_aux_attempts(
                     return Err(Error::new(ErrorKind::TimedOut, "AUX reply deadline"));
                 }
                 // Never pass Duration::ZERO to SO_RCVTIMEO (POSIX treats 0 as infinite block).
-                stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
+                stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
                 match read_aux_packet(stream, deadline) {
                     Ok((src, rx_dst, rx_cmd, rx_data)) => {
                         trace!(
@@ -574,7 +575,10 @@ fn exchange_aux_attempts(
                         }
                     }
                     // Shared-bus collision or stray 0x3B byte: resync on next preamble until deadline.
-                    Err(e) if e.kind() == ErrorKind::InvalidData => continue,
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {
+                        trace!("AUX RX frame/checksum resync: {}", e);
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
             }

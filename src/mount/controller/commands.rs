@@ -40,7 +40,7 @@ impl MountController {
         }
     }
 
-    /// Stops Class A hardware tracking (`:ST0#`) on non-resuming aborts/stops so firmware cannot
+    /// Stops Class A hardware tracking on non-resuming aborts/stops so firmware cannot
     /// revert to pre-slew tracking. Returns `false` if I/O error triggered disconnect.
     fn stop_class_a_tracking_if_needed(&mut self) -> bool {
         let needs_explicit_stop = self
@@ -53,7 +53,7 @@ impl MountController {
         if let Some(driver) = self.driver.as_mut()
             && let Err(e) = driver.stop_tracking()
         {
-            warn!("Mount stop tracking failed: {}", e);
+            self.log_io_error("Mount stop tracking failed", &e);
             self.disconnect_on_io_error();
             return false;
         }
@@ -112,7 +112,7 @@ impl MountController {
             }
             Err(e) => {
                 self.clear_target_lock();
-                warn!("Start tracking after GoTo failed: {}", e);
+                self.log_io_error("Start tracking after GoTo failed", &e);
                 self.disconnect_on_io_error();
             }
         }
@@ -201,7 +201,7 @@ impl MountController {
                 false
             }
             Err(e) => {
-                warn!("Mount unpark failed: {}", e);
+                self.log_io_error("Mount unpark failed", &e);
                 self.disconnect_on_io_error();
                 false
             }
@@ -214,7 +214,7 @@ impl MountController {
         let was_slewing = self.is_motor_slewing();
         let driver = self.driver.as_mut()?;
         if let Err(e) = driver.abort() {
-            warn!("{}: {}", err_context, e);
+            self.log_io_error(err_context, &e);
             self.disconnect_on_io_error();
             return None;
         }
@@ -307,9 +307,7 @@ impl MountController {
             ControllerState::ManualSlewing { .. }
             | ControllerState::Idle
             | ControllerState::Disconnected => {
-                if matches!(self.state, ControllerState::ManualSlewing { .. })
-                    || self.is_motor_slewing()
-                {
+                if self.is_motor_slewing() {
                     self.handle.set_goto_active(false);
                     self.handle
                         .set_state_and_notice(MountUiState::Slewing, Some(notice));
@@ -390,7 +388,7 @@ impl MountController {
                             notice = msg;
                         }
                         Err(e) => {
-                            warn!("Resume tracking after rejected GoTo failed: {}", e);
+                            self.log_io_error("Resume tracking after rejected GoTo failed", &e);
                             self.disconnect_on_io_error();
                             return;
                         }
@@ -404,7 +402,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Mount GoTo I/O error: {}", e);
+                self.log_io_error("Mount GoTo I/O error", &e);
                 self.disconnect_on_io_error();
             }
         }
@@ -434,7 +432,7 @@ impl MountController {
                     return;
                 };
                 if let Err(e) = driver.manual_slew(goal.axis1_dir, goal.axis2_dir, goal.speed) {
-                    warn!("Mount manual slew update failed: {}", e);
+                    self.log_io_error("Mount manual slew update failed", &e);
                     self.disconnect_on_io_error();
                     return;
                 }
@@ -467,7 +465,7 @@ impl MountController {
                 return;
             };
             if let Err(e) = driver.manual_slew(goal.axis1_dir, goal.axis2_dir, goal.speed) {
-                warn!("Mount manual slew start failed: {}", e);
+                self.log_io_error("Mount manual slew start failed", &e);
                 self.disconnect_on_io_error();
                 return;
             }
@@ -491,7 +489,7 @@ impl MountController {
                 return;
             };
             if let Err(e) = driver.manual_slew(0, 0, 0) {
-                warn!("Mount manual slew stop failed: {}", e);
+                self.log_io_error("Mount manual slew stop failed", &e);
                 self.disconnect_on_io_error();
                 return;
             }
@@ -658,7 +656,7 @@ impl MountController {
                     );
                 }
                 Err(e) => {
-                    warn!("Mount stop tracking failed: {}", e);
+                    self.log_io_error("Mount stop tracking failed", &e);
                     self.disconnect_on_io_error();
                 }
             }
@@ -739,7 +737,7 @@ impl MountController {
                 let mut raw = match driver.poll() {
                     Ok(s) => s,
                     Err(e) => {
-                        warn!("Mount poll after Set Zero Position failed: {}", e);
+                        self.log_io_error("Mount poll after Set Zero Position failed", &e);
                         self.disconnect_on_io_error();
                         return;
                     }
@@ -761,7 +759,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Mount Set Zero Position I/O error: {}", e);
+                self.log_io_error("Mount Set Zero Position I/O error", &e);
                 self.disconnect_on_io_error();
             }
         }
@@ -834,7 +832,7 @@ impl MountController {
                 );
             }
             Err(e) => {
-                warn!("Mount zero-position slew I/O error: {}", e);
+                self.log_io_error("Mount zero-position slew I/O error", &e);
                 self.disconnect_on_io_error();
             }
         }

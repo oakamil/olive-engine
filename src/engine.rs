@@ -40,6 +40,9 @@ const MAX_STACKED_FRAMES: u32 = 10;
 const MAX_VIRTUAL_EXPOSURE_US: u32 = 3_000_000;
 const GAIN_ADJUST_THROTTLE_MS: u64 = 10_000;
 const COINCIDENT_COORD_EPS_DEG: f64 = 1e-9;
+const POLLING_INTERVAL: Duration = Duration::from_millis(33);
+const J2000_EPOCH: f64 = 2000.0;
+const EPOCH_PRECESSION_EPS: f64 = 1e-3;
 
 /// Minimum field of view in degrees required to enable virtual crop extraction.
 /// For FOVs below this threshold, full-frame solving is sufficiently free of obstructions,
@@ -264,7 +267,7 @@ pub struct EngineStateData {
     /// Pending target pixel alignment command.
     #[serde(skip)]
     pub pending_target_pixel_cmd: Option<TargetPixelCommand>,
-    /// `true` if current orientation is dead-reckoned via IMU sensor fusion.
+    /// `true` if current orientation is estimated via IMU sensor fusion or live mount readback.
     pub is_imu_estimate: bool,
     /// Require strict match threshold for catalog verification.
     pub strict_match: bool,
@@ -286,11 +289,11 @@ pub struct EngineStateData {
     pub mount_notice: Option<String>,
     /// `true` when the connected mount is ready to accept GoTo commands.
     pub mount_goto_ready: bool,
-    /// `true` when the connected mount supports Go to Zero Position (`:MH#`).
+    /// `true` when the connected mount supports slewing to its stored Zero / Home Position.
     pub mount_can_goto_zero: bool,
-    /// `true` when the connected mount has home sensors supporting Search Zero (`:MSH#`).
+    /// `true` when the connected mount has home sensors supporting Search Zero / Home Position.
     pub mount_can_search_zero: bool,
-    /// `true` when the connected mount supports manually setting Zero Position (`:SZP#`).
+    /// `true` when the connected mount supports manually setting Zero / Home Position.
     pub mount_can_set_zero: bool,
     /// Set by FFI when `MountHandle::clear_target()` was already dispatched synchronously for a pending clear.
     #[serde(skip)]
@@ -588,9 +591,6 @@ impl Engine {
         let clear_stacker_clone = clear_stacker.clone();
         let mount_handle_poll = mount_handle.clone();
 
-        let mount_initially_enabled = mount_handle.is_enabled();
-        fused_solver.set_imu_paused(mount_initially_enabled);
-
         struct DisplayPointing {
             ra: f64,
             dec: f64,
@@ -602,9 +602,9 @@ impl Engine {
         }
 
         let polling_task = async move {
-            let mut ticker = interval(Duration::from_millis(33));
+            let mut ticker = interval(POLLING_INTERVAL);
             let mut last_mount_seq = u64::MAX;
-            let mut mount_was_enabled = mount_initially_enabled;
+            let mut mount_was_enabled = false;
             while is_running_clone.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 let mut just_disabled_mount = false;
@@ -635,7 +635,13 @@ impl Engine {
                     mount_handle_poll.set_site_location(lat, lon);
 
                     // Keep is_slewing=true across the handoff window until t2 calls mount_handle.goto().
-                    if op == Some(TargetOp::Slew) || has_pending_ui_goto {
+                    let has_pending_ext_slew = op == Some(TargetOp::Slew)
+                        && shared_pos_clone.target_ra.load(Ordering::Relaxed).is_some()
+                        && shared_pos_clone
+                            .target_dec
+                            .load(Ordering::Relaxed)
+                            .is_some();
+                    if has_pending_ext_slew || has_pending_ui_goto {
                         shared_pos_clone.is_slewing.store(true, Ordering::Release);
                     } else {
                         let slewing = mount_handle_poll.is_goto_active()
@@ -774,10 +780,8 @@ impl Engine {
                         state.offset_az = offset_az;
                         state.offset_angle = offset_angle;
                     }
-                } else if just_disabled_mount {
-                    if let Ok(mut state) = engine_state_clone.write() {
-                        state.clear_pointing();
-                    }
+                } else if just_disabled_mount && let Ok(mut state) = engine_state_clone.write() {
+                    state.clear_pointing();
                 }
             }
         };
@@ -1526,17 +1530,18 @@ impl Engine {
                         }
                         self.shared_position
                             .is_slewing
-                            .store(false, Ordering::Relaxed);
+                            .store(false, Ordering::Release);
                     }
                 }
 
                 if let (Some(ra), Some(dec)) = (st.requested_target_ra, st.requested_target_dec) {
-                    let epoch = st.requested_target_epoch.unwrap_or(2000.0);
-                    let (ra_j2000, dec_j2000) = if (epoch - 2000.0).abs() > 0.001 {
-                        precess_coordinates(ra, dec, epoch, 2000.0, &self.timescale)
-                    } else {
-                        (ra, dec)
-                    };
+                    let epoch = st.requested_target_epoch.unwrap_or(J2000_EPOCH);
+                    let (ra_j2000, dec_j2000) =
+                        if (epoch - J2000_EPOCH).abs() > EPOCH_PRECESSION_EPS {
+                            precess_coordinates(ra, dec, epoch, J2000_EPOCH, &self.timescale)
+                        } else {
+                            (ra, dec)
+                        };
                     self.target_ra = Some(ra_j2000);
                     self.target_dec = Some(dec_j2000);
                     st.target_ra = Some(ra_j2000);
@@ -1548,10 +1553,6 @@ impl Engine {
 
                     if self.mount_handle.is_enabled() {
                         self.mount_handle.goto(ra_j2000, dec_j2000);
-                    } else {
-                        self.shared_position
-                            .target_op
-                            .store(Some(TargetOp::Slew), Ordering::Release);
                     }
                     self.shared_position
                         .is_slewing
@@ -1714,10 +1715,10 @@ impl Engine {
                     }
                 }
 
-                if let Some(bg) = res.background_level {
-                    if !self.mount_handle.is_physically_slewing() {
-                        self.auto_adjust_gain(bg);
-                    }
+                if !self.mount_handle.is_physically_slewing()
+                    && let Some(bg) = res.background_level
+                {
+                    self.auto_adjust_gain(bg);
                 }
                 let per_crop_centroid_counts = res.per_crop_centroid_counts.clone();
                 let actual_gain = res.gain;
@@ -1978,8 +1979,9 @@ impl Engine {
                         }
                         solved = true;
 
-                        if self.shared_position.target_op.load(Ordering::Acquire)
-                            != Some(TargetOp::Abort)
+                        if self.mount_handle.is_enabled()
+                            && self.shared_position.target_op.load(Ordering::Acquire)
+                                != Some(TargetOp::Abort)
                         {
                             self.mount_handle.on_solved(ra, dec, frame_slew_epoch);
                         }
