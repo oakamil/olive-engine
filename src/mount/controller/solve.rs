@@ -37,16 +37,18 @@ impl MountController {
             && self.keep_target_centered_enabled()
     }
 
-    /// Holds `target_lock.target` while actively tracking, or across post-reconnect verification/sync
-    /// (including an inherited pre-reconnect slew) unless paused, parked, or at zero.
+    /// Holds `target_lock.target` while actively tracking, externally slewing, or awaiting
+    /// post-reconnect Class B sky-model verification.
     pub(super) fn can_hold_target_lock_in_idle(&self, raw: &MountRawStatus) -> bool {
         !self.tracking_paused
-            && (raw.is_actively_tracking_sky()
-                || (self.needs_bg_sync
+            && !raw.is_parked
+            && !raw.at_zero
+            && (raw.is_tracking
+                || self.hc_slewing
+                || (self.driver_needs_calibration()
+                    && self.needs_bg_sync
                     && !self.sync_rejected
-                    && !raw.is_parked
-                    && !raw.at_zero
-                    && (!raw.is_slewing || self.hc_slewing)))
+                    && !raw.is_slewing))
     }
 
     pub(super) fn arm_target_lock(&mut self, target_j2000: (f64, f64), seq: u64) {

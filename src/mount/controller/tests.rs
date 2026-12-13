@@ -1864,54 +1864,89 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
     let tm = start_mock_controller(mock.clone(), fast_timings());
     let handle = &tm.handle;
 
-    // Arm Target Lock via converged GoTo.
-    handle.goto(100.0, 20.0);
-    tm.wait_centering_ready();
-    tm.solve_at(100.0, 20.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    let arm_at = |ra: f64| {
+        handle.goto(ra, 20.0);
+        tm.wait_centering_ready();
+        tm.solve_at(ra, 20.0);
+        wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    };
+    let assert_drift_recenters_to = |ra: f64| {
+        assert!(handle.is_target_lock_armed());
+        let gotos_before = mock.lock().unwrap().goto_calls.len();
+        let ep = handle.slew_epoch();
+        for _ in 0..3 {
+            handle.on_solved(ra + 0.12, 20.0, ep);
+        }
+        wait_for(|| mock.lock().unwrap().goto_calls.len() > gotos_before);
+        tm.wait_centering_ready();
+        tm.solve_at(ra, 20.0);
+        wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    };
+    let verify_relocked_at = |ra: f64| {
+        assert!(handle.is_target_lock_armed());
+        let syncs_before = mock.lock().unwrap().sync_calls.len();
+        tm.solve_at(ra, 20.0);
+        wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before);
+        sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+        assert_drift_recenters_to(ra);
+    };
+    arm_at(100.0);
 
     // 1) Idempotent set_tracking(true) while already tracking must preserve Target Lock seq.
     handle.set_tracking(true);
     sleep(Duration::from_millis(80));
-    assert!(handle.is_target_lock_armed());
-    let gotos_before = mock.lock().unwrap().goto_calls.len();
-    let ep1 = handle.slew_epoch();
-    for _ in 0..3 {
-        handle.on_solved(100.12, 20.0, ep1);
-    }
-    wait_for(|| mock.lock().unwrap().goto_calls.len() > gotos_before);
-    tm.wait_centering_ready();
-    tm.solve_at(100.0, 20.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    assert_drift_recenters_to(100.0);
 
-    // 2) Manual nudge while Target Lock is armed re-locks onto the nudged sky position (<= 2°),
-    //    and disarms if slewed > 2° away.
+    // 2) App & hand-controller nudges (<= 2°) re-lock onto the nudged sky position, > 2° disarms,
+    //    and clear_target() / tracking-stop disarm both post-relock and mid-movement.
     handle.manual_slew(1, 0, 5);
     wait_for(|| tm.state() == MountUiState::Slewing);
     handle.stop_manual_slew();
     tm.wait_tracking_settled();
-    assert!(handle.is_target_lock_armed());
-    let syncs_before_nudge = mock.lock().unwrap().sync_calls.len();
-    tm.solve_at(100.3, 20.0); // 0.3° nudge -> adopts (100.3, 20.0)
-    wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_nudge);
-    sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
-    let gotos_after_nudge = mock.lock().unwrap().goto_calls.len();
-    let ep2 = handle.slew_epoch();
-    for _ in 0..3 {
-        handle.on_solved(100.42, 20.0, ep2);
-    }
-    wait_for(|| mock.lock().unwrap().goto_calls.len() > gotos_after_nudge);
-    tm.wait_centering_ready();
-    tm.solve_at(100.3, 20.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    verify_relocked_at(100.3);
 
-    // Manual slew > 2° away disarms Target Lock on post-stop solve.
+    let set_hc = |slewing: bool| {
+        let mut st = mock.lock().unwrap();
+        st.slew_polls_remaining = if slewing { usize::MAX } else { 0 };
+        st.status.at_zero = false;
+        st.status.is_slewing = slewing;
+        st.status.is_tracking = !slewing;
+    };
+    set_hc(true);
+    tm.wait_state(MountUiState::Slewing);
+    sleep(fast_timings().poll_interval_slewing * 2);
+    set_hc(false);
+    tm.wait_tracking_settled();
+    verify_relocked_at(100.6);
+
+    handle.clear_target();
+    wait_for(|| !handle.is_target_lock_armed());
+
+    arm_at(100.6);
     handle.manual_slew(1, 0, 9);
     wait_for(|| tm.state() == MountUiState::Slewing);
     handle.stop_manual_slew();
     tm.wait_tracking_settled();
     tm.solve_at(105.0, 20.0);
     wait_for(|| !handle.is_target_lock_armed());
+
+    arm_at(100.6);
+    set_hc(true);
+    tm.wait_state(MountUiState::Slewing);
+    handle.clear_target();
+    set_hc(false);
+    tm.wait_tracking_settled();
+    tm.solve_at(100.8, 20.0);
+    assert!(!handle.is_target_lock_armed());
+
+    arm_at(100.8);
+    set_hc(true);
+    tm.wait_state(MountUiState::Slewing);
+    set_hc(false);
+    tm.wait_tracking_settled();
+    mock.lock().unwrap().status.is_tracking = false;
+    wait_for(|| tm.state() == MountUiState::Connected && !handle.is_target_lock_armed());
+    mock.lock().unwrap().status.is_tracking = true;
 
     // 3) Aborting an active slew must keep `frame_fence` (physically_slewing) raised while
     //    `start_tracking()` settles deceleration (e.g. Class B `wait_until_stopped()`).

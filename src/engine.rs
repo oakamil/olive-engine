@@ -1616,6 +1616,7 @@ impl Engine {
                     st.target_dec = None;
                 }
                 self.mount_handle.abort_if_active();
+                self.mount_handle.clear_target();
                 let _ = self.shared_position.target_op.compare_exchange(
                     Some(TargetOp::Abort),
                     None,

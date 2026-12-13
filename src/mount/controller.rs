@@ -819,23 +819,31 @@ impl MountController {
     }
 
     fn poll_idle(&mut self, raw: &MountRawStatus) {
-        if self.target_lock.target.is_some() && !self.can_hold_target_lock_in_idle(raw) {
-            self.clear_target_lock();
-        }
-
         let goto_ready = self.is_driver_goto_ready();
         self.handle.set_goto_ready(goto_ready);
 
         let ui_state = raw.effective_ui_state(goto_ready);
+        let mut settled_hc_slew = false;
         if raw.is_slewing && !self.hc_slewing {
             info!("External mount slew detected");
             self.hc_slewing = true;
             self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
             self.handle.mark_slew_started();
+            if self.is_target_lock_active() {
+                self.target_lock.relock_on_sync = true;
+            } else {
+                self.clear_target_lock();
+            }
         } else if !raw.is_slewing && self.hc_slewing {
             info!("External mount slew settled");
             self.hc_slewing = false;
             self.rearm_bg_sync();
+            settled_hc_slew = true;
+        }
+        if self.target_lock.target.is_some() && !self.can_hold_target_lock_in_idle(raw) {
+            self.clear_target_lock();
+        }
+        if settled_hc_slew {
             self.update_wants_solve();
             self.handle.clear_slewing(true);
         }
@@ -1101,7 +1109,6 @@ impl MountController {
         self.active_cancel = MountCancel::never();
         self.last_status = None;
         self.sky_offset = None;
-        self.hc_slewing = false;
         self.site_synced = false;
         self.last_passive_sample = None;
         let reconnect_target = (mode != DisconnectMode::Teardown && !self.tracking_paused)
@@ -1112,10 +1119,13 @@ impl MountController {
                 | ControllerState::WaitingPostStopSolve {
                     target_j2000, seq, ..
                 } => Some((target_j2000, seq)),
-                ControllerState::Idle | ControllerState::Disconnected => self.target_lock.target,
+                ControllerState::Idle | ControllerState::Disconnected if !self.hc_slewing => {
+                    self.target_lock.target
+                }
                 _ => None,
             })
             .flatten();
+        self.hc_slewing = false;
         self.state = ControllerState::Disconnected;
         self.target_lock.target = None;
         if let Some((target_j2000, seq)) = reconnect_target {
