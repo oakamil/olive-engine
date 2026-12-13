@@ -25,6 +25,7 @@ use crate::telescope_server::{
 };
 use crate::{CameraConfig, CameraTrait, CameraType};
 use olive_imu::MotionState;
+use olive_imu::storage::PersistentStorage;
 use olive_solve::PositionSource;
 use tetra3::{
     fast_extractor::{FastBgSubMode, FastDownsample, FastExtractOptions, FastExtractor},
@@ -43,6 +44,8 @@ const COINCIDENT_COORD_EPS_DEG: f64 = 1e-9;
 const POLLING_INTERVAL: Duration = Duration::from_millis(33);
 const J2000_EPOCH: f64 = 2000.0;
 const EPOCH_PRECESSION_EPS: f64 = 1e-3;
+const MAX_SYNC_FAILED_ATTEMPTS: u8 = 3;
+const ZOOM_CHANGE_EPS: f32 = 0.05;
 
 /// Minimum field of view in degrees required to enable virtual crop extraction.
 /// For FOVs below this threshold, full-frame solving is sufficiently free of obstructions,
@@ -194,6 +197,16 @@ pub enum TargetPixelCommand {
     Clear,
 }
 
+/// Reason a pending target synchronization (`Align`) failed and was cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SyncFailureReason {
+    /// Solved star field did not include the target within sensor bounds.
+    OutOfBounds,
+    /// Consecutive full solve attempts failed to match a star field.
+    SolveFailed,
+}
+
 /// Real-time engine telemetry, astrometric coordinates, and server state.
 #[derive(Clone, Debug, Serialize)]
 pub struct EngineStateData {
@@ -298,6 +311,10 @@ pub struct EngineStateData {
     /// Set by FFI when `MountHandle::clear_target()` was already dispatched synchronously for a pending clear.
     #[serde(skip)]
     pub mount_clear_dispatched: bool,
+    /// Monotonic counter incremented each time a pending target sync (`Align`) fails.
+    pub sync_failure_seq: u32,
+    /// Reason for the most recent target sync (`Align`) failure.
+    pub sync_failure_reason: Option<SyncFailureReason>,
 }
 
 impl Default for EngineStateData {
@@ -352,6 +369,8 @@ impl Default for EngineStateData {
             mount_can_search_zero: false,
             mount_can_set_zero: false,
             mount_clear_dispatched: false,
+            sync_failure_seq: 0,
+            sync_failure_reason: None,
         }
     }
 }
@@ -792,10 +811,15 @@ impl Engine {
             tokio::spawn(polling_task);
         }
 
+        let start_zoom = camera.get_zoom().unwrap_or(1.0).max(1.0);
         let cam_cfg = camera.get_config();
         let target_pixel_key = Self::get_target_pixel_key(cam_cfg.as_ref());
-        let target_pixel =
-            Self::load_target_pixel(storage.as_deref(), &target_pixel_key, cam_cfg.as_ref());
+        let target_pixel = Self::load_target_pixel(
+            storage.as_deref(),
+            &target_pixel_key,
+            cam_cfg.as_ref(),
+            start_zoom as f64,
+        );
         if let Some((tx, ty)) = target_pixel {
             if let Ok(mut state) = engine_state.write() {
                 state.target_pixel_x = Some(tx);
@@ -803,8 +827,7 @@ impl Engine {
             }
         }
 
-        let start_zoom = camera.get_zoom().unwrap_or(1.0);
-        let initial_engine_fov = if (start_zoom - 1.0).abs() > 0.05 {
+        let initial_engine_fov = if (start_zoom - 1.0).abs() > ZOOM_CHANGE_EPS {
             None
         } else {
             config_fov
@@ -858,21 +881,47 @@ impl Engine {
         }
     }
 
+    fn rescale_target_pixel(
+        pixel: (f64, f64),
+        width: f64,
+        height: f64,
+        from_zoom: f64,
+        to_zoom: f64,
+    ) -> (f64, f64) {
+        if from_zoom <= 0.0 || to_zoom <= 0.0 || (to_zoom - from_zoom).abs() <= 1e-6 {
+            return pixel;
+        }
+        let cx = width / 2.0;
+        let cy = height / 2.0;
+        let scale = to_zoom / from_zoom;
+        (cx + (pixel.0 - cx) * scale, cy + (pixel.1 - cy) * scale)
+    }
+
     fn load_target_pixel(
-        storage: Option<&dyn olive_imu::storage::PersistentStorage>,
+        storage: Option<&dyn PersistentStorage>,
         key: &str,
         cam_config: Option<&CameraConfig>,
+        start_zoom: f64,
     ) -> Option<(f64, f64)> {
         let s = storage?;
         // 1. Try namespaced key
         if let Some(val) = s.get(key) {
-            if let Some(pt) = Self::parse_pixel_coords(&val) {
-                return Some(pt);
+            if let Some((x, y, saved_zoom)) = Self::parse_pixel_coords(&val) {
+                return Some(match (saved_zoom, cam_config) {
+                    (Some(z), Some(cfg)) => Self::rescale_target_pixel(
+                        (x, y),
+                        cfg.width as f64,
+                        cfg.height as f64,
+                        z,
+                        start_zoom,
+                    ),
+                    _ => (x, y),
+                });
             }
         }
         // 2. Fall back to legacy "target_pixel" with bounds check
         if let Some(legacy_val) = s.get("target_pixel") {
-            if let Some((x, y)) = Self::parse_pixel_coords(&legacy_val) {
+            if let Some((x, y, _)) = Self::parse_pixel_coords(&legacy_val) {
                 let (max_w, max_h) = cam_config
                     .map(|c| (c.width as f64, c.height as f64))
                     .unwrap_or((f64::MAX, f64::MAX));
@@ -889,24 +938,78 @@ impl Engine {
         None
     }
 
-    fn parse_pixel_coords(s: &str) -> Option<(f64, f64)> {
+    fn parse_pixel_coords(s: &str) -> Option<(f64, f64, Option<f64>)> {
         let mut parts = s.split(',');
-        let x = parts.next()?.trim().parse::<f64>().ok()?;
-        let y = parts.next()?.trim().parse::<f64>().ok()?;
-        if parts.next().is_none() {
-            Some((x, y))
-        } else {
-            None
-        }
+        let x = parts
+            .next()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())?;
+        let y = parts
+            .next()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())?;
+        let zoom = match parts.next() {
+            Some(z) => Some(
+                z.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&v| v.is_finite() && v >= 1.0)?,
+            ),
+            None => None,
+        };
+        parts.next().is_none().then_some((x, y, zoom))
     }
 
     fn save_target_pixel(&self, pixel: Option<(f64, f64)>) {
         if let Some(storage) = &self.storage {
             if let Some((x, y)) = pixel {
-                storage.set(&self.target_pixel_key, &format!("{},{}", x, y));
+                storage.set(
+                    &self.target_pixel_key,
+                    &format!("{},{},{}", x, y, self.active_zoom.max(1.0)),
+                );
             } else {
                 storage.remove(&self.target_pixel_key);
                 storage.remove("target_pixel");
+            }
+        }
+    }
+
+    fn clear_pending_sync_op(&self) -> bool {
+        self.shared_position
+            .target_op
+            .compare_exchange(
+                Some(TargetOp::Sync),
+                None,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn fail_pending_sync(&self, reason: SyncFailureReason) {
+        if self.clear_pending_sync_op() {
+            warn!("Pending sync failed ({:?}); clearing sync request.", reason);
+            if let Ok(mut state) = self.engine_state.write() {
+                state.sync_failure_seq = state.sync_failure_seq.saturating_add(1);
+                state.sync_failure_reason = Some(reason);
+            }
+        }
+    }
+
+    fn record_sync_solve_failure(
+        &self,
+        active_sync: &mut Option<((f64, f64), u8)>,
+        suppress_failure: bool,
+    ) {
+        if !suppress_failure && let Some((_, attempts)) = active_sync.as_mut() {
+            *attempts += 1;
+            if *attempts >= MAX_SYNC_FAILED_ATTEMPTS {
+                *active_sync = None;
+                self.fail_pending_sync(SyncFailureReason::SolveFailed);
             }
         }
     }
@@ -1174,7 +1277,7 @@ impl Engine {
                 let mut update_max_area = None;
                 let best_fov = if state_fov.is_some() {
                     state_fov
-                } else if (img_zoom - 1.0).abs() <= 0.05 {
+                } else if (img_zoom - 1.0).abs() <= ZOOM_CHANGE_EPS {
                     config_ext.initial_fov.map(|f| f as f64)
                 } else {
                     None
@@ -1509,6 +1612,7 @@ impl Engine {
         };
         let mut observer_location_set = false;
         let mut was_connected = false;
+        let mut active_sync: Option<((f64, f64), u8)> = None;
 
         loop {
             if !self.is_running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1524,6 +1628,8 @@ impl Engine {
                     st.target_dec = None;
                     st.requested_target_clear = false;
                     let already_dispatched = replace(&mut st.mount_clear_dispatched, false);
+                    active_sync = None;
+                    self.clear_pending_sync_op();
                     if self.mount_handle.is_enabled() {
                         if !already_dispatched {
                             self.mount_handle.clear_target();
@@ -1550,6 +1656,8 @@ impl Engine {
                     st.requested_target_dec = None;
                     st.requested_target_epoch = None;
                     st.mount_clear_dispatched = false;
+                    active_sync = None;
+                    self.clear_pending_sync_op();
 
                     if self.mount_handle.is_enabled() {
                         self.mount_handle.goto(ra_j2000, dec_j2000);
@@ -1560,11 +1668,34 @@ impl Engine {
                     info!("Engine received UI target request: RA={}, Dec={}", ra, dec);
                 }
                 if let Some(cmd) = st.pending_target_pixel_cmd.take() {
+                    active_sync = None;
+                    self.clear_pending_sync_op();
                     match cmd {
                         TargetPixelCommand::Set(x, y) => {
-                            self.target_pixel = Some((x, y));
-                            st.target_pixel_x = Some(x);
-                            st.target_pixel_y = Some(y);
+                            let cmd_zoom = self
+                                .camera
+                                .get_last_capture()
+                                .map(|img| img.zoom)
+                                .or_else(|| self.camera.get_zoom())
+                                .unwrap_or(self.active_zoom)
+                                .max(1.0);
+                            let (nx, ny) = match self.camera.get_config() {
+                                Some(cfg)
+                                    if (cmd_zoom - self.active_zoom).abs() > ZOOM_CHANGE_EPS =>
+                                {
+                                    Self::rescale_target_pixel(
+                                        (x, y),
+                                        cfg.width as f64,
+                                        cfg.height as f64,
+                                        cmd_zoom as f64,
+                                        self.active_zoom.max(1.0) as f64,
+                                    )
+                                }
+                                _ => (x, y),
+                            };
+                            self.target_pixel = Some((nx, ny));
+                            st.target_pixel_x = Some(nx);
+                            st.target_pixel_y = Some(ny);
                             info!("Engine received align target pixel request: ({}, {})", x, y);
                         }
                         TargetPixelCommand::Clear => {
@@ -1586,13 +1717,14 @@ impl Engine {
                     if let Some((s_ra, s_dec)) = coords {
                         self.shared_position
                             .target_ra
-                            .store(Some(s_ra), std::sync::atomic::Ordering::Relaxed);
+                            .store(Some(s_ra), Ordering::Relaxed);
                         self.shared_position
                             .target_dec
-                            .store(Some(s_dec), std::sync::atomic::Ordering::Relaxed);
+                            .store(Some(s_dec), Ordering::Relaxed);
                         self.shared_position
                             .target_op
-                            .store(Some(TargetOp::Sync), std::sync::atomic::Ordering::Relaxed);
+                            .store(Some(TargetOp::Sync), Ordering::Release);
+                        active_sync = None;
                         info!(
                             "Engine received UI sync request for target RA={}, Dec={}",
                             s_ra, s_dec
@@ -1687,16 +1819,35 @@ impl Engine {
                 "Solving"
             };
             self.update_status(status);
+            let requested_sync =
+                if self.shared_position.target_op.load(Ordering::Acquire) == Some(TargetOp::Sync) {
+                    self.shared_position
+                        .target_ra
+                        .load(Ordering::Relaxed)
+                        .zip(self.shared_position.target_dec.load(Ordering::Relaxed))
+                } else {
+                    None
+                };
+            match requested_sync {
+                Some(coords) if active_sync.map(|(c, _)| c) != Some(coords) => {
+                    *self.shared_result.0.lock().unwrap() = None;
+                    self.clear_stacker.store(true, Ordering::Relaxed);
+                    active_sync = Some((coords, 0));
+                }
+                None => active_sync = None,
+                _ => {}
+            }
 
             if let Some(res) = self.wait_for_extraction() {
                 let frame_zoom = res.zoom.max(1.0);
-                if (frame_zoom - self.active_zoom).abs() > 0.05 {
+                if (frame_zoom - self.active_zoom).abs() > ZOOM_CHANGE_EPS {
                     log::info!(
                         "Zoom changed from {:.2}x to {:.2}x: resetting solver feedback state",
                         self.active_zoom,
                         frame_zoom
                     );
-                    let initial_engine_fov = if (frame_zoom - 1.0).abs() <= 0.05 {
+                    let prev_zoom = self.active_zoom.max(1.0) as f64;
+                    let initial_engine_fov = if (frame_zoom - 1.0).abs() <= ZOOM_CHANGE_EPS {
                         self.config.initial_fov.map(|f| f as f64)
                     } else {
                         None
@@ -1706,6 +1857,18 @@ impl Engine {
                     self.active_zoom = frame_zoom;
                     self.clear_stacker.store(true, Ordering::Relaxed);
 
+                    if let (Some(tp), Some(cfg)) = (self.target_pixel, self.camera.get_config()) {
+                        self.target_pixel = Some(Self::rescale_target_pixel(
+                            tp,
+                            cfg.width as f64,
+                            cfg.height as f64,
+                            prev_zoom,
+                            frame_zoom as f64,
+                        ));
+                        self.save_target_pixel(self.target_pixel);
+                        self.mount_handle.notify_target_pixel_changed();
+                    }
+
                     if let Some(ac) = adaptive_controller.as_mut() {
                         ac.reset_failures();
                     }
@@ -1713,6 +1876,8 @@ impl Engine {
                     if let Ok(mut state) = self.engine_state.write() {
                         state.fov = initial_engine_fov;
                         state.distortion = None;
+                        state.target_pixel_x = self.target_pixel.map(|p| p.0);
+                        state.target_pixel_y = self.target_pixel.map(|p| p.1);
                     }
                 }
 
@@ -1738,28 +1903,11 @@ impl Engine {
                 let frame_slew_epoch = res.slew_epoch;
                 self.mount_handle
                     .set_expected_solve_window_ms(exp_time.as_millis() as u64);
-                let mut pending_sync = None;
 
-                // 3. Process Sync Request (Requires active frame)
-                let sync_target_op = self
-                    .shared_position
-                    .target_op
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let sync_target_ra = self
-                    .shared_position
-                    .target_ra
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let sync_target_dec = self
-                    .shared_position
-                    .target_dec
-                    .load(std::sync::atomic::Ordering::Relaxed);
-
-                if sync_target_op == Some(TargetOp::Sync)
-                    && sync_target_ra.is_some()
-                    && sync_target_dec.is_some()
-                {
-                    pending_sync = Some((sync_target_ra.unwrap(), sync_target_dec.unwrap()));
-                }
+                // 3. Process Sync Request (Requires post-sync frame)
+                let pending_sync = active_sync.map(|(coords, _)| coords).filter(|_| {
+                    self.shared_position.target_op.load(Ordering::Acquire) == Some(TargetOp::Sync)
+                });
 
                 let mut solved = false;
                 let camera_config = self.camera.get_config().unwrap();
@@ -1883,50 +2031,46 @@ impl Engine {
 
                         // Sync logic: update target_pixel based on the solver's coordinate mapping
                         if let Some((t_ra, t_dec)) = pending_sync {
-                            // The solver found the pixel coordinates for our requested sync RA/Dec
-                            if let (Some(tx), Some(ty)) = (&solution.target_x, &solution.target_y) {
-                                if let (Some(x), Some(y)) = (tx[0], ty[0]) {
-                                    self.target_pixel = Some((x, y));
-                                    self.save_target_pixel(self.target_pixel);
-                                    self.mount_handle.notify_target_pixel_changed();
-                                    if let Ok(mut state) = self.engine_state.write() {
-                                        state.target_pixel_x = Some(x);
-                                        state.target_pixel_y = Some(y);
-                                    }
-                                    info!(
-                                        "Synced to target RA/Dec: ({}, {}). New target pixel: {:?}",
-                                        t_ra, t_dec, self.target_pixel
-                                    );
-
-                                    // Use the synced values for reporting in this frame
-                                    ra = t_ra;
-                                    dec = t_dec;
-
-                                    let mut synced_solution = solution.clone();
-                                    synced_solution.target_ra = Some(vec![t_ra]);
-                                    synced_solution.target_dec = Some(vec![t_dec]);
-                                    self.fused_solver.update_from_solution(
-                                        &synced_solution,
-                                        Some(img_timestamp),
-                                        true,
-                                    );
-                                } else {
-                                    warn!(
-                                        "Solver could not project sync RA/Dec to pixels (out of bounds?). Sync failed."
-                                    );
+                            active_sync = None;
+                            let projected = solution
+                                .target_x
+                                .as_ref()
+                                .and_then(|tx| tx.first().copied().flatten())
+                                .zip(
+                                    solution
+                                        .target_y
+                                        .as_ref()
+                                        .and_then(|ty| ty.first().copied().flatten()),
+                                );
+                            if let Some((x, y)) = projected {
+                                self.target_pixel = Some((x, y));
+                                self.save_target_pixel(self.target_pixel);
+                                self.mount_handle.notify_target_pixel_changed();
+                                if let Ok(mut state) = self.engine_state.write() {
+                                    state.target_pixel_x = Some(x);
+                                    state.target_pixel_y = Some(y);
                                 }
-                            }
+                                info!(
+                                    "Synced to target RA/Dec: ({}, {}). New target pixel: {:?}",
+                                    t_ra, t_dec, self.target_pixel
+                                );
 
-                            // Consume the fields
-                            self.shared_position
-                                .target_op
-                                .store(None, Ordering::Relaxed);
-                            self.shared_position
-                                .target_ra
-                                .store(None, Ordering::Relaxed);
-                            self.shared_position
-                                .target_dec
-                                .store(None, Ordering::Relaxed);
+                                // Use the synced values for reporting in this frame
+                                ra = t_ra;
+                                dec = t_dec;
+
+                                let mut synced_solution = solution.clone();
+                                synced_solution.target_ra = Some(vec![t_ra]);
+                                synced_solution.target_dec = Some(vec![t_dec]);
+                                self.fused_solver.update_from_solution(
+                                    &synced_solution,
+                                    Some(img_timestamp),
+                                    true,
+                                );
+                                self.clear_pending_sync_op();
+                            } else {
+                                self.fail_pending_sync(SyncFailureReason::OutOfBounds);
+                            }
                         }
 
                         debug!(
@@ -2004,6 +2148,13 @@ impl Engine {
                             && !self.config.is_adaptive_camera
                             && stacked_frames < MAX_STACKED_FRAMES
                             && (exp_time.as_micros() as u32) < MAX_VIRTUAL_EXPOSURE_US;
+
+                        if pending_sync.is_some() {
+                            self.record_sync_solve_failure(
+                                &mut active_sync,
+                                should_suppress_failure,
+                            );
+                        }
 
                         let solved_crop = if should_suppress_failure {
                             debug!(
@@ -2230,6 +2381,8 @@ pub fn calculate_hfr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     #[test]
     fn test_offset_angle_conversion_math() {
         // Test offset math against web converter output for standard position angle offsets.
@@ -2660,13 +2813,152 @@ mod tests {
 
     #[test]
     fn test_parse_pixel_coords() {
+        struct MemStorage(Mutex<HashMap<String, String>>);
+        impl PersistentStorage for MemStorage {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.lock().unwrap().get(key).cloned()
+            }
+            fn set(&self, key: &str, value: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), value.to_string());
+            }
+            fn remove(&self, key: &str) {
+                self.0.lock().unwrap().remove(key);
+            }
+        }
+
         assert_eq!(
             Engine::parse_pixel_coords("123.45, 678.9"),
-            Some((123.45, 678.9))
+            Some((123.45, 678.9, None))
         );
-        assert_eq!(Engine::parse_pixel_coords("0,0"), Some((0.0, 0.0)));
+        assert_eq!(
+            Engine::parse_pixel_coords("123.45, 678.9, 2.0"),
+            Some((123.45, 678.9, Some(2.0)))
+        );
+        assert_eq!(Engine::parse_pixel_coords("0,0"), Some((0.0, 0.0, None)));
         assert_eq!(Engine::parse_pixel_coords("invalid"), None);
-        assert_eq!(Engine::parse_pixel_coords("1,2,3"), None);
+        assert_eq!(Engine::parse_pixel_coords("1,2,0.5"), None);
+        assert_eq!(Engine::parse_pixel_coords("1,2,3,4"), None);
+
+        // Lossless 2.0x -> 1.0x -> 2.0x gnomonic rescaling (including out-of-frame at 2.0x)
+        let p_1x = (1760.0, 200.0);
+        let p_2x = Engine::rescale_target_pixel(p_1x, 2000.0, 1500.0, 1.0, 2.0);
+        assert_eq!(p_2x, (2520.0, -350.0));
+        assert_eq!(
+            Engine::rescale_target_pixel(p_2x, 2000.0, 1500.0, 2.0, 1.0),
+            p_1x
+        );
+
+        let cam_cfg = CameraConfig {
+            camera_type: CameraType::Internal {
+                id: "back".to_string(),
+            },
+            model: "Apple AVFoundation Camera".to_string(),
+            width: 2000,
+            height: 1500,
+            fps: 30,
+            crop: None,
+            initial_fov: None,
+        };
+        let storage = MemStorage(Mutex::new(HashMap::new()));
+        storage.set("target_pixel_internal_back", "1400.0,350.0,2.0");
+        assert_eq!(
+            Engine::load_target_pixel(
+                Some(&storage),
+                "target_pixel_internal_back",
+                Some(&cam_cfg),
+                1.0
+            ),
+            Some((1200.0, 550.0))
+        );
+        // Legacy 2-part entry loads unscaled at current start_zoom
+        storage.set("target_pixel_internal_back", "1400.0,350.0");
+        assert_eq!(
+            Engine::load_target_pixel(
+                Some(&storage),
+                "target_pixel_internal_back",
+                Some(&cam_cfg),
+                1.0
+            ),
+            Some((1400.0, 350.0))
+        );
+    }
+
+    #[test]
+    fn test_pending_sync_cas_failure() {
+        let (engine, engine_state) = create_test_engine(EngineConfig::default(), Some(20.0));
+        let mut active_sync = Some(((180.0, 45.0), 0));
+        engine
+            .shared_position
+            .target_ra
+            .store(Some(180.0), Ordering::Relaxed);
+        engine
+            .shared_position
+            .target_dec
+            .store(Some(45.0), Ordering::Relaxed);
+        engine
+            .shared_position
+            .target_op
+            .store(Some(TargetOp::Sync), Ordering::Release);
+
+        // Suppressed UVC stacking sub-frame and first 2 failures keep Sync armed
+        engine.record_sync_solve_failure(&mut active_sync, true);
+        assert_eq!(active_sync, Some(((180.0, 45.0), 0)));
+        engine.record_sync_solve_failure(&mut active_sync, false);
+        engine.record_sync_solve_failure(&mut active_sync, false);
+        assert_eq!(active_sync, Some(((180.0, 45.0), 2)));
+        assert_eq!(engine_state.read().unwrap().sync_failure_seq, 0);
+
+        // 3rd unsuppressed failure cancels Sync and emits SolveFailed
+        engine.record_sync_solve_failure(&mut active_sync, false);
+        assert_eq!(active_sync, None);
+        assert_eq!(
+            engine.shared_position.target_op.load(Ordering::Acquire),
+            None
+        );
+        {
+            let st = engine_state.read().unwrap();
+            assert_eq!(st.sync_failure_seq, 1);
+            assert_eq!(st.sync_failure_reason, Some(SyncFailureReason::SolveFailed));
+        }
+
+        // Out-of-bounds target on solved frame emits OutOfBounds
+        engine
+            .shared_position
+            .target_op
+            .store(Some(TargetOp::Sync), Ordering::Release);
+        engine.fail_pending_sync(SyncFailureReason::OutOfBounds);
+        {
+            let st = engine_state.read().unwrap();
+            assert_eq!(st.sync_failure_seq, 2);
+            assert_eq!(st.sync_failure_reason, Some(SyncFailureReason::OutOfBounds));
+        }
+
+        // Concurrent Slew posted before fail_pending_sync must not be clobbered or increment seq
+        engine
+            .shared_position
+            .target_ra
+            .store(Some(210.0), Ordering::Relaxed);
+        engine
+            .shared_position
+            .target_dec
+            .store(Some(50.0), Ordering::Relaxed);
+        engine
+            .shared_position
+            .target_op
+            .store(Some(TargetOp::Slew), Ordering::Release);
+        engine.fail_pending_sync(SyncFailureReason::OutOfBounds);
+        assert_eq!(
+            engine.shared_position.target_op.load(Ordering::Acquire),
+            Some(TargetOp::Slew)
+        );
+        assert_eq!(
+            engine.shared_position.target_ra.load(Ordering::Relaxed),
+            Some(210.0)
+        );
+        assert_eq!(engine_state.read().unwrap().sync_failure_seq, 2);
     }
 
     #[test]

@@ -564,7 +564,7 @@ async fn handle_put(
                 server
                     .shared_position
                     .target_op
-                    .store(Some(TargetOp::Slew), Ordering::Relaxed);
+                    .store(Some(TargetOp::Slew), Ordering::Release);
                 Json(AlpacaResponse::<()>::success(client_id, None)).into_response()
             } else {
                 Json(AlpacaResponse::<()>::error(
@@ -588,7 +588,7 @@ async fn handle_put(
                 server
                     .shared_position
                     .target_op
-                    .store(Some(TargetOp::Sync), Ordering::Relaxed);
+                    .store(Some(TargetOp::Sync), Ordering::Release);
                 Json(AlpacaResponse::<()>::success(client_id, None)).into_response()
             } else {
                 Json(AlpacaResponse::<()>::error(

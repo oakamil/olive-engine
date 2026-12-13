@@ -487,7 +487,7 @@ impl Lx200Controller {
                 .store(Some(j2000_dec), Ordering::Relaxed);
             self.shared_position
                 .target_op
-                .store(Some(TargetOp::Slew), Ordering::Relaxed);
+                .store(Some(TargetOp::Slew), Ordering::Release);
             "0".to_string()
         } else {
             "1No object#".to_string()
@@ -506,7 +506,7 @@ impl Lx200Controller {
                 .store(Some(j2000_dec), Ordering::Relaxed);
             self.shared_position
                 .target_op
-                .store(Some(TargetOp::Sync), Ordering::Relaxed);
+                .store(Some(TargetOp::Sync), Ordering::Release);
         }
         " M31 EX GAL MAG 3.5 SZ178.0'#".to_string()
     }
