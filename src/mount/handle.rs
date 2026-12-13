@@ -592,10 +592,13 @@ impl MountHandle {
         });
     }
 
-    /// Re-arms background mount sync after `target_pixel` eyepiece alignment changes.
+    /// Re-arms background mount sync and re-anchors active Target Lock after `target_pixel` changes.
     pub fn notify_target_pixel_changed(&self) {
         if !self.shared.is_enabled() {
             return;
+        }
+        if self.shared.connected.load(Ordering::Acquire) {
+            self.shared.set_wants_solve(true);
         }
         let _ = self.send_if_active(MountCmd::TargetPixelChanged);
     }

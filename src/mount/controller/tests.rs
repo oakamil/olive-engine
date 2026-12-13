@@ -497,7 +497,6 @@ fn test_sync_rejection_latch_and_start_tracking_before_sync() {
     assert_eq!(mock.lock().unwrap().sync_calls.len(), 1);
 
     handle.notify_target_pixel_changed();
-    sleep(Duration::from_millis(15));
     handle.on_solved(20.0, 20.0, ep);
     wait_for(|| mock.lock().unwrap().sync_calls.len() == 2);
 
@@ -1694,14 +1693,30 @@ fn test_target_lock_drift_confirmations_cooldown_toggle_and_tracking_preservatio
     assert!(mock.lock().unwrap().abort_calls >= 1);
     assert!(!handle.is_target_lock_armed());
 
-    // 8) TargetPixelChanged disarms Target Lock without moving motors.
+    // 8) TargetPixelChanged keeps Target Lock armed without moving motors, re-anchors onto the
+    //    aligned reticle's solved sky coordinate (even across > 2.0° wide-FOV Tuner shifts),
+    //    and continues re-centering subsequent drift around that aligned coordinate.
     handle.goto(120.0, 20.0);
     tm.wait_centering_ready();
     tm.solve_at(120.0, 20.0);
-    wait_for(|| handle.is_target_lock_armed());
+    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    let gotos_before_align = mock.lock().unwrap().goto_calls.len();
+    let syncs_before_align = mock.lock().unwrap().sync_calls.len();
     handle.notify_target_pixel_changed();
-    wait_for(|| !handle.is_target_lock_armed());
-    assert_eq!(tm.state(), MountUiState::Tracking);
+    tm.solve_at(124.0, 20.0);
+    wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_align);
+    assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_before_align);
+    assert!(handle.is_target_lock_armed());
+
+    sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+        tm.solve_at(124.2, 20.0);
+    }
+    wait_for(|| {
+        mock.lock().unwrap().goto_calls.len() == gotos_before_align + 1 && tm.is_centering_ready()
+    });
+    tm.solve_at(124.0, 20.0);
+    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
 
     tm.stop();
 }
@@ -1897,8 +1912,8 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
     sleep(Duration::from_millis(80));
     assert_drift_recenters_to(100.0);
 
-    // 2) App & hand-controller nudges (<= 2°) re-lock onto the nudged sky position, > 2° disarms,
-    //    and clear_target() / tracking-stop disarm both post-relock and mid-movement.
+    // 2) App & hand-controller movements (including > 2° slews) re-lock onto the settled sky
+    //    position, and clear_target() / tracking-stop disarm both post-relock and mid-movement.
     handle.manual_slew(1, 0, 5);
     wait_for(|| tm.state() == MountUiState::Slewing);
     handle.stop_manual_slew();
@@ -1917,26 +1932,18 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
     sleep(fast_timings().poll_interval_slewing * 2);
     set_hc(false);
     tm.wait_tracking_settled();
-    verify_relocked_at(100.6);
+    verify_relocked_at(105.0);
 
     handle.clear_target();
     wait_for(|| !handle.is_target_lock_armed());
 
-    arm_at(100.6);
-    handle.manual_slew(1, 0, 9);
-    wait_for(|| tm.state() == MountUiState::Slewing);
-    handle.stop_manual_slew();
-    tm.wait_tracking_settled();
-    tm.solve_at(105.0, 20.0);
-    wait_for(|| !handle.is_target_lock_armed());
-
-    arm_at(100.6);
+    arm_at(105.0);
     set_hc(true);
     tm.wait_state(MountUiState::Slewing);
     handle.clear_target();
     set_hc(false);
     tm.wait_tracking_settled();
-    tm.solve_at(100.8, 20.0);
+    tm.solve_at(105.2, 20.0);
     assert!(!handle.is_target_lock_armed());
 
     arm_at(100.8);

@@ -196,7 +196,10 @@ impl MountController {
                                 .is_some_and(|s| self.can_hold_target_lock_in_idle(&s));
                         let err_deg =
                             angular_separation_deg(ra_j2000, dec_j2000, target.0, target.1);
-                        if !active || err_deg > TARGET_LOCK_MAX_DRIFT_DEG {
+                        if !active
+                            || (!self.target_lock.relock_on_sync
+                                && err_deg > TARGET_LOCK_MAX_DRIFT_DEG)
+                        {
                             if active && self.keep_target_centered_enabled() {
                                 info!(
                                     "Skipping Target Lock re-arm: {:.2}° from target (> {:.1}°)",
@@ -209,7 +212,7 @@ impl MountController {
                             self.target_lock.relock_on_sync = false;
                             self.arm_target_lock((ra_j2000, dec_j2000), seq);
                             if self.handle.is_target_lock_armed() {
-                                info!("Target Lock re-armed at manually adjusted position");
+                                info!("Target Lock re-armed at updated position");
                             }
                         } else {
                             self.target_lock.last_recenter_at = Some(Instant::now());

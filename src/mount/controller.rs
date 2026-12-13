@@ -467,7 +467,11 @@ impl MountController {
                 epoch,
             } => self.handle_solved(ra_j2000, dec_j2000, epoch),
             MountCmd::TargetPixelChanged => {
-                self.clear_target_lock();
+                if self.target_lock.target.is_some() && matches!(self.state, ControllerState::Idle)
+                {
+                    self.target_lock.relock_on_sync = true;
+                    self.target_lock.reset_confirmations();
+                }
                 self.rearm_bg_sync();
                 self.update_wants_solve();
             }
@@ -1128,6 +1132,7 @@ impl MountController {
         self.hc_slewing = false;
         self.state = ControllerState::Disconnected;
         self.target_lock.target = None;
+        self.target_lock.relock_on_sync = false;
         if let Some((target_j2000, seq)) = reconnect_target {
             self.arm_target_lock(target_j2000, seq);
         }
