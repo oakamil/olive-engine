@@ -18,7 +18,8 @@ impl MountController {
     /// command is rejected or ignored without disturbing the ongoing operation.
     pub(super) fn preserve_active_seq(&mut self, incoming_seq: u64) {
         let armed = self.keep_target_centered_enabled() && !self.tracking_paused;
-        let has_lock = self.target_lock.target.is_some();
+        let has_lock = self.target_lock.target.is_some()
+            && !matches!(self.state, ControllerState::ManualSlewing { .. });
         if !self.handle.with_current_seq(incoming_seq, || {
             if has_lock {
                 self.handle.set_target_lock_armed(armed);
@@ -76,8 +77,8 @@ impl MountController {
         }
         self.hc_slewing = false;
         self.state = ControllerState::Idle;
-        self.update_wants_solve();
         self.handle.set_state_and_notice(ui_state, notice);
+        self.update_wants_solve();
     }
 
     pub(super) fn finish_goto_tracking(&mut self, ui_state: MountUiState, notice: Option<String>) {
@@ -447,6 +448,11 @@ impl MountController {
                 }
                 _ => false,
             };
+            let relock = if was_tracking && self.is_target_lock_active() {
+                self.target_lock.target
+            } else {
+                None
+            };
             self.clear_target_lock();
             if self
                 .abort_active_and_unpark("Abort before manual slew failed")
@@ -473,6 +479,11 @@ impl MountController {
                 st.is_slewing = true;
                 st.is_tracking = false;
                 st.at_zero = false;
+            }
+            if let Some((tgt, _)) = relock {
+                let seq = pending_start_seq.unwrap_or_else(|| self.handle.cmd_seq());
+                self.target_lock.target = Some((tgt, seq));
+                self.target_lock.relock_on_sync = true;
             }
             self.state = ControllerState::ManualSlewing {
                 applied: goal,
@@ -501,6 +512,11 @@ impl MountController {
             self.rearm_bg_sync();
             self.next_poll_at = Instant::now();
             self.settle_tracking_or_paused_idle(was_tracking, true, None);
+            if !self.tracking_paused
+                && let Some((tgt, seq)) = self.target_lock.target
+            {
+                self.arm_target_lock(tgt, seq);
+            }
         } else {
             // Clear any orphaned optimistic fence/seq from a tap-and-release or deadman expiry
             // that completed before `sync_manual_slew()` entered `ManualSlewing`.

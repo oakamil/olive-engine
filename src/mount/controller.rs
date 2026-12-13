@@ -39,8 +39,8 @@ use solve::{MAX_CENTERING_PASSES, TARGET_LOCK_MIN_RECENTER_INTERVAL};
 
 const DEFAULT_POLL_INTERVAL_SLEWING: Duration = Duration::from_millis(200);
 const DEFAULT_POLL_INTERVAL_IDLE: Duration = Duration::from_millis(500);
-const DEFAULT_COARSE_START_GRACE: Duration = Duration::from_millis(400);
-const DEFAULT_FINE_START_GRACE: Duration = Duration::from_millis(400);
+const DEFAULT_COARSE_START_GRACE: Duration = Duration::from_millis(1_200);
+const DEFAULT_FINE_START_GRACE: Duration = Duration::from_millis(1_200);
 const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MIN_SOLVE_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_SOLVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,7 +60,7 @@ enum DisconnectMode {
     Teardown,
     /// Link lost: preserves calibrated Class B model and active GoTo/Target Lock target, skips abort on dead link, schedules exponential backoff.
     Reconnect,
-    /// App backgrounded: preserves calibrated Class B model, aborts active motion/host-tracking, pauses reconnects.
+    /// App backgrounded: preserves calibrated Class B model and active Target Lock, aborts active motion/host-tracking, pauses reconnects.
     Suspend,
 }
 
@@ -102,6 +102,8 @@ enum ControllerState {
 #[derive(Default)]
 struct TargetLockState {
     target: Option<((f64, f64), u64)>,
+    drift_margin_deg: f64,
+    relock_on_sync: bool,
     last_recenter_at: Option<Instant>,
     drift_confirmations: u8,
     jump_confirmations: u8,
@@ -351,7 +353,9 @@ impl MountController {
             ControllerState::Idle => {
                 self.driver_needs_calibration()
                     || self.is_target_lock_active()
-                    || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
+                    || (!self.tracking_paused
+                        && ((self.needs_bg_sync && !self.sync_rejected)
+                            || self.handle.telemetry().state == MountUiState::TrackingNoSolve))
             }
             ControllerState::Disconnected
             | ControllerState::Slewing { .. }
@@ -516,6 +520,7 @@ impl MountController {
                 self.handle.set_target_lock_armed(false);
                 self.update_wants_solve();
             } else if !paused
+                && !matches!(self.state, ControllerState::ManualSlewing { .. })
                 && let Some((tgt, seq)) = self.target_lock.target
                 && !self.handle.is_target_lock_armed()
             {
@@ -674,9 +679,17 @@ impl MountController {
 
     fn check_solve_deadlines(&mut self, now: Instant) -> bool {
         match self.state {
-            ControllerState::WaitingPostStopSolve { deadline, .. } if now >= deadline => {
+            ControllerState::WaitingPostStopSolve {
+                target_j2000,
+                seq,
+                deadline,
+                ..
+            } if now >= deadline => {
                 warn!("Mount centering timed out waiting for plate solve; tracking open-loop");
-                self.clear_target_lock();
+                if !self.sync_rejected {
+                    self.needs_bg_sync = true;
+                }
+                self.arm_target_lock(target_j2000, seq);
                 self.finish_goto_tracking(
                     MountUiState::TrackingNoSolve,
                     Some("Centering timed out (no plate solve) — tracking open-loop".to_string()),
@@ -1091,7 +1104,7 @@ impl MountController {
         self.hc_slewing = false;
         self.site_synced = false;
         self.last_passive_sample = None;
-        let reconnect_target = (mode == DisconnectMode::Reconnect && !self.tracking_paused)
+        let reconnect_target = (mode != DisconnectMode::Teardown && !self.tracking_paused)
             .then(|| match self.state {
                 ControllerState::Slewing {
                     target_j2000, seq, ..
@@ -1099,7 +1112,8 @@ impl MountController {
                 | ControllerState::WaitingPostStopSolve {
                     target_j2000, seq, ..
                 } => Some((target_j2000, seq)),
-                _ => self.target_lock.target,
+                ControllerState::Idle | ControllerState::Disconnected => self.target_lock.target,
+                _ => None,
             })
             .flatten();
         self.state = ControllerState::Disconnected;

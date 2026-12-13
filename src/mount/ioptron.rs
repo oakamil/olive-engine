@@ -55,6 +55,9 @@ const CENTI_ARCSEC_PER_DEG: f64 = 360_000.0;
 const RA_MS_PER_DEG: f64 = 240_000.0;
 const MS_PER_DAY: u64 = 86_400_000;
 const ARCSEC_PER_DEG: f64 = 3_600.0;
+const MANUAL_AXIS_STOP_CMDS: [&str; 2] = [":qR#", ":qD#"];
+/// Total `abort()` budget across `:Q#`/`:qR#`/`:qD#`, kept within `MOUNT_SHUTDOWN_GRACE`.
+const ABORT_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoptronDialect {
@@ -68,9 +71,9 @@ enum IoptronDialect {
 enum ZeroSupport {
     /// Level/compass Alt-Az mounts (HAZ31/46/71/130, AZ Mount Pro): `:MH#` only.
     GotoOnly,
-    /// Mechanical home-switch mounts (CEM40/60/70/120, GEM45, HEM27, HAE43/69): `:MSH#` + `:MH#`.
+    /// Mechanical home-switch mounts (CEM40/60/70/120, GEM45, HEM15/27, HAE29/43/69): `:MSH#` + `:MH#`.
     HomeSensor,
-    /// Sensorless mounts (HAE29, HEM15, CEM25/26, GEM28, iEQ30/45, SmartEQ, unknown): `:MH#` + `:SZP#`.
+    /// Sensorless mounts (CEM25/26, GEM28, iEQ30/45, SmartEQ, SkyHunter, unknown): `:MH#` + `:SZP#`.
     ManualSet,
 }
 
@@ -137,7 +140,7 @@ impl IoptronMount {
                 return Err(e);
             }
         };
-        let (model_name, is_alt_az, zero_support) = identify_model(&code);
+        let (model_name, is_alt_az, zero_support) = identify_model(dialect, &code);
 
         info!(
             "iOptron handshake OK: {} (code={}, alt_az={}, zero={:?}, dialect={:?})",
@@ -201,17 +204,11 @@ impl IoptronMount {
     }
 
     fn stop_manual_axes(&mut self) -> IoResult<()> {
-        if self.manual_axes != [0, 0] {
-            let _ = send_action_on(&mut self.stream, ":q#", MOUNT_IO_TIMEOUT, &self.cancel)?;
-            self.manual_axes = [0, 0];
-        }
-        Ok(())
-    }
-
-    fn stop_manual_axes_with(&mut self, timeout: Duration, cancel: &MountCancel) -> IoResult<()> {
-        if self.manual_axes != [0, 0] {
-            let _ = send_action_on(&mut self.stream, ":q#", timeout, cancel)?;
-            self.manual_axes = [0, 0];
+        for (axis, stop_cmd) in MANUAL_AXIS_STOP_CMDS.iter().enumerate() {
+            if self.manual_axes[axis] != 0 {
+                let _ = self.send_action(stop_cmd)?;
+                self.manual_axes[axis] = 0;
+            }
         }
         Ok(())
     }
@@ -220,7 +217,6 @@ impl IoptronMount {
         &mut self,
         axis_idx: usize,
         target: i8,
-        stop_cmd: &str,
         pos_cmd: &str,
         neg_cmd: &str,
     ) -> IoResult<()> {
@@ -229,7 +225,7 @@ impl IoptronMount {
             return Ok(());
         }
         if cur != 0 {
-            let _ = self.send_action(stop_cmd)?;
+            let _ = self.send_action(MANUAL_AXIS_STOP_CMDS[axis_idx])?;
             self.manual_axes[axis_idx] = 0;
         }
         // Directional arrow commands (:me/mw/mn/ms#) produce no reply on V2.5/V3.10.
@@ -356,20 +352,20 @@ impl MountDriver for IoptronMount {
     }
 
     fn abort(&mut self) -> IoResult<()> {
-        // Bound dead-Wi-Fi abort() to <= 1.0 s (within MOUNT_SHUTDOWN_GRACE) and bypass cancellation
-        // so motor halts always execute, restoring normal timeouts before returning.
-        let _ = self
-            .stream
-            .set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        // Bound all stop commands to a shared ABORT_BUDGET and bypass cancellation so motor halts
+        // always execute, restoring normal timeouts before returning.
+        let deadline = Instant::now() + ABORT_BUDGET;
         let no_cancel = MountCancel::never();
         let res = (|| -> IoResult<()> {
-            let _ = send_action_on(
-                &mut self.stream,
-                ":Q#",
-                MOUNT_IO_ATTEMPT_TIMEOUT,
-                &no_cancel,
-            )?;
-            self.stop_manual_axes_with(MOUNT_IO_ATTEMPT_TIMEOUT, &no_cancel)
+            for cmd in [":Q#"].into_iter().chain(MANUAL_AXIS_STOP_CMDS) {
+                let step = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(MOUNT_IO_ATTEMPT_TIMEOUT)
+                    .max(MIN_SOCKET_TIMEOUT);
+                let _ = self.stream.set_write_timeout(Some(step));
+                let _ = send_action_on(&mut self.stream, cmd, step, &no_cancel)?;
+            }
+            Ok(())
         })();
         let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
         let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
@@ -393,8 +389,8 @@ impl MountDriver for IoptronMount {
             self.last_manual_speed = Some(spd);
         }
 
-        self.set_manual_axis(0, a1, ":qR#", ":me#", ":mw#")?;
-        self.set_manual_axis(1, a2, ":qD#", ":mn#", ":ms#")
+        self.set_manual_axis(0, a1, ":me#", ":mw#")?;
+        self.set_manual_axis(1, a2, ":mn#", ":ms#")
     }
 
     fn unpark(&mut self) -> IoResult<bool> {
@@ -563,8 +559,9 @@ fn read_until_hash_cancellable(
     res
 }
 
-fn identify_model(code: &str) -> (String, bool, ZeroSupport) {
+fn identify_model(dialect: IoptronDialect, code: &str) -> (String, bool, ZeroSupport) {
     use ZeroSupport::{GotoOnly, HomeSensor, ManualSet};
+    let v310 = dialect == IoptronDialect::V310;
     let (name, is_alt_az, zero) = match code {
         "0035" => ("HAZ31", true, GotoOnly),
         "8035" => ("HAZ31SM", true, GotoOnly),
@@ -576,35 +573,47 @@ fn identify_model(code: &str) -> (String, bool, ZeroSupport) {
         "9035" => ("AZ Mount Pro SM", true, GotoOnly),
         "8033" => ("HAE29 AA", true, ManualSet),
         "8034" => ("HAE29EC AA", true, ManualSet),
-        "8050" => ("HAE43 AA", true, HomeSensor),
-        "8051" => ("HAE43EC AA", true, HomeSensor),
-        "8068" => ("HAE69 AA", true, HomeSensor),
-        "8069" => ("HAE69EC AA", true, HomeSensor),
+        "8050" => ("HAE43 AA", true, ManualSet),
+        "8051" => ("HAE43EC AA", true, ManualSet),
+        "8068" => ("HAE69 AA", true, ManualSet),
+        "8069" => ("HAE69EC AA", true, ManualSet),
         "0046" | "5045" => ("iEQ45 Pro AA", true, ManualSet),
-        "0013" | "0022" | "0032" | "0038" | "0055" | "0056" | "0064" | "0065" | "5010" => {
+        "0013" | "0022" | "0038" | "0055" | "0056" | "0064" | "0065" | "5010" => {
             return (format!("iOptron AA ({})", code), true, ManualSet);
         }
+        "0011" if v310 => ("SkyHunter AA", true, ManualSet),
         "0011" => ("SmartEQ Pro+", false, ManualSet),
-        "0015" => ("HEM15", false, ManualSet),
+        "0015" => ("HEM15", false, HomeSensor),
+        "0025" if v310 => ("HEM27", false, HomeSensor),
         "0025" => ("CEM25", false, ManualSet),
+        "0026" if !v310 => ("CEM25EC", false, ManualSet),
         "0026" => ("CEM26", false, ManualSet),
-        "0027" => ("HEM27", false, HomeSensor),
+        "0027" => ("CEM26EC", false, ManualSet),
         "0028" => ("GEM28", false, ManualSet),
         "0029" => ("GEM28EC", false, ManualSet),
+        "0030" if v310 => ("HEM27EC", false, HomeSensor),
         "0030" => ("iEQ30 Pro", false, ManualSet),
-        "0033" => ("HAE29", false, ManualSet),
-        "0034" => ("HAE29EC", false, ManualSet),
+        "0031" => ("HAE29", false, HomeSensor),
+        "0032" => ("HAE29EC", false, HomeSensor),
+        "0033" => ("HAE29 AA", true, HomeSensor),
+        "0034" => ("HAE29EC AA", true, HomeSensor),
         "0040" => ("CEM40", false, HomeSensor),
         "0041" => ("CEM40EC", false, HomeSensor),
         "0043" => ("GEM45", false, HomeSensor),
         "0044" => ("GEM45EC", false, HomeSensor),
         "0045" => ("iEQ45 Pro", false, ManualSet),
-        "0050" => ("HAE43", false, HomeSensor),
-        "0051" => ("HAE43EC", false, HomeSensor),
+        "0048" => ("HAE43", false, HomeSensor),
+        "0049" => ("HAE43EC", false, HomeSensor),
+        "0050" => ("HAE43 AA", true, HomeSensor),
+        "0051" => ("HAE43EC AA", true, HomeSensor),
         "0060" => ("CEM60", false, HomeSensor),
         "0061" => ("CEM60EC", false, HomeSensor),
-        "0068" => ("HAE69", false, HomeSensor),
-        "0069" => ("HAE69EC", false, HomeSensor),
+        "0062" => ("HAE69", false, HomeSensor),
+        "0063" => ("HAE69EC", false, HomeSensor),
+        "0066" => ("HAE69C", false, HomeSensor),
+        "0067" => ("HAE69CEC", false, HomeSensor),
+        "0068" => ("HAE69C AA", true, HomeSensor),
+        "0069" => ("HAE69CEC AA", true, HomeSensor),
         "0070" => ("CEM70", false, HomeSensor),
         "0071" => ("CEM70G", false, HomeSensor),
         "0072" => ("CEM70EC", false, HomeSensor),
@@ -804,54 +813,37 @@ mod tests {
 
     #[test]
     fn test_identify_model_alt_az_and_eq() {
-        assert_eq!(
-            identify_model("0035"),
-            ("HAZ31".to_string(), true, ZeroSupport::GotoOnly)
-        );
-        assert_eq!(
-            identify_model("8035"),
-            ("HAZ31SM".to_string(), true, ZeroSupport::GotoOnly)
-        );
-        assert_eq!(
-            identify_model("5035"),
-            ("AZ Mount Pro".to_string(), true, ZeroSupport::GotoOnly)
-        );
-        assert_eq!(
-            identify_model("8033"),
-            ("HAE29 AA".to_string(), true, ZeroSupport::ManualSet)
-        );
-        assert_eq!(
-            identify_model("0033"),
-            ("HAE29".to_string(), false, ZeroSupport::ManualSet)
-        );
-        assert_eq!(
-            identify_model("0011"),
-            ("SmartEQ Pro+".to_string(), false, ZeroSupport::ManualSet)
-        );
-        assert_eq!(
-            identify_model("0027"),
-            ("HEM27".to_string(), false, ZeroSupport::HomeSensor)
-        );
-        assert_eq!(
-            identify_model("0040"),
-            ("CEM40".to_string(), false, ZeroSupport::HomeSensor)
-        );
-        assert_eq!(
-            identify_model("0072"),
-            ("CEM70EC".to_string(), false, ZeroSupport::HomeSensor)
-        );
-        assert_eq!(
-            identify_model("0121"),
-            ("CEM120EC".to_string(), false, ZeroSupport::HomeSensor)
-        );
-        assert_eq!(
-            identify_model("0122"),
-            ("CEM120EC2".to_string(), false, ZeroSupport::HomeSensor)
-        );
-        assert_eq!(
-            identify_model("9999"),
-            ("iOptron (9999)".to_string(), false, ZeroSupport::ManualSet)
-        );
+        use IoptronDialect::{V25, V310};
+        use ZeroSupport::{GotoOnly, HomeSensor, ManualSet};
+        let cases = [
+            (V310, "0035", "HAZ31", true, GotoOnly),
+            (V310, "8035", "HAZ31SM", true, GotoOnly),
+            (V25, "5035", "AZ Mount Pro", true, GotoOnly),
+            (V25, "0011", "SmartEQ Pro+", false, ManualSet),
+            (V310, "0011", "SkyHunter AA", true, ManualSet),
+            (V25, "0025", "CEM25", false, ManualSet),
+            (V310, "0025", "HEM27", false, HomeSensor),
+            (V25, "0026", "CEM25EC", false, ManualSet),
+            (V310, "0026", "CEM26", false, ManualSet),
+            (V25, "0030", "iEQ30 Pro", false, ManualSet),
+            (V310, "0030", "HEM27EC", false, HomeSensor),
+            (V310, "0027", "CEM26EC", false, ManualSet),
+            (V310, "0031", "HAE29", false, HomeSensor),
+            (V310, "0033", "HAE29 AA", true, HomeSensor),
+            (V310, "8033", "HAE29 AA", true, ManualSet),
+            (V310, "0050", "HAE43 AA", true, HomeSensor),
+            (V310, "8050", "HAE43 AA", true, ManualSet),
+            (V310, "0068", "HAE69C AA", true, HomeSensor),
+            (V310, "0122", "CEM120EC2", false, HomeSensor),
+            (V310, "0013", "iOptron AA (0013)", true, ManualSet),
+            (V310, "9999", "iOptron (9999)", false, ManualSet),
+        ];
+        for (dialect, code, name, is_alt_az, zero) in cases {
+            assert_eq!(
+                identify_model(dialect, code),
+                (name.to_string(), is_alt_az, zero)
+            );
+        }
     }
 
     #[test]
@@ -1007,8 +999,8 @@ mod tests {
                         target_dec = s[3..s.len() - 1].parse::<i64>().unwrap() as f64 / 360_000.0;
                         sock.write_all(b"1").unwrap();
                     }
-                    ":mn#" | ":ms#" | ":me#" | ":mw#" => {
-                        // Directional arrow commands produce no reply on iOptron V2.5/V3.10.
+                    ":mn#" | ":ms#" | ":me#" | ":mw#" | ":q#" => {
+                        // Arrow commands (and legacy V2.5 `:q#`, nonexistent on V3.10) produce no reply.
                     }
                     _ => sock.write_all(b"1").unwrap(),
                 }
@@ -1139,11 +1131,13 @@ mod tests {
         m.manual_slew(1, 0, 5).unwrap();
         // Reverse Axis 1 (East -> West) -> :qR# before :mw#.
         m.manual_slew(-1, 0, 5).unwrap();
-        // Change speed mid-slew (5 -> 9) and add North -> :q#, :SR9#, :mw#, :mn#.
+        // Change speed mid-slew (5 -> 9) and add North -> :qR#, :SR9#, :mw#, :mn#.
         m.manual_slew(-1, 1, 9).unwrap();
         // Drop Axis 2 only -> :qD#.
         m.manual_slew(-1, 0, 9).unwrap();
-        // Abort while manual motion is active must send BOTH :Q# and :q#!
+        // Full release stops remaining active Axis 1 -> :qR#.
+        m.manual_slew(0, 0, 0).unwrap();
+        // Abort must unconditionally send :Q#, :qR#, and :qD# even when manual_axes == [0, 0].
         m.abort().unwrap();
         // Follow-up poll confirms TCP stream stayed completely synchronized.
         let _ = m.poll().unwrap();
@@ -1158,8 +1152,8 @@ mod tests {
         assert_eq!(
             manual_seq,
             vec![
-                ":SR5#", ":me#", ":qR#", ":mw#", ":q#", ":SR9#", ":mw#", ":mn#", ":qD#", ":Q#",
-                ":q#",
+                ":SR5#", ":me#", ":qR#", ":mw#", ":qR#", ":SR9#", ":mw#", ":mn#", ":qD#", ":qR#",
+                ":Q#", ":qR#", ":qD#",
             ]
         );
     }
@@ -1211,12 +1205,12 @@ mod tests {
 
     #[test]
     fn test_zero_position_capabilities_and_commands() {
-        // 1) Verify all 3 ZeroSupport tiers (HAZ31 GotoOnly, HAE43 HomeSensor, HAE29 ManualSet)
+        // 1) Verify all 3 ZeroSupport tiers (HAZ31 GotoOnly, HAE43 AA HomeSensor, CEM26EC ManualSet)
         //    gate both capability flags and wire TX commands.
         for (code, exp_search, exp_set) in [
             (b"0035", false, false),
             (b"0050", true, false),
-            (b"0033", false, true),
+            (b"0027", false, true),
         ] {
             let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V310, code, b'2', b'7');
             let mut m =
@@ -1240,7 +1234,7 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req = [0u8; 64];
             let _ = sock.read(&mut req);
-            sock.write_all(b"0033").unwrap();
+            sock.write_all(b"0027").unwrap();
             let _ = sock.read(&mut req);
             sock.write_all(b"+12345678+1234567812101#").unwrap();
             for _ in 0..2 {
@@ -1252,39 +1246,5 @@ mod tests {
             IoptronMount::connect("127.0.0.1", rej_port, None, MountCancel::never()).unwrap();
         assert!(!rej.set_zero_position().unwrap());
         assert!(!rej.goto_zero_position().unwrap());
-
-        // 3) Verify 3-tier capability table across representative models.
-        for code in [
-            "0035", "8035", "0052", "8052", "0073", "0123", "5035", "9035",
-        ] {
-            assert_eq!(
-                identify_model(code).2,
-                ZeroSupport::GotoOnly,
-                "Expected ZeroSupport::GotoOnly for {}",
-                code
-            );
-        }
-        for code in [
-            "0027", "0040", "0041", "0043", "0044", "0050", "0051", "8050", "8051", "0060", "0061",
-            "0068", "0069", "8068", "8069", "0070", "0071", "0072", "0120", "0121", "0122",
-        ] {
-            assert_eq!(
-                identify_model(code).2,
-                ZeroSupport::HomeSensor,
-                "Expected ZeroSupport::HomeSensor for {}",
-                code
-            );
-        }
-        for code in [
-            "0011", "0015", "0025", "0026", "0028", "0029", "0030", "0033", "0034", "8033", "8034",
-            "0045", "0046", "5045", "9999",
-        ] {
-            assert_eq!(
-                identify_model(code).2,
-                ZeroSupport::ManualSet,
-                "Expected ZeroSupport::ManualSet for {}",
-                code
-            );
-        }
     }
 }

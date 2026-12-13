@@ -18,6 +18,7 @@ use super::{ControllerState, MountController};
 pub(super) const GOTO_CENTERING_TOLERANCE_DEG: f64 = 1.0 / 60.0;
 const BG_SYNC_TOLERANCE_DEG: f64 = 3.0 / 60.0;
 const TARGET_LOCK_DRIFT_THRESHOLD_DEG: f64 = 3.0 / 60.0;
+const TARGET_LOCK_STALL_MARGIN_DEG: f64 = 2.0 / 60.0;
 const TARGET_LOCK_MAX_DRIFT_DEG: f64 = 2.0; // Disarm Target Lock on >2° manual clutch move
 pub(super) const TARGET_LOCK_CONFIRM_SOLVES: u8 = 3;
 pub(super) const TARGET_LOCK_MIN_RECENTER_INTERVAL: Duration = Duration::from_secs(10);
@@ -63,6 +64,8 @@ impl MountController {
 
     pub(super) fn clear_target_lock(&mut self) {
         self.target_lock.target = None;
+        self.target_lock.drift_margin_deg = 0.0;
+        self.target_lock.relock_on_sync = false;
         self.target_lock.reset_confirmations();
         self.handle.set_target_lock_armed(false);
         self.update_wants_solve();
@@ -182,7 +185,7 @@ impl MountController {
                     if self.driver.is_none() {
                         return;
                     }
-                    if let Some((target, _)) = self.target_lock.target {
+                    if let Some((target, seq)) = self.target_lock.target {
                         let sync_ok = !self.sync_rejected || self.sky_offset.is_some();
                         let active = sync_ok
                             && self.is_driver_calibrated()
@@ -194,16 +197,32 @@ impl MountController {
                         if !active || err_deg > TARGET_LOCK_MAX_DRIFT_DEG {
                             if active && self.keep_target_centered_enabled() {
                                 info!(
-                                    "Skipping Target Lock re-arm after reconnect: {:.2}° from target (> {:.1}°)",
+                                    "Skipping Target Lock re-arm: {:.2}° from target (> {:.1}°)",
                                     err_deg, TARGET_LOCK_MAX_DRIFT_DEG
                                 );
                             }
                             self.clear_target_lock();
+                        } else if self.target_lock.relock_on_sync {
+                            self.target_lock.drift_margin_deg = 0.0;
+                            self.target_lock.relock_on_sync = false;
+                            self.arm_target_lock((ra_j2000, dec_j2000), seq);
+                            if self.handle.is_target_lock_armed() {
+                                info!("Target Lock re-armed at manually adjusted position");
+                            }
                         } else {
                             self.target_lock.last_recenter_at = Some(Instant::now());
                         }
                     }
                     return;
+                }
+                if self.handle.telemetry().state == MountUiState::TrackingNoSolve
+                    && self
+                        .last_status
+                        .is_some_and(|s| s.is_actively_tracking_sky())
+                {
+                    self.handle
+                        .set_state_and_notice(MountUiState::Tracking, None);
+                    self.update_wants_solve();
                 }
                 if self.is_target_lock_active() {
                     self.handle_target_lock_solve(ra_j2000, dec_j2000);
@@ -276,7 +295,10 @@ impl MountController {
                 }
             }
             self.needs_bg_sync = false;
-            if err_deg <= TARGET_LOCK_DRIFT_THRESHOLD_DEG {
+            let margin_deg =
+                (err_deg + TARGET_LOCK_STALL_MARGIN_DEG - TARGET_LOCK_DRIFT_THRESHOLD_DEG).max(0.0);
+            if TARGET_LOCK_DRIFT_THRESHOLD_DEG + margin_deg <= TARGET_LOCK_MAX_DRIFT_DEG {
+                self.target_lock.drift_margin_deg = margin_deg;
                 self.arm_target_lock(target_j2000, seq);
             } else {
                 self.clear_target_lock();
@@ -507,8 +529,9 @@ impl MountController {
             return;
         }
 
+        let threshold_deg = TARGET_LOCK_DRIFT_THRESHOLD_DEG + self.target_lock.drift_margin_deg;
         let err_deg = angular_separation_deg(solved_ra_j2000, solved_dec_j2000, target.0, target.1);
-        if err_deg <= TARGET_LOCK_DRIFT_THRESHOLD_DEG {
+        if err_deg <= threshold_deg {
             self.target_lock.reset_confirmations();
             return;
         }
@@ -581,7 +604,7 @@ impl MountController {
 
         info!(
             "Target Lock drift {:.3}° > {:.3}°; syncing and issuing fine recenter",
-            err_deg, TARGET_LOCK_DRIFT_THRESHOLD_DEG
+            err_deg, threshold_deg
         );
         self.issue_fine_recenter(
             (solved_ra_jnow, solved_dec_jnow),
@@ -690,6 +713,7 @@ impl MountController {
         );
         if mount_err < BG_SYNC_TOLERANCE_DEG {
             self.needs_bg_sync = false;
+            self.sky_offset = None;
             self.update_wants_solve();
             if self.handle.telemetry().state == MountUiState::TrackingNoSolve {
                 self.handle
@@ -758,8 +782,16 @@ impl MountController {
                         rej.offset_deg,
                     );
                 }
-                self.update_wants_solve();
-                let cur_state = self.handle.telemetry().state;
+                let cur_state = match self.handle.telemetry().state {
+                    MountUiState::TrackingNoSolve
+                        if self
+                            .last_status
+                            .is_some_and(|s| s.is_actively_tracking_sky()) =>
+                    {
+                        MountUiState::Tracking
+                    }
+                    s => s,
+                };
                 self.handle.set_state_and_notice(
                     cur_state,
                     Some(format!(
@@ -767,6 +799,7 @@ impl MountController {
                         rej.offset_deg
                     )),
                 );
+                self.update_wants_solve();
             }
             Err(e) => {
                 self.log_io_error("Background mount sync I/O error", &e);
