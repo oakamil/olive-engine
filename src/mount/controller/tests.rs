@@ -432,42 +432,33 @@ fn test_closed_loop_goto_stale_epoch_and_single_fine_pass() {
 }
 
 #[test]
-fn test_cloud_timeout_fallback_and_no_surprise_slew() {
+fn test_delayed_post_slew_solve_tracks_open_loop_and_completes_large_correction() {
     let mock = MockMountState::idle_tracking(true, 50.0, 10.0);
     let tm = start_mock_controller(mock.clone(), fast_timings());
     let handle = &tm.handle;
 
     mock.lock().unwrap().slew_polls_remaining = 1;
     handle.goto(60.0, 15.0);
+    tm.wait_centering_ready();
+    assert!(mock.lock().unwrap().status.is_tracking);
 
-    tm.wait_state(MountUiState::TrackingNoSolve);
-    assert!(!handle.is_goto_active());
-    assert!(handle.is_target_lock_armed());
+    // Remain in Centering (open-loop tracking, Target Lock not yet armed) well past min_solve_timeout
+    // while plate solving is unavailable (e.g. camera cap closed or clouds).
+    sleep(fast_timings().min_solve_timeout + Duration::from_millis(40));
+    assert_eq!(tm.state(), MountUiState::Centering);
+    assert!(handle.is_goto_active());
+    assert!(!handle.is_target_lock_armed());
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 1);
 
-    // Solve #1 recovers TrackingNoSolve -> Tracking via background sync without a surprise GoTo.
-    tm.solve_at(61.5, 15.0);
-    tm.wait_state(MountUiState::Tracking);
-    assert!(handle.is_target_lock_armed());
-    assert_eq!(mock.lock().unwrap().goto_calls.len(), 1);
+    // Once solving recovers ~10° off target, sync and execute the correction slew onto target,
+    // arming Target Lock only after centering actually completes.
+    tm.solve_at(70.0, 15.0);
+    wait_for(|| mock.lock().unwrap().goto_calls.len() == 2 && tm.is_centering_ready());
+    assert!(!handle.is_target_lock_armed());
 
-    // Sustained drifted solves after cooldown recenter the timed-out GoTo target.
-    sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
-    let ep = handle.slew_epoch();
-    for _ in 0..3 {
-        handle.on_solved(61.5, 15.0, ep);
-    }
-    wait_for(|| mock.lock().unwrap().goto_calls.len() == 2);
-
-    // Even when `sync_rejected` is latched and Target Lock is disabled, a late solve still
-    // recovers `TrackingNoSolve -> Tracking`.
-    mock.lock().unwrap().sync_accepts = false;
-    let mut cfg = MountConfig::ioptron("127.0.0.1", 8899);
-    cfg.keep_target_centered = false;
-    handle.configure(Some(cfg));
-    tm.wait_state(MountUiState::TrackingNoSolve);
     tm.solve_at(60.0, 15.0);
-    tm.wait_state(MountUiState::Tracking);
+    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    assert!(!handle.is_goto_active());
 
     tm.stop();
 }
@@ -2159,10 +2150,7 @@ fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
 
     let ts = Arc::new(Timescale::default());
     let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
-    let mut timings = fast_timings();
-    timings.min_solve_timeout = WAIT_TIMEOUT;
-    timings.max_solve_timeout = WAIT_TIMEOUT;
-    let tm = start_mock_controller(mock.clone(), timings);
+    let tm = start_mock_controller(mock.clone(), fast_timings());
     let handle = &tm.handle;
     tm.wait_state(MountUiState::Tracking);
 

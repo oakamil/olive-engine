@@ -632,7 +632,7 @@ impl MountHandle {
         self.shared.slew_limits()
     }
 
-    /// Updates the expected single-solve integration window (ms) so centering timeout adapts to exposure/stacking.
+    /// Updates the expected single-solve integration window (ms) so calibration solve timeouts adapt to exposure/stacking.
     pub fn set_expected_solve_window_ms(&self, ms: u64) {
         if self.shared.expected_solve_window_ms.load(Ordering::Relaxed) != ms {
             self.shared

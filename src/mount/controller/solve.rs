@@ -153,7 +153,6 @@ impl MountController {
                 fine_passes_done,
                 prev_err_deg,
                 epoch,
-                ..
             } => {
                 if solve_epoch != epoch {
                     debug!(
@@ -219,15 +218,6 @@ impl MountController {
                         }
                     }
                     return;
-                }
-                if self.handle.telemetry().state == MountUiState::TrackingNoSolve
-                    && self
-                        .last_status
-                        .is_some_and(|s| s.is_actively_tracking_sky())
-                {
-                    self.handle
-                        .set_state_and_notice(MountUiState::Tracking, None);
-                    self.update_wants_solve();
                 }
                 if self.is_target_lock_active() {
                     self.handle_target_lock_solve(ra_j2000, dec_j2000);
@@ -308,7 +298,7 @@ impl MountController {
             } else {
                 self.clear_target_lock();
             }
-            self.finish_goto_tracking(MountUiState::Tracking, None);
+            self.finish_goto_tracking(None);
             return;
         }
 
@@ -406,13 +396,10 @@ impl MountController {
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
                             rej.offset_deg
                         );
-                        self.finish_goto_tracking(
-                            MountUiState::Tracking,
-                            Some(format!(
-                                "Mount rejected sync (offset {:.2}°)",
-                                rej.offset_deg
-                            )),
-                        );
+                        self.finish_goto_tracking(Some(format!(
+                            "Mount rejected sync (offset {:.2}°)",
+                            rej.offset_deg
+                        )));
                         return;
                     }
                     sync_rejection = Some(rej);
@@ -462,10 +449,10 @@ impl MountController {
                     "Mount rejected sync (offset {:.2}° > {:.0}°); skipping syncless re-GoTo",
                     rb_sep, CLASS_A_MAX_OFFSET_CENTER_DEG
                 );
-                self.finish_goto_tracking(
-                    MountUiState::Tracking,
-                    Some(format!("Mount rejected sync (offset {:.2}°)", rb_sep)),
-                );
+                self.finish_goto_tracking(Some(format!(
+                    "Mount rejected sync (offset {:.2}°)",
+                    rb_sep
+                )));
                 return;
             }
             info!(
@@ -508,10 +495,7 @@ impl MountController {
             }
             Ok(false) => {
                 warn!("Mount rejected fine re-GoTo command");
-                self.finish_goto_tracking(
-                    MountUiState::Tracking,
-                    Some("Mount rejected centering slew".to_string()),
-                );
+                self.finish_goto_tracking(Some("Mount rejected centering slew".to_string()));
             }
             Err(e) => {
                 self.log_io_error("Mount fine re-GoTo I/O error", &e);
@@ -720,10 +704,6 @@ impl MountController {
             self.needs_bg_sync = false;
             self.sky_offset = None;
             self.update_wants_solve();
-            if self.handle.telemetry().state == MountUiState::TrackingNoSolve {
-                self.handle
-                    .set_state_and_notice(MountUiState::Tracking, None);
-            }
             return;
         }
 
@@ -766,7 +746,7 @@ impl MountController {
                 self.sky_offset = None;
                 self.update_wants_solve();
                 if is_class_b {
-                    self.finish_goto_tracking(MountUiState::Tracking, None);
+                    self.finish_goto_tracking(None);
                 } else {
                     self.handle
                         .set_state_and_notice(MountUiState::Tracking, None);
@@ -787,16 +767,7 @@ impl MountController {
                         rej.offset_deg,
                     );
                 }
-                let cur_state = match self.handle.telemetry().state {
-                    MountUiState::TrackingNoSolve
-                        if self
-                            .last_status
-                            .is_some_and(|s| s.is_actively_tracking_sky()) =>
-                    {
-                        MountUiState::Tracking
-                    }
-                    s => s,
-                };
+                let cur_state = self.handle.telemetry().state;
                 self.handle.set_state_and_notice(
                     cur_state,
                     Some(format!(

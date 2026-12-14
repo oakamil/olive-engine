@@ -95,7 +95,6 @@ enum ControllerState {
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
         epoch: u64,
-        deadline: Instant,
     },
 }
 
@@ -353,9 +352,7 @@ impl MountController {
             ControllerState::Idle => {
                 self.driver_needs_calibration()
                     || self.is_target_lock_active()
-                    || (!self.tracking_paused
-                        && ((self.needs_bg_sync && !self.sync_rejected)
-                            || self.handle.telemetry().state == MountUiState::TrackingNoSolve))
+                    || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
             }
             ControllerState::Disconnected
             | ControllerState::Slewing { .. }
@@ -414,15 +411,12 @@ impl MountController {
                 .next_reconnect_at
                 .map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
             ControllerState::ManualSlewing { .. } => self.handle.manual_slew_wait(now),
-            ControllerState::WaitingPostStopSolve { deadline, .. } => self
-                .next_poll_at
-                .min(deadline)
-                .saturating_duration_since(now),
             ControllerState::Calibrating { ref step, .. } => step
                 .wait_deadline()
                 .map_or(self.next_poll_at, |d| self.next_poll_at.min(d))
                 .saturating_duration_since(now),
             ControllerState::Slewing { .. }
+            | ControllerState::WaitingPostStopSolve { .. }
             | ControllerState::Homing { .. }
             | ControllerState::Idle => self.next_poll_at.saturating_duration_since(now),
         };
@@ -610,12 +604,11 @@ impl MountController {
         let interval = match self.state {
             ControllerState::Slewing { .. }
             | ControllerState::Homing { .. }
-            | ControllerState::WaitingPostStopSolve { .. }
             | ControllerState::Calibrating { .. } => self.timings.poll_interval_slewing,
             ControllerState::Idle if self.hc_slewing => self.timings.poll_interval_slewing,
-            ControllerState::Idle | ControllerState::Disconnected => {
-                self.timings.poll_interval_idle
-            }
+            ControllerState::WaitingPostStopSolve { .. }
+            | ControllerState::Idle
+            | ControllerState::Disconnected => self.timings.poll_interval_idle,
             ControllerState::ManualSlewing { .. } => unreachable!(),
         };
         self.next_poll_at = now + interval;
@@ -674,6 +667,11 @@ impl MountController {
                     self.handle_external_slew_interrupt(
                         "Manual/external slew detected during centering; cancelling centering",
                     );
+                } else if let Some(ev) = raw.safety_notice {
+                    self.clear_target_lock();
+                    self.tracking_paused = true;
+                    let ui_state = raw.effective_ui_state(self.is_driver_goto_ready());
+                    self.finish_goto_idle(false, false, ui_state, Some(ev.message().to_string()));
                 }
             }
             ControllerState::Idle => self.poll_idle(&raw),
@@ -682,40 +680,21 @@ impl MountController {
     }
 
     fn check_solve_deadlines(&mut self, now: Instant) -> bool {
-        match self.state {
-            ControllerState::WaitingPostStopSolve {
-                target_j2000,
-                seq,
-                deadline,
-                ..
-            } if now >= deadline => {
-                warn!("Mount centering timed out waiting for plate solve; tracking open-loop");
-                if !self.sync_rejected {
-                    self.needs_bg_sync = true;
-                }
-                self.arm_target_lock(target_j2000, seq);
-                self.finish_goto_tracking(
-                    MountUiState::TrackingNoSolve,
-                    Some("Centering timed out (no plate solve) — tracking open-loop".to_string()),
-                );
-                true
-            }
-            ControllerState::Calibrating { ref step, .. }
-                if step.wait_deadline().is_some_and(|d| now >= d) =>
-            {
-                warn!("Mount calibration timed out waiting for plate solve");
-                self.handle.set_goto_ready(self.is_driver_goto_ready());
-                let ui_state = self.ready_idle_ui_state();
-                self.finish_goto_idle(
-                    true,
-                    false,
-                    ui_state,
-                    Some("Calibration timed out waiting for plate solve".to_string()),
-                );
-                true
-            }
-            _ => false,
+        if let ControllerState::Calibrating { ref step, .. } = self.state
+            && step.wait_deadline().is_some_and(|d| now >= d)
+        {
+            warn!("Mount calibration timed out waiting for plate solve");
+            self.handle.set_goto_ready(self.is_driver_goto_ready());
+            let ui_state = self.ready_idle_ui_state();
+            self.finish_goto_idle(
+                true,
+                false,
+                ui_state,
+                Some("Calibration timed out waiting for plate solve".to_string()),
+            );
+            return true;
         }
+        false
     }
 
     fn poll_homing(&mut self, now: Instant, raw: &MountRawStatus) {
@@ -788,7 +767,6 @@ impl MountController {
             return;
         }
 
-        let post_stop_epoch = self.handle.clear_slewing(true);
         let can_verify_landing = fine_passes_done <= MAX_CENTERING_PASSES
             && match raw.safety_notice {
                 None => true,
@@ -796,10 +774,13 @@ impl MountController {
                 Some(SafetyEvent::Slew(_)) => false,
             };
         if can_verify_landing {
-            let timeout = self.compute_solve_timeout();
+            if raw.safety_notice.is_none() && !self.ensure_tracking_or_finish_idle(true, true) {
+                return;
+            }
+            let post_stop_epoch = self.handle.clear_slewing(true);
             debug!(
-                "Slew pass {} stopped (epoch={}); waiting up to {:?} for post-stop solve",
-                fine_passes_done, post_stop_epoch, timeout
+                "Slew pass {} stopped (epoch={}); waiting for post-stop solve",
+                fine_passes_done, post_stop_epoch
             );
             self.state = ControllerState::WaitingPostStopSolve {
                 target_j2000,
@@ -807,18 +788,19 @@ impl MountController {
                 fine_passes_done,
                 prev_err_deg,
                 epoch: post_stop_epoch,
-                deadline: Instant::now() + timeout,
             };
             self.update_wants_solve();
-            self.handle
-                .set_state_and_notice(MountUiState::Centering, None);
+            self.handle.set_state_and_notice(
+                MountUiState::Centering,
+                raw.safety_notice.map(|ev| ev.message().to_string()),
+            );
         } else if let Some(ev) = raw.safety_notice {
             self.clear_target_lock();
             self.tracking_paused = true;
             let fallback = self.ready_idle_ui_state();
-            self.finish_goto_idle(false, false, fallback, Some(ev.message().to_string()));
+            self.finish_goto_idle(true, true, fallback, Some(ev.message().to_string()));
         } else {
-            self.finish_goto_tracking(MountUiState::Tracking, None);
+            self.finish_goto_tracking_settled(None, true);
         }
     }
 
@@ -853,17 +835,8 @@ impl MountController {
         }
 
         let prev = self.handle.telemetry();
-        let leaving_no_solve =
-            prev.state == MountUiState::TrackingNoSolve && ui_state != MountUiState::Tracking;
-        let notice = if raw.is_slewing || leaving_no_solve {
-            None
-        } else {
-            prev.notice
-        };
-        // Keep TrackingNoSolve and its timeout notice while open-loop tracking continues.
-        if prev.state != MountUiState::TrackingNoSolve || ui_state != MountUiState::Tracking {
-            self.handle.set_state_and_notice(ui_state, notice);
-        }
+        let notice = if raw.is_slewing { None } else { prev.notice };
+        self.handle.set_state_and_notice(ui_state, notice);
     }
 
     fn handle_external_slew_interrupt(&mut self, reason: &str) {

@@ -81,21 +81,17 @@ impl MountController {
         self.update_wants_solve();
     }
 
-    pub(super) fn finish_goto_tracking(&mut self, ui_state: MountUiState, notice: Option<String>) {
-        self.finish_goto_tracking_settled(ui_state, notice, false);
+    pub(super) fn finish_goto_tracking(&mut self, notice: Option<String>) {
+        self.finish_goto_tracking_settled(notice, false);
     }
 
-    fn finish_goto_tracking_settled(
+    pub(super) fn ensure_tracking_or_finish_idle(
         &mut self,
-        ui_state: MountUiState,
-        notice: Option<String>,
+        clear_fence: bool,
         record_stop: bool,
-    ) {
-        let clear_fence = record_stop || self.handle.is_physically_slewing();
+    ) -> bool {
         match self.ensure_tracking() {
-            Ok(StartTrackingOutcome::Started) => {
-                self.finish_goto_idle(clear_fence, record_stop, ui_state, notice);
-            }
+            Ok(StartTrackingOutcome::Started) => true,
             Ok(StartTrackingOutcome::Refused) => {
                 self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
@@ -105,17 +101,31 @@ impl MountController {
                     fallback,
                     Some("Mount refused to start tracking".to_string()),
                 );
+                false
             }
             Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
                 self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
                 self.finish_goto_idle(clear_fence, record_stop, fallback, Some(msg.to_string()));
+                false
             }
             Err(e) => {
                 self.clear_target_lock();
                 self.log_io_error("Start tracking after GoTo failed", &e);
                 self.disconnect_on_io_error();
+                false
             }
+        }
+    }
+
+    pub(super) fn finish_goto_tracking_settled(
+        &mut self,
+        notice: Option<String>,
+        record_stop: bool,
+    ) {
+        let clear_fence = record_stop || self.handle.is_physically_slewing();
+        if self.ensure_tracking_or_finish_idle(clear_fence, record_stop) {
+            self.finish_goto_idle(clear_fence, record_stop, MountUiState::Tracking, notice);
         }
     }
 
@@ -129,7 +139,7 @@ impl MountController {
     ) {
         if resume_tracking && self.is_driver_calibrated() {
             self.tracking_paused = false;
-            self.finish_goto_tracking_settled(MountUiState::Tracking, notice, record_stop);
+            self.finish_goto_tracking_settled(notice, record_stop);
         } else {
             if !self.stop_class_a_tracking_if_needed() {
                 return;
@@ -584,6 +594,15 @@ impl MountController {
             return;
         }
 
+        let was_tracking_or_goto = matches!(
+            self.state,
+            ControllerState::Slewing { .. }
+                | ControllerState::WaitingPostStopSolve { .. }
+                | ControllerState::ManualSlewing {
+                    was_tracking: true,
+                    ..
+                }
+        );
         self.handle.clear_manual_slew_slot();
         let Some(aborted_prior_motion) =
             self.abort_active_and_unpark("Abort before new GoTo failed")
@@ -592,7 +611,11 @@ impl MountController {
         };
 
         // Recompute post-abort/post-unpark state so a rejected GoTo never reports Slewing/Parked.
-        let rejected_state = self.current_idle_ui_state();
+        let rejected_state = if was_tracking_or_goto {
+            MountUiState::Tracking
+        } else {
+            self.current_idle_ui_state()
+        };
         self.start_coarse_goto(
             ra_j2000,
             dec_j2000,
@@ -704,7 +727,7 @@ impl MountController {
         } else {
             self.clear_target_lock();
         }
-        self.finish_goto_tracking(MountUiState::Tracking, None);
+        self.finish_goto_tracking(None);
     }
 
     pub(super) fn handle_set_zero_position(&mut self, cmd_seq: u64) {

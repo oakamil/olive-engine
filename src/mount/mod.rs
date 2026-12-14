@@ -158,8 +158,6 @@ pub enum MountUiState {
     Centering,
     /// Actively tracking the sky at sidereal rate.
     Tracking,
-    /// Tracking open-loop after closed-loop centering timed out waiting for a plate solve.
-    TrackingNoSolve,
     /// Disconnected or background-suspended; waiting to reconnect.
     Reconnecting,
 }

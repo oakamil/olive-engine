@@ -463,7 +463,7 @@ impl MountController {
                             );
                         }
                         CalPostAction::TrackInPlace | CalPostAction::ReturnToInitialAndTrack => {
-                            self.finish_goto_tracking(MountUiState::Tracking, None);
+                            self.finish_goto_tracking(None);
                         }
                     }
                 } else {
