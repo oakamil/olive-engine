@@ -31,8 +31,8 @@ use super::net::{MountCancel, TcpConnector, UdpConnector};
 use super::sky_model::GimbalSkyModel;
 use super::skywatcher::SkyWatcherMount;
 use super::{
-    MountConfig, MountDriver, MountProtocol, MountRawStatus, MountUiState, SafetyEvent,
-    j2000_to_jnow,
+    MountConfig, MountDriver, MountNotice, MountProtocol, MountRawStatus, MountUiState,
+    SafetyEvent, j2000_to_jnow,
 };
 use calibration::{CalPostAction, CalStep};
 use solve::{MAX_CENTERING_PASSES, TARGET_LOCK_MIN_RECENTER_INTERVAL};
@@ -52,7 +52,6 @@ const HOMING_AT_ZERO_CONFIRM_POLLS: u8 = 2;
 const HOMING_NONZERO_STOP_POLLS: u8 = 8;
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 const RECONNECT_BACKOFF_MAX_SHIFT: u32 = 4;
-const SUSPENDED_MOUNT_NOTICE: &str = "Mount paused in background";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DisconnectMode {
@@ -491,10 +490,8 @@ impl MountController {
         if !self.suspended {
             self.disconnect(DisconnectMode::Suspend);
         } else if self.config.is_some() {
-            self.handle.set_state_and_notice(
-                MountUiState::Reconnecting,
-                Some(SUSPENDED_MOUNT_NOTICE.to_string()),
-            );
+            self.handle
+                .set_state_and_notice(MountUiState::Reconnecting, None);
         }
         self.handle.mark_suspended(epoch);
     }
@@ -524,10 +521,8 @@ impl MountController {
             self.config = new_cfg;
             self.reconnect_failures = 0;
             if paused {
-                self.handle.set_state_and_notice(
-                    MountUiState::Reconnecting,
-                    Some(SUSPENDED_MOUNT_NOTICE.to_string()),
-                );
+                self.handle
+                    .set_state_and_notice(MountUiState::Reconnecting, None);
             } else if let Some(driver) = self.driver.as_mut() {
                 driver.set_gem_meridian_flip(gem_flip);
             } else {
@@ -551,10 +546,8 @@ impl MountController {
             if paused {
                 self.suspended = true;
                 self.next_reconnect_at = None;
-                self.handle.set_state_and_notice(
-                    MountUiState::Reconnecting,
-                    Some(SUSPENDED_MOUNT_NOTICE.to_string()),
-                );
+                self.handle
+                    .set_state_and_notice(MountUiState::Reconnecting, None);
             } else {
                 self.handle
                     .set_state_and_notice(MountUiState::Connecting, None);
@@ -632,7 +625,7 @@ impl MountController {
             self.tracking_paused = true;
             let ui_state = raw.effective_ui_state(self.is_driver_goto_ready());
             self.handle
-                .set_state_and_notice(ui_state, Some(ev.message().to_string()));
+                .set_state_and_notice(ui_state, Some(ev.notice()));
         }
 
         if let Err(e) = self.sync_site_if_needed(raw.gps_locked) {
@@ -659,7 +652,7 @@ impl MountController {
                 } else if let Some(ev) = raw.safety_notice {
                     self.tracking_paused = true;
                     let ui_state = raw.effective_ui_state(self.is_driver_goto_ready());
-                    self.finish_goto_idle(false, false, ui_state, Some(ev.message().to_string()));
+                    self.finish_goto_idle(false, false, ui_state, Some(ev.notice()));
                 }
             }
             ControllerState::Idle => self.poll_idle(&raw),
@@ -674,12 +667,7 @@ impl MountController {
             warn!("Mount calibration timed out waiting for plate solve");
             self.handle.set_goto_ready(self.is_driver_goto_ready());
             let ui_state = self.ready_idle_ui_state();
-            self.finish_goto_idle(
-                true,
-                false,
-                ui_state,
-                Some("Calibration timed out waiting for plate solve".to_string()),
-            );
+            self.finish_goto_idle(true, false, ui_state, Some(MountNotice::CalibrationFailed));
             return true;
         }
         false
@@ -778,14 +766,12 @@ impl MountController {
                 epoch: post_stop_epoch,
             };
             self.update_wants_solve();
-            self.handle.set_state_and_notice(
-                MountUiState::Slewing,
-                raw.safety_notice.map(|ev| ev.message().to_string()),
-            );
+            self.handle
+                .set_state_and_notice(MountUiState::Slewing, None);
         } else if let Some(ev) = raw.safety_notice {
             self.tracking_paused = true;
             let fallback = self.ready_idle_ui_state();
-            self.finish_goto_idle(true, true, fallback, Some(ev.message().to_string()));
+            self.finish_goto_idle(true, true, fallback, Some(ev.notice()));
         } else {
             self.finish_goto_tracking_settled(None, true);
         }
@@ -822,16 +808,14 @@ impl MountController {
             } else {
                 "tracking stopped"
             };
-            self.disarm_target_lock(why);
+            self.disarm_target_lock(MountNotice::TrackingStopped, why);
         }
         if settled_hc_slew {
             self.update_wants_solve();
             self.handle.clear_slewing(true);
         }
 
-        let prev = self.handle.telemetry();
-        let notice = if raw.is_slewing { None } else { prev.notice };
-        self.handle.set_state_and_notice(ui_state, notice);
+        self.handle.update_idle_state(ui_state, raw.is_slewing);
     }
 
     fn handle_external_slew_interrupt(&mut self, reason: &str) {
@@ -959,7 +943,7 @@ impl MountController {
                         drop(driver);
                         let err_msg = e.to_string();
                         self.log_connect_error(format!("Mount initialization failed: {}", err_msg));
-                        self.schedule_reconnect(format!("Mount connection error: {}", err_msg));
+                        self.schedule_reconnect(Some(MountNotice::ConnectionError));
                     }
                 }
             }
@@ -971,10 +955,9 @@ impl MountController {
                 let Some(ref cfg) = self.config else {
                     return;
                 };
-                let notice = format!("Connecting to {}:{}...", cfg.host, cfg.port);
                 let log_msg = format!("Mount connect to {}:{} failed: {}", cfg.host, cfg.port, e);
                 self.log_connect_error(log_msg);
-                self.schedule_reconnect(notice);
+                self.schedule_reconnect(Some(MountNotice::ConnectionError));
             }
         }
     }
@@ -1111,17 +1094,15 @@ impl MountController {
 
         match mode {
             DisconnectMode::Reconnect if self.config.is_some() => {
-                self.schedule_reconnect("Mount disconnected — reconnecting...".to_string());
+                self.schedule_reconnect(None);
             }
             DisconnectMode::Suspend => {
                 self.suspended = true;
                 self.next_reconnect_at = None;
                 self.handle.clear_connected_model();
                 if self.config.is_some() {
-                    self.handle.set_state_and_notice(
-                        MountUiState::Reconnecting,
-                        Some(SUSPENDED_MOUNT_NOTICE.to_string()),
-                    );
+                    self.handle
+                        .set_state_and_notice(MountUiState::Reconnecting, None);
                 }
                 self.handle.mark_suspended_current();
             }
@@ -1132,7 +1113,7 @@ impl MountController {
         }
     }
 
-    fn schedule_reconnect(&mut self, notice: String) {
+    fn schedule_reconnect(&mut self, notice: Option<MountNotice>) {
         let base = self.timings.reconnect_backoff;
         let shift = self.reconnect_failures.min(RECONNECT_BACKOFF_MAX_SHIFT);
         let delay = base
@@ -1142,6 +1123,6 @@ impl MountController {
         self.next_reconnect_at = Some(Instant::now() + delay);
         self.handle.clear_connected_model();
         self.handle
-            .set_state_and_notice(MountUiState::Reconnecting, Some(notice));
+            .set_state_and_notice(MountUiState::Reconnecting, notice);
     }
 }

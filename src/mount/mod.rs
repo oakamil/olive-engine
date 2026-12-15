@@ -158,6 +158,28 @@ pub enum MountUiState {
     Reconnecting,
 }
 
+/// User-facing mount warning or error notice published in [`crate::engine::EngineStateData`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MountNotice {
+    /// Socket connection or initial protocol handshake failed.
+    ConnectionError,
+    /// Mount moved off target during auto-centering or post-slew settling.
+    MovedOffTarget,
+    /// Slew stalled or closed-loop centering failed to converge within tolerance.
+    CenteringFailed,
+    /// Target altitude is outside configured mount slew limits.
+    TargetAltitudeLimit,
+    /// Class B EQ mount reached its past-meridian tracking safety limit.
+    MeridianLimit,
+    /// Auto-centering stopped because mount parked, moved to zero, or stopped tracking.
+    TrackingStopped,
+    /// Mount firmware or controller readiness rejected a command or sync.
+    CommandRejected,
+    /// Class B auto-calibration failed, timed out, or started near horizon/zenith.
+    CalibrationFailed,
+}
+
 /// Snapshot of mount telemetry exposed to the UI and engine state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountTelemetry {
@@ -165,8 +187,10 @@ pub struct MountTelemetry {
     pub state: MountUiState,
     /// Connected mount model identifier reported during handshake.
     pub model: Option<String>,
-    /// Concise user-facing status or error notice.
-    pub notice: Option<String>,
+    /// Concise user-facing warning or error notice.
+    pub notice: Option<MountNotice>,
+    /// Monotonic counter incremented each time a fresh non-null `notice` is emitted.
+    pub notice_seq: u32,
     /// `true` when the mount is ready to accept GoTo commands.
     pub goto_ready: bool,
     /// `true` when the connected mount supports slewing to its stored Zero / Home Position.
@@ -180,15 +204,15 @@ pub struct MountTelemetry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SafetyEvent {
     /// Tracking safety limit (+10° GEM meridian); coarse closed-loop centering may still recover.
-    Tracking(&'static str),
+    Tracking(MountNotice),
     /// Active slew/flip fault (e.g. stalled multi-leg flip); aborts the GoTo immediately without centering.
-    Slew(&'static str),
+    Slew(MountNotice),
 }
 
 impl SafetyEvent {
-    fn message(self) -> &'static str {
+    fn notice(self) -> MountNotice {
         match self {
-            SafetyEvent::Tracking(m) | SafetyEvent::Slew(m) => m,
+            SafetyEvent::Tracking(n) | SafetyEvent::Slew(n) => n,
         }
     }
 }
@@ -215,7 +239,7 @@ struct SyncRejection {
 enum StartTrackingOutcome {
     Started,
     Refused,
-    SafetyHalt(&'static str),
+    SafetyHalt(MountNotice),
 }
 
 impl MountRawStatus {

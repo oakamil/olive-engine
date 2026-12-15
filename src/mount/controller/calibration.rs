@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use log::warn;
 
-use super::super::{MountRawStatus, MountUiState};
+use super::super::{MountNotice, MountRawStatus, MountUiState};
 use super::{ControllerState, MountController};
 
 const CALIBRATION_HARD_MIN_ALT_DEG: f64 = 3.0;
@@ -154,13 +154,8 @@ impl MountController {
         };
         self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
         self.update_wants_solve();
-        let notice = if post_action.is_goto_active() {
-            "Detecting mount alignment..."
-        } else {
-            "Calibrating mount: waiting for initial plate solve..."
-        };
         self.handle
-            .set_state_and_notice(MountUiState::Calibrating, Some(notice.to_string()));
+            .set_state_and_notice(MountUiState::Calibrating, None);
     }
 
     pub(super) fn poll_calibrating(&mut self, now: Instant, raw: &MountRawStatus) {
@@ -234,7 +229,6 @@ impl MountController {
         d2: f64,
         post_action: CalPostAction,
         make_slew: impl FnOnce(Instant) -> CalStep,
-        step_notice: &str,
     ) {
         let Some(driver) = self.driver.as_mut() else {
             return;
@@ -247,15 +241,7 @@ impl MountController {
                     rej.offset_deg
                 );
                 let ui_state = self.ready_idle_ui_state();
-                self.finish_goto_idle(
-                    false,
-                    false,
-                    ui_state,
-                    Some(format!(
-                        "Calibration sample rejected (offset {:.2}°)",
-                        rej.offset_deg
-                    )),
-                );
+                self.finish_goto_idle(false, false, ui_state, Some(MountNotice::CalibrationFailed));
                 return;
             }
             Err(e) => {
@@ -274,14 +260,15 @@ impl MountController {
                 self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
                 self.update_wants_solve();
                 self.handle
-                    .set_state_and_notice(MountUiState::Calibrating, Some(step_notice.to_string()));
+                    .set_state_and_notice(MountUiState::Calibrating, None);
             }
             Ok(false) => {
+                warn!("Mount does not support calibration jog");
                 self.finish_goto_idle(
                     true,
                     false,
                     MountUiState::NeedsCalibration,
-                    Some("Mount does not support calibration jog".to_string()),
+                    Some(MountNotice::CalibrationFailed),
                 );
             }
             Err(e) => {
@@ -333,10 +320,7 @@ impl MountController {
                         false,
                         false,
                         ui_state,
-                        Some(format!(
-                            "Aim between {:.0}°–{:.0}° altitude before calibrating (current {:.1}°)",
-                            CALIBRATION_HARD_MIN_ALT_DEG, CALIBRATION_HARD_MAX_ALT_DEG, alt
-                        )),
+                        Some(MountNotice::CalibrationFailed),
                     );
                     return;
                 }
@@ -373,7 +357,6 @@ impl MountController {
                         slew_seen: false,
                         retreat_from_alt0,
                     },
-                    "Calibrating mount (step 1/2)...",
                 );
             }
             CalStep::WaitAx2Solve {
@@ -410,7 +393,6 @@ impl MountController {
                                 slew_seen: false,
                                 retreat_from_alt0: None,
                             },
-                            "Calibrating mount (step 1/2)...",
                         );
                         return;
                     }
@@ -426,7 +408,6 @@ impl MountController {
                         started_at,
                         slew_seen: false,
                     },
-                    "Calibrating mount (step 2/2)...",
                 );
             }
             CalStep::WaitAx1Solve { epoch, .. } => {
@@ -477,7 +458,7 @@ impl MountController {
                         false,
                         false,
                         MountUiState::NeedsCalibration,
-                        Some("Calibration failed — try another sky region".to_string()),
+                        Some(MountNotice::CalibrationFailed),
                     );
                 }
             }

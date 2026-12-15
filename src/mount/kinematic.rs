@@ -19,7 +19,7 @@ use starfield::time::Timescale;
 
 use super::sky_model::{GimbalSkyModel, TrackingHaltReason, wrap_pi};
 use super::{
-    MountDriver, MountRawStatus, SafetyEvent, StartTrackingOutcome, SyncRejection,
+    MountDriver, MountNotice, MountRawStatus, SafetyEvent, StartTrackingOutcome, SyncRejection,
     angular_separation_deg,
 };
 
@@ -313,7 +313,7 @@ impl<M: RawAxisMount> KinematicMount<M> {
         cur_ax1: f64,
         cur_ax2: f64,
         now: DateTime<Utc>,
-    ) -> IoResult<Option<&'static str>> {
+    ) -> IoResult<Option<MountNotice>> {
         let Some((ra_jnow, dec_jnow)) = self.track_target_jnow else {
             return Ok(None);
         };
@@ -330,13 +330,13 @@ impl<M: RawAxisMount> KinematicMount<M> {
                 let notice = match reason {
                     TrackingHaltReason::InvalidState => {
                         warn!("Tracking state invalid or uncalibrated; halting tracking");
-                        "Tracking stopped — calibration required"
+                        MountNotice::TrackingStopped
                     }
                     TrackingHaltReason::MeridianLimit => {
                         warn!(
                             "EQ mount reached 10° past meridian limit; halting tracking for safety"
                         );
-                        "Tracking stopped — meridian limit reached (GoTo to flip)"
+                        MountNotice::MeridianLimit
                     }
                 };
                 self.abort()?;
@@ -431,9 +431,8 @@ impl<M: RawAxisMount> KinematicMount<M> {
                                     cur_err.to_degrees()
                                 );
                                 self.abort()?;
-                                safety_notice = Some(SafetyEvent::Slew(
-                                    "GoTo stalled during meridian flip — check mount obstruction",
-                                ));
+                                safety_notice =
+                                    Some(SafetyEvent::Slew(MountNotice::CenteringFailed));
                             } else {
                                 self.command_goto_leg(
                                     ax1,

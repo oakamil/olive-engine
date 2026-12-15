@@ -18,7 +18,7 @@ use super::controller::{
     ControllerTimings, DriverFactory, MountController, default_driver_factory,
 };
 use super::net::{CancelSignal, MountCancel, TcpConnector, UdpConnector};
-use super::{MountConfig, MountTelemetry, MountUiState};
+use super::{MountConfig, MountNotice, MountTelemetry, MountUiState};
 
 const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
 const DEFAULT_EXPECTED_SOLVE_WINDOW_MS: u64 = 2_000;
@@ -1010,7 +1010,10 @@ impl MountShared {
 
     pub(super) fn reset_telemetry_disabled(&self) {
         let mut guard = self.telemetry.lock().unwrap();
-        guard.0 = MountTelemetry::default();
+        guard.0 = MountTelemetry {
+            notice_seq: guard.0.notice_seq,
+            ..MountTelemetry::default()
+        };
         guard.1 += 1;
     }
 
@@ -1047,17 +1050,37 @@ impl MountShared {
         guard.1 += 1;
     }
 
-    pub(super) fn set_state_and_notice(&self, state: MountUiState, notice: Option<String>) {
+    pub(super) fn set_state_and_notice(&self, state: MountUiState, notice: Option<MountNotice>) {
         let mut guard = self.telemetry.lock().unwrap();
         if state != MountUiState::Disabled && !self.enabled.load(Ordering::Acquire) {
             return;
         }
         let state = self.resolve_tracking_state(state);
-        if guard.0.state == state && guard.0.notice == notice {
+        let bump_notice_seq =
+            notice.is_some() && !(state == MountUiState::Reconnecting && guard.0.notice == notice);
+        if !bump_notice_seq && guard.0.state == state && guard.0.notice == notice {
             return;
         }
         guard.0.state = state;
         guard.0.notice = notice;
+        if bump_notice_seq {
+            guard.0.notice_seq = guard.0.notice_seq.wrapping_add(1).max(1);
+        }
+        guard.1 += 1;
+    }
+
+    pub(super) fn update_idle_state(&self, state: MountUiState, clear_notice: bool) {
+        let mut guard = self.telemetry.lock().unwrap();
+        if state != MountUiState::Disabled && !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let state = self.resolve_tracking_state(state);
+        let next_notice = if clear_notice { None } else { guard.0.notice };
+        if guard.0.state == state && guard.0.notice == next_notice {
+            return;
+        }
+        guard.0.state = state;
+        guard.0.notice = next_notice;
         guard.1 += 1;
     }
 

@@ -19,7 +19,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::interval;
 
 use crate::alpaca_server::AlpacaServer;
-use crate::mount::{MountHandle, MountTelemetry, MountUiState, transport_sky_coord};
+use crate::mount::{MountHandle, MountNotice, MountTelemetry, MountUiState, transport_sky_coord};
 use crate::telescope_server::{
     Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
@@ -298,8 +298,10 @@ pub struct EngineStateData {
     pub mount_state: MountUiState,
     /// Identified motorized mount model name (e.g. `"HAZ31"`, `"AZ Mount Pro"`).
     pub mount_model: Option<String>,
-    /// Latest concise mount status or error notice.
-    pub mount_notice: Option<String>,
+    /// Latest user-facing mount warning or error notice.
+    pub mount_notice: Option<MountNotice>,
+    /// Monotonic counter incremented each time a fresh `mount_notice` is emitted.
+    pub mount_notice_seq: u32,
     /// `true` when the connected mount is ready to accept GoTo commands.
     pub mount_goto_ready: bool,
     /// `true` when the connected mount supports slewing to its stored Zero / Home Position.
@@ -364,6 +366,7 @@ impl Default for EngineStateData {
             mount_state: MountUiState::Disabled,
             mount_model: None,
             mount_notice: None,
+            mount_notice_seq: 0,
             mount_goto_ready: false,
             mount_can_goto_zero: false,
             mount_can_search_zero: false,
@@ -380,6 +383,7 @@ impl EngineStateData {
         self.mount_state = mt.state;
         self.mount_model = mt.model;
         self.mount_notice = mt.notice;
+        self.mount_notice_seq = mt.notice_seq;
         self.mount_goto_ready = mt.goto_ready;
         self.mount_can_goto_zero = mt.can_goto_zero;
         self.mount_can_search_zero = mt.can_search_zero;

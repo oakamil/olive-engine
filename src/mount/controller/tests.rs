@@ -16,13 +16,13 @@ use super::super::kinematic::{KinematicMount, RawAxisMount};
 use super::super::net::{MOUNT_CONNECT_TIMEOUT, MOUNT_IO_TIMEOUT, MountCancel, cancelled_err};
 use super::super::sky_model::{earth_vec_to_jnow, sph_to_unit_vec, unit_vec_to_sph_deg};
 use super::super::{
-    MountConfig, MountDriver, MountRawStatus, MountUiState, StartTrackingOutcome, SyncRejection,
-    angular_separation_deg, j2000_to_jnow, jnow_to_j2000, transport_sky_coord,
+    MountConfig, MountDriver, MountNotice, MountRawStatus, MountUiState, StartTrackingOutcome,
+    SyncRejection, angular_separation_deg, j2000_to_jnow, jnow_to_j2000, transport_sky_coord,
 };
 use super::solve::{
     GOTO_CENTERING_TOLERANCE_DEG, MAX_CENTERING_PASSES, TARGET_LOCK_CONFIRM_SOLVES,
 };
-use super::{ControllerTimings, DriverFactory, MountHandle, SUSPENDED_MOUNT_NOTICE};
+use super::{ControllerTimings, DriverFactory, MountHandle};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -308,8 +308,12 @@ impl TestMount {
         self.handle.telemetry().state
     }
 
-    fn notice(&self) -> Option<String> {
+    fn notice(&self) -> Option<MountNotice> {
         self.handle.telemetry().notice
+    }
+
+    fn notice_seq(&self) -> u32 {
+        self.handle.telemetry().notice_seq
     }
 
     fn solve_at(&self, ra_j2000: f64, dec_j2000: f64) {
@@ -623,7 +627,7 @@ fn test_horizon_safety_floor_unpark_gps_respect_and_no_false_frame_drop() {
     handle.goto(0.0, -45.0);
     wait_for(|| !handle.is_goto_active() && tm.notice().is_some());
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 0);
-    assert!(tm.notice().unwrap().contains("below horizon limit"));
+    assert_eq!(tm.notice(), Some(MountNotice::TargetAltitudeLimit));
     assert!(!handle.frame_fence(SystemTime::now(), 500_000).0);
 
     tm.stop();
@@ -646,7 +650,7 @@ fn test_goto_while_slewing_goto_rejected_and_hc_cancels_centering() {
     mock.lock().unwrap().goto_accepts = false;
     handle.goto(50.0, 30.0);
     wait_for(|| !handle.is_goto_active() && tm.notice().is_some());
-    assert!(tm.notice().unwrap().contains("rejected GoTo"));
+    assert_eq!(tm.notice(), Some(MountNotice::CommandRejected));
 
     {
         let mut st = mock.lock().unwrap();
@@ -865,11 +869,7 @@ fn test_class_b_single_solve_unlocks_goto_auto_probes_and_chains_slew() {
     tm.handle.goto(120.0, 25.0);
     wait_for(|| !tm.handle.is_goto_active() && tm.notice().is_some());
     assert_eq!(sim.lock().unwrap().goto_count, 0);
-    assert!(
-        tm.notice()
-            .unwrap()
-            .contains("Initial plate solve required")
-    );
+    assert_eq!(tm.notice(), Some(MountNotice::CommandRejected));
 
     // A single stationary plate solve unlocks GoTo WITHOUT moving motors!
     let (ra0, dec0) = solve_sim_j2000(&sim, &ts);
@@ -1171,19 +1171,16 @@ fn test_configurable_goto_slew_limits_and_nan_rejection() {
     handle.set_slew_limits(10.0, 80.0);
     assert_eq!(handle.slew_limits(), (10.0, 80.0));
 
+    let seq_before_low = tm.notice_seq();
     handle.goto(0.0, 5.0);
-    wait_for(|| !handle.is_goto_active() && tm.notice().is_some());
-    assert!(tm.notice().unwrap().contains("below horizon limit"));
+    wait_for(|| !handle.is_goto_active() && tm.notice_seq() > seq_before_low);
+    assert_eq!(tm.notice(), Some(MountNotice::TargetAltitudeLimit));
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 0);
 
+    let seq_before_high = tm.notice_seq();
     handle.goto(0.0, 85.0);
-    wait_for(|| {
-        !handle.is_goto_active()
-            && tm
-                .notice()
-                .as_deref()
-                .is_some_and(|n| n.contains("above altitude limit"))
-    });
+    wait_for(|| !handle.is_goto_active() && tm.notice_seq() > seq_before_high);
+    assert_eq!(tm.notice(), Some(MountNotice::TargetAltitudeLimit));
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 0);
 
     // Negative lower limit allows below-horizon GoTo when explicitly requested by user.
@@ -1518,7 +1515,7 @@ fn test_suspend_resume_preserves_class_b_model_and_handles_races() {
         "Suspend must halt Class B host tracking"
     );
     assert_eq!(tm.state(), MountUiState::Reconnecting);
-    assert_eq!(tm.notice().as_deref(), Some(SUSPENDED_MOUNT_NOTICE));
+    assert_eq!(tm.notice(), None);
     // Zero reconnect attempts while suspended.
     sleep(Duration::from_millis(80));
     assert_eq!(tm.state(), MountUiState::Reconnecting);
@@ -1620,9 +1617,7 @@ fn test_auto_centering_drift_confirmations_jump_disarm_and_align_reanchor() {
     // Rejected below-horizon GoTo while AutoCentering preserves (100.0, 20.0) in active_target_j2000.
     handle.goto(0.0, -5.0);
     wait_for(|| {
-        tm.notice()
-            .as_deref()
-            .is_some_and(|n| n.contains("below horizon"))
+        tm.notice() == Some(MountNotice::TargetAltitudeLimit)
             && handle.active_target_j2000() == Some((100.0, 20.0))
     });
     assert_eq!(tm.state(), MountUiState::AutoCentering);
@@ -1660,11 +1655,7 @@ fn test_auto_centering_drift_confirmations_jump_disarm_and_align_reanchor() {
     wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_jump);
     assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_recenter);
     assert_eq!(tm.state(), MountUiState::Tracking);
-    assert!(
-        tm.notice()
-            .as_deref()
-            .is_some_and(|n| n.contains("Auto-centering stopped"))
-    );
+    assert_eq!(tm.notice(), Some(MountNotice::MovedOffTarget));
 
     // 5) Clear target and Abort during active GoTo slews halt cleanly with no error notice and keep tracking.
     for (ra, use_clear) in [(110.0, true), (115.0, false)] {
@@ -1835,8 +1826,11 @@ fn test_zero_position_set_goto_search_and_homing_abort() {
     // 4) Parked mount refuses Set Zero Position with clear notice.
     mock.lock().unwrap().status.is_parked = true;
     tm.wait_state(MountUiState::Parked);
+    let seq_before_park = tm.notice_seq();
     handle.set_zero_position();
-    wait_for(|| tm.notice().as_deref().is_some_and(|n| n.contains("Unpark")));
+    wait_for(|| {
+        tm.notice_seq() > seq_before_park && tm.notice() == Some(MountNotice::CommandRejected)
+    });
 
     // 5) Sensorless mount rejects Search Zero Position while preserving telemetry capabilities.
     {
@@ -1846,22 +1840,20 @@ fn test_zero_position_set_goto_search_and_homing_abort() {
     }
     wait_for(|| tm.state() != MountUiState::Parked);
     let search_before = mock.lock().unwrap().search_zero_calls;
+    let seq_before_search = tm.notice_seq();
     handle.search_zero_position();
     wait_for(|| {
-        tm.notice()
-            .as_deref()
-            .is_some_and(|n| n.contains("does not support Search Zero Position"))
+        tm.notice_seq() > seq_before_search && tm.notice() == Some(MountNotice::CommandRejected)
     });
     assert_eq!(mock.lock().unwrap().search_zero_calls, search_before);
 
     // 6) GotoOnly mount (e.g. HAZ31) rejects Set Zero Position without calling driver.
     mock.lock().unwrap().can_set_zero = false;
     let set_before = mock.lock().unwrap().set_zero_calls;
+    let seq_before_set = tm.notice_seq();
     handle.set_zero_position();
     wait_for(|| {
-        tm.notice()
-            .as_deref()
-            .is_some_and(|n| n.contains("does not support Set Zero Position"))
+        tm.notice_seq() > seq_before_set && tm.notice() == Some(MountNotice::CommandRejected)
     });
     assert_eq!(mock.lock().unwrap().set_zero_calls, set_before);
 
@@ -2054,13 +2046,8 @@ fn test_class_b_physical_move_resets_cleanly_in_idle_and_mid_goto() {
     wait_for(|| {
         tm.state() == MountUiState::Connected
             && handle.telemetry().goto_ready
-            && tm
-                .notice()
-                .as_deref()
-                .is_some_and(|n| n.contains("Mount moved"))
+            && tm.notice() == Some(MountNotice::MovedOffTarget)
     });
-    let notice_idle = tm.notice().unwrap_or_default();
-    assert!(!notice_idle.contains("rejected sync"));
 
     // 2) Next GoTo automatically re-calibrates on the moved orientation and enters Centering.
     let tgt = (
@@ -2072,15 +2059,14 @@ fn test_class_b_physical_move_resets_cleanly_in_idle_and_mid_goto() {
     tm.wait_centering_ready();
 
     // 3) Simulate a clutch slip mid-GoTo (before post-stop centering solve): controller must
-    //    chain directly into auto-recalibration without ever showing "Mount rejected sync"!
+    //    chain directly into auto-recalibration without ever showing a sync rejection notice!
     let moved_rot_2 =
         *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 35.0_f64.to_radians()).matrix();
     sim.lock().unwrap().rot = moved_rot_2;
     let (slipped_ra, slipped_dec) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(slipped_ra, slipped_dec);
     wait_for(|| tm.state() == MountUiState::Calibrating && handle.is_goto_active());
-    let notice_mid = tm.notice().unwrap_or_default();
-    assert!(!notice_mid.contains("rejected sync"));
+    assert_eq!(tm.notice(), None);
 
     tm.stop();
 }

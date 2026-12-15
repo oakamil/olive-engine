@@ -9,8 +9,8 @@ use log::{debug, info, warn};
 
 use super::super::sky_model::{rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 use super::super::{
-    MountRawStatus, MountUiState, StartTrackingOutcome, angular_separation_deg, jnow_to_j2000,
-    transport_sky_coord,
+    MountNotice, MountRawStatus, MountUiState, StartTrackingOutcome, angular_separation_deg,
+    jnow_to_j2000, transport_sky_coord,
 };
 use super::calibration::CalPostAction;
 use super::{ControllerState, MountController, TargetLockState};
@@ -70,8 +70,8 @@ impl MountController {
         self.update_wants_solve();
     }
 
-    /// Disarms active auto-centering with a log entry and user-facing `"Auto-centering stopped: ..."` notice.
-    pub(super) fn disarm_target_lock(&mut self, reason: &str) {
+    /// Disarms active auto-centering with a log entry and user-facing [`MountNotice`].
+    pub(super) fn disarm_target_lock(&mut self, notice: MountNotice, reason: &str) {
         if self.target_lock.target.is_none() {
             return;
         }
@@ -79,27 +79,29 @@ impl MountController {
         self.clear_target_lock();
         let tel = self.handle.telemetry();
         if self.driver.is_some() && (!self.tracking_paused || tel.notice.is_none()) {
-            self.handle.set_state_and_notice(
-                tel.state,
-                Some(format!("Auto-centering stopped: {}", reason)),
-            );
+            self.handle.set_state_and_notice(tel.state, Some(notice));
         }
     }
 
-    fn finish_post_stop_tracking(&mut self, err_deg: f64, notice: Option<String>) {
-        self.finish_goto_tracking(notice);
+    fn finish_post_stop_tracking(&mut self, err_deg: f64, notice: Option<MountNotice>) {
+        let margin =
+            (err_deg + TARGET_LOCK_STALL_MARGIN_DEG - TARGET_LOCK_DRIFT_THRESHOLD_DEG).max(0.0);
+        let will_disarm = self.target_lock.target.is_some()
+            && TARGET_LOCK_DRIFT_THRESHOLD_DEG + margin > TARGET_LOCK_MAX_DRIFT_DEG;
+        self.finish_goto_tracking(if will_disarm { None } else { notice });
         if self.target_lock.target.is_some() {
-            let margin =
-                (err_deg + TARGET_LOCK_STALL_MARGIN_DEG - TARGET_LOCK_DRIFT_THRESHOLD_DEG).max(0.0);
-            if TARGET_LOCK_DRIFT_THRESHOLD_DEG + margin <= TARGET_LOCK_MAX_DRIFT_DEG {
+            if !will_disarm {
                 self.target_lock.drift_margin_deg = margin;
                 self.target_lock.last_recenter_at = Some(Instant::now());
                 self.target_lock.reset_confirmations();
             } else {
-                self.disarm_target_lock(&format!(
-                    "residual error {:.1}° > {:.0}°",
-                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
-                ));
+                self.disarm_target_lock(
+                    notice.unwrap_or(MountNotice::CenteringFailed),
+                    &format!(
+                        "residual error {:.1}° > {:.0}°",
+                        err_deg, TARGET_LOCK_MAX_DRIFT_DEG
+                    ),
+                );
             }
         }
     }
@@ -167,12 +169,7 @@ impl MountController {
         self.last_passive_sample = Some((Instant::now(), solved_jnow.0, solved_jnow.1));
         self.handle.set_goto_ready(self.is_driver_goto_ready());
         let idle_state = self.ready_idle_ui_state();
-        self.finish_goto_idle(
-            true,
-            false,
-            idle_state,
-            Some("Mount moved — will re-align on next GoTo".to_string()),
-        );
+        self.finish_goto_idle(true, false, idle_state, Some(MountNotice::MovedOffTarget));
     }
 
     pub(super) fn handle_solved(&mut self, ra_j2000: f64, dec_j2000: f64, solve_epoch: u64) {
@@ -230,10 +227,13 @@ impl MountController {
                         } else if !self.target_lock.relock_on_sync
                             && err_deg > TARGET_LOCK_MAX_DRIFT_DEG
                         {
-                            self.disarm_target_lock(&format!(
-                                "mount moved > {:.0}° off target",
-                                TARGET_LOCK_MAX_DRIFT_DEG
-                            ));
+                            self.disarm_target_lock(
+                                MountNotice::MovedOffTarget,
+                                &format!(
+                                    "mount moved > {:.0}° off target",
+                                    TARGET_LOCK_MAX_DRIFT_DEG
+                                ),
+                            );
                         } else {
                             if self.target_lock.relock_on_sync {
                                 if let Some((ref mut tgt, _)) = self.target_lock.target {
@@ -365,14 +365,14 @@ impl MountController {
                         false,
                         false,
                         fallback,
-                        Some("Mount refused to enable tracking".to_string()),
+                        Some(MountNotice::CommandRejected),
                     );
                     return;
                 }
-                Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
-                    warn!("Mount safety halt before post-slew sync: {}", msg);
+                Ok(StartTrackingOutcome::SafetyHalt(notice)) => {
+                    warn!("Mount safety halt before post-slew sync: {:?}", notice);
                     let fallback = self.ready_idle_ui_state();
-                    self.finish_goto_idle(false, false, fallback, Some(msg.to_string()));
+                    self.finish_goto_idle(false, false, fallback, Some(notice));
                     return;
                 }
                 Err(e) => {
@@ -419,13 +419,7 @@ impl MountController {
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
                             rej.offset_deg
                         );
-                        self.finish_post_stop_tracking(
-                            err_deg,
-                            Some(format!(
-                                "Mount rejected sync (offset {:.2}°)",
-                                rej.offset_deg
-                            )),
-                        );
+                        self.finish_post_stop_tracking(err_deg, Some(MountNotice::CommandRejected));
                         return;
                     }
                     sync_rejection = Some(rej);
@@ -475,10 +469,7 @@ impl MountController {
                     "Mount rejected sync (offset {:.2}° > {:.0}°); skipping syncless re-GoTo",
                     rb_sep, CLASS_A_MAX_OFFSET_CENTER_DEG
                 );
-                self.finish_post_stop_tracking(
-                    err_deg,
-                    Some(format!("Mount rejected sync (offset {:.2}°)", rb_sep)),
-                );
+                self.finish_post_stop_tracking(err_deg, Some(MountNotice::CommandRejected));
                 return;
             }
             info!(
@@ -515,10 +506,7 @@ impl MountController {
             }
             Ok(false) => {
                 warn!("Mount rejected fine re-GoTo command");
-                self.finish_post_stop_tracking(
-                    err_deg,
-                    Some("Mount rejected centering slew".to_string()),
-                );
+                self.finish_post_stop_tracking(err_deg, Some(MountNotice::CommandRejected));
             }
             Err(e) => {
                 self.log_io_error("Mount fine re-GoTo I/O error", &e);
@@ -557,10 +545,10 @@ impl MountController {
                 if status.is_tracking {
                     self.handle_background_sync(solved_ra_j2000, solved_dec_j2000);
                 }
-                self.disarm_target_lock(&format!(
-                    "mount moved > {:.0}° off target",
-                    TARGET_LOCK_MAX_DRIFT_DEG
-                ));
+                self.disarm_target_lock(
+                    MountNotice::MovedOffTarget,
+                    &format!("mount moved > {:.0}° off target", TARGET_LOCK_MAX_DRIFT_DEG),
+                );
             }
             return;
         }
@@ -582,7 +570,10 @@ impl MountController {
         if let Some((alt, _)) = self.alt_az_now(target_ra_jnow, target_dec_jnow) {
             let (min_alt, max_alt) = self.handle.slew_limits();
             if alt < min_alt || alt > max_alt {
-                self.disarm_target_lock(&format!("target altitude {:.1}° outside limits", alt));
+                self.disarm_target_lock(
+                    MountNotice::TargetAltitudeLimit,
+                    &format!("target altitude {:.1}° outside limits", alt),
+                );
                 return;
             }
         }
@@ -681,10 +672,10 @@ impl MountController {
                                     self.handle
                                         .set_state_and_notice(MountUiState::Connected, None);
                                 }
-                                Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+                                Ok(StartTrackingOutcome::SafetyHalt(notice)) => {
                                     self.handle.set_state_and_notice(
                                         MountUiState::Connected,
-                                        Some(msg.to_string()),
+                                        Some(notice),
                                     );
                                 }
                                 Err(e) => {
@@ -741,10 +732,9 @@ impl MountController {
                     }
                     return;
                 }
-                Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+                Ok(StartTrackingOutcome::SafetyHalt(notice)) => {
                     let ui_state = self.ready_idle_ui_state();
-                    self.handle
-                        .set_state_and_notice(ui_state, Some(msg.to_string()));
+                    self.handle.set_state_and_notice(ui_state, Some(notice));
                     return;
                 }
                 Err(e) => {
@@ -795,13 +785,8 @@ impl MountController {
                 }
                 if !self.is_target_lock_active() || self.sky_offset.is_none() {
                     let cur_state = self.handle.telemetry().state;
-                    self.handle.set_state_and_notice(
-                        cur_state,
-                        Some(format!(
-                            "Mount rejected sync (offset {:.2}°)",
-                            rej.offset_deg
-                        )),
-                    );
+                    self.handle
+                        .set_state_and_notice(cur_state, Some(MountNotice::CommandRejected));
                 }
                 self.update_wants_solve();
             }

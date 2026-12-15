@@ -9,9 +9,9 @@ use std::time::Instant;
 use log::{info, warn};
 
 use super::super::handle::ZeroAction;
-use super::super::{MountUiState, StartTrackingOutcome};
+use super::super::{MountNotice, MountUiState, StartTrackingOutcome};
 use super::calibration::CalPostAction;
-use super::{ControllerState, MountController, SUSPENDED_MOUNT_NOTICE};
+use super::{ControllerState, MountController};
 
 impl MountController {
     /// Adopts `incoming_seq` onto preserved active GoTo / auto-centering state whenever a newer
@@ -67,7 +67,7 @@ impl MountController {
         record_stop: bool,
         keep_lock: bool,
         ui_state: MountUiState,
-        notice: Option<String>,
+        notice: Option<MountNotice>,
     ) {
         if !keep_lock {
             self.clear_target_lock();
@@ -88,12 +88,12 @@ impl MountController {
         clear_fence: bool,
         record_stop: bool,
         ui_state: MountUiState,
-        notice: Option<String>,
+        notice: Option<MountNotice>,
     ) {
         self.finish_idle_core(clear_fence, record_stop, false, ui_state, notice);
     }
 
-    pub(super) fn finish_goto_tracking(&mut self, notice: Option<String>) {
+    pub(super) fn finish_goto_tracking(&mut self, notice: Option<MountNotice>) {
         self.finish_goto_tracking_settled(notice, false);
     }
 
@@ -105,18 +105,19 @@ impl MountController {
         match self.ensure_tracking() {
             Ok(StartTrackingOutcome::Started) => true,
             Ok(StartTrackingOutcome::Refused) => {
+                warn!("Mount refused to start tracking");
                 let fallback = self.ready_idle_ui_state();
                 self.finish_goto_idle(
                     clear_fence,
                     record_stop,
                     fallback,
-                    Some("Mount refused to start tracking".to_string()),
+                    Some(MountNotice::CommandRejected),
                 );
                 false
             }
-            Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+            Ok(StartTrackingOutcome::SafetyHalt(notice)) => {
                 let fallback = self.ready_idle_ui_state();
-                self.finish_goto_idle(clear_fence, record_stop, fallback, Some(msg.to_string()));
+                self.finish_goto_idle(clear_fence, record_stop, fallback, Some(notice));
                 false
             }
             Err(e) => {
@@ -129,7 +130,7 @@ impl MountController {
 
     pub(super) fn finish_goto_tracking_settled(
         &mut self,
-        notice: Option<String>,
+        notice: Option<MountNotice>,
         record_stop: bool,
     ) {
         let clear_fence = record_stop || self.handle.is_physically_slewing();
@@ -150,7 +151,7 @@ impl MountController {
         &mut self,
         resume_tracking: bool,
         record_stop: bool,
-        notice: Option<String>,
+        notice: Option<MountNotice>,
     ) {
         if resume_tracking && self.is_driver_calibrated() {
             self.tracking_paused = false;
@@ -168,7 +169,7 @@ impl MountController {
     fn abort_motion_and_settle(
         &mut self,
         resume_tracking: bool,
-        notice: Option<String>,
+        notice: Option<MountNotice>,
         err_context: &str,
     ) {
         let Some(motors_moving) = self.abort_driver_motion(err_context) else {
@@ -183,8 +184,8 @@ impl MountController {
         if self.driver.is_some() {
             return true;
         }
-        let cur = self.handle.telemetry().state;
-        let state = if cur == MountUiState::Connecting {
+        let tel = self.handle.telemetry();
+        let state = if tel.state == MountUiState::Connecting {
             MountUiState::Connecting
         } else {
             MountUiState::Reconnecting
@@ -192,13 +193,7 @@ impl MountController {
         self.clear_target_lock();
         self.handle.set_goto_active(false);
         self.handle.clear_slewing(false);
-        let notice = if self.suspended {
-            SUSPENDED_MOUNT_NOTICE
-        } else {
-            "Mount not connected"
-        };
-        self.handle
-            .set_state_and_notice(state, Some(notice.to_string()));
+        self.handle.update_idle_state(state, false);
         false
     }
 
@@ -217,11 +212,12 @@ impl MountController {
                 true
             }
             Ok(false) => {
+                warn!("Mount refused to unpark");
                 self.finish_goto_idle(
                     true,
                     aborted_prior_motion,
                     MountUiState::Parked,
-                    Some("Mount refused to unpark".to_string()),
+                    Some(MountNotice::CommandRejected),
                 );
                 false
             }
@@ -297,7 +293,7 @@ impl MountController {
         &mut self,
         incoming_seq: u64,
         idle_state: MountUiState,
-        notice: String,
+        notice: MountNotice,
     ) {
         self.preserve_active_seq(incoming_seq);
         match self.state {
@@ -387,7 +383,7 @@ impl MountController {
             Ok(false) => {
                 warn!("Mount rejected GoTo command");
                 let mut final_state = rejected_state;
-                let mut notice = "Mount rejected GoTo command";
+                let mut notice = MountNotice::CommandRejected;
                 if matches!(
                     rejected_state,
                     MountUiState::Tracking | MountUiState::AutoCentering
@@ -397,9 +393,9 @@ impl MountController {
                         Ok(StartTrackingOutcome::Refused) => {
                             final_state = self.ready_idle_ui_state();
                         }
-                        Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
+                        Ok(StartTrackingOutcome::SafetyHalt(halt)) => {
                             final_state = self.ready_idle_ui_state();
-                            notice = msg;
+                            notice = halt;
                         }
                         Err(e) => {
                             self.log_io_error("Resume tracking after rejected GoTo failed", &e);
@@ -408,12 +404,7 @@ impl MountController {
                         }
                     }
                 }
-                self.finish_goto_idle(
-                    true,
-                    aborted_prior_motion,
-                    final_state,
-                    Some(notice.to_string()),
-                );
+                self.finish_goto_idle(true, aborted_prior_motion, final_state, Some(notice));
             }
             Err(e) => {
                 self.log_io_error("Mount GoTo I/O error", &e);
@@ -545,7 +536,7 @@ impl MountController {
             self.reject_goto_preserving_active_motion(
                 cmd_seq,
                 MountUiState::NeedsCalibration,
-                "Initial plate solve required before GoTo".to_string(),
+                MountNotice::CommandRejected,
             );
             return;
         }
@@ -555,20 +546,16 @@ impl MountController {
 
         if let Some((alt, _)) = self.alt_az_now(ra_jnow, dec_jnow) {
             let (min_alt, max_alt) = self.handle.slew_limits();
-            let violation = if alt < min_alt {
-                Some(("below horizon", "<", min_alt))
-            } else if alt > max_alt {
-                Some(("above altitude", ">", max_alt))
-            } else {
-                None
-            };
-            if let Some((kind, op, limit)) = violation {
+            if !(min_alt..=max_alt).contains(&alt) {
                 warn!(
-                    "Rejected GoTo to ({:.3}, {:.3}): target altitude {:.1}° {} {:.1}°",
-                    ra_j2000, dec_j2000, alt, op, limit
+                    "Rejected GoTo to ({:.3}, {:.3}): target altitude {:.1}° outside {:.1}°..={:.1}°",
+                    ra_j2000, dec_j2000, alt, min_alt, max_alt
                 );
-                let notice = format!("Target {} limit ({:.1}° {} {:.1}°)", kind, alt, op, limit);
-                self.reject_goto_preserving_active_motion(cmd_seq, idle_state, notice);
+                self.reject_goto_preserving_active_motion(
+                    cmd_seq,
+                    idle_state,
+                    MountNotice::TargetAltitudeLimit,
+                );
                 return;
             }
         }
@@ -692,11 +679,10 @@ impl MountController {
                     self.handle.set_state_and_notice(ui_state, None);
                 }
                 Ok(false) => {
+                    warn!("Mount refused to stop tracking");
                     let cur = self.handle.telemetry().state;
-                    self.handle.set_state_and_notice(
-                        cur,
-                        Some("Mount refused to stop tracking".to_string()),
-                    );
+                    self.handle
+                        .set_state_and_notice(cur, Some(MountNotice::CommandRejected));
                 }
                 Err(e) => {
                     self.log_io_error("Mount stop tracking failed", &e);
@@ -715,10 +701,11 @@ impl MountController {
 
         if !self.is_driver_calibrated() {
             if !self.is_driver_goto_ready() {
+                warn!("Rejected tracking: initial plate solve required before tracking");
                 self.clear_target_lock();
                 self.handle.set_state_and_notice(
                     MountUiState::NeedsCalibration,
-                    Some("Initial plate solve required before tracking".to_string()),
+                    Some(MountNotice::CommandRejected),
                 );
                 return;
             }
@@ -758,9 +745,10 @@ impl MountController {
             None
         };
         if let Some((state, msg)) = rejection {
+            warn!("{}", msg);
             self.preserve_active_seq(cmd_seq);
             self.handle
-                .set_state_and_notice(state, Some(msg.to_string()));
+                .set_state_and_notice(state, Some(MountNotice::CommandRejected));
             return;
         }
 
@@ -795,11 +783,10 @@ impl MountController {
                 self.handle.set_state_and_notice(MountUiState::AtZero, None);
             }
             Ok(false) => {
+                warn!("Mount refused to set zero position");
                 let ui_state = self.current_idle_ui_state();
-                self.handle.set_state_and_notice(
-                    ui_state,
-                    Some("Mount refused to set zero position".to_string()),
-                );
+                self.handle
+                    .set_state_and_notice(ui_state, Some(MountNotice::CommandRejected));
             }
             Err(e) => {
                 self.log_io_error("Mount Set Zero Position I/O error", &e);
@@ -818,10 +805,11 @@ impl MountController {
         });
         let idle_state = self.current_idle_ui_state();
         if !supported {
+            warn!("Mount does not support {}", action.label());
             self.reject_goto_preserving_active_motion(
                 cmd_seq,
                 idle_state,
-                format!("Mount does not support {}", action.label()),
+                MountNotice::CommandRejected,
             );
             return;
         }
@@ -866,12 +854,13 @@ impl MountController {
                     }
                     self.tracking_paused = true;
                 }
+                warn!("Mount refused {}", action.label());
                 let fallback = self.current_idle_ui_state();
                 self.finish_goto_idle(
                     true,
                     aborted_prior_motion,
                     fallback,
-                    Some(format!("Mount refused {}", action.label())),
+                    Some(MountNotice::CommandRejected),
                 );
             }
             Err(e) => {
