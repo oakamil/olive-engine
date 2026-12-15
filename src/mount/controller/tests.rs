@@ -52,6 +52,7 @@ struct MockMountState {
     goto_zero_calls: usize,
     search_zero_calls: usize,
     manual_slew_calls: Vec<(i8, i8, u8)>,
+    fail_next_manual_slew: bool,
     block_poll_until_cancel: bool,
     in_blocked_poll: bool,
     driver_dropped: bool,
@@ -93,6 +94,7 @@ impl MockMountState {
             goto_zero_calls: 0,
             search_zero_calls: 0,
             manual_slew_calls: Vec::new(),
+            fail_next_manual_slew: false,
             block_poll_until_cancel: false,
             in_blocked_poll: false,
             driver_dropped: false,
@@ -285,6 +287,13 @@ impl MountDriver for MockMountDriver {
     fn manual_slew(&mut self, axis1_dir: i8, axis2_dir: i8, speed: u8) -> IoResult<()> {
         let mut st = self.shared.lock().unwrap();
         st.manual_slew_calls.push((axis1_dir, axis2_dir, speed));
+        if st.fail_next_manual_slew {
+            st.fail_next_manual_slew = false;
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "simulated manual slew I/O error",
+            ));
+        }
         let active = (axis1_dir != 0 || axis2_dir != 0) && speed > 0;
         st.status.is_slewing = active;
         if active {
@@ -1120,6 +1129,12 @@ fn test_manual_slew_presolve_deadman_tracking_preservation_and_interrupts() {
     tm.handle.stop_manual_slew();
     tm.wait_tracking_settled();
     assert!(mock.lock().unwrap().start_tracking_calls >= 1);
+
+    // 3b) Manual slew start I/O error calls driver.abort() before disconnecting to prevent runaway.
+    let aborts_before_err = mock.lock().unwrap().abort_calls;
+    mock.lock().unwrap().fail_next_manual_slew = true;
+    tm.handle.manual_slew(0, 1, 5);
+    wait_for(|| mock.lock().unwrap().abort_calls > aborts_before_err);
     tm.stop();
 
     // 4) Class B with ZERO plate solves (uncalibrated strain-wave mount pointing at a tree):

@@ -21,8 +21,8 @@ use super::kinematic::{
 };
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MAX_RESOLVE_ADDRS, MIN_SOCKET_TIMEOUT,
-    MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT, MountCancel, UdpConnector, bind_udp_to_addr,
-    cancelled_err, invalid_data,
+    MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS, MOUNT_IO_TIMEOUT, MountCancel, UdpConnector,
+    bind_udp_to_addr, cancelled_err, invalid_data,
 };
 
 const STOP_POLL_MAX: usize = 60;
@@ -341,18 +341,16 @@ impl SkyWatcherMount {
         Ok(())
     }
 
-    fn halt_and_wait_axes(&mut self, force_halt_goto: bool) -> IoResult<()> {
+    fn halt_and_wait_axes(&mut self) -> IoResult<()> {
         let statuses = [self.query_status(1)?, self.query_status(2)?];
         // Issue `:K` to both axes before waiting so Axis 2 never keeps coasting while Axis 1 stops.
         let mut halt_res = Ok(());
         for (idx, st) in statuses.iter().enumerate() {
-            let need_halt =
-                st.running && (force_halt_goto || (st.rate_mode && !self.needs_stop_wait[idx]));
-            if need_halt {
+            if st.running && st.rate_mode && !self.needs_stop_wait[idx] {
                 let res = self.talk((idx + 1) as u8, 'K', "").map(|_| ());
                 halt_res = halt_res.and(res);
             }
-            if !st.running || force_halt_goto || st.rate_mode {
+            if !st.running || st.rate_mode {
                 self.last_high_speed_ticks[idx] = None;
             }
         }
@@ -364,6 +362,51 @@ impl SkyWatcherMount {
             self.needs_stop_wait[idx] = false;
         }
         Ok(())
+    }
+
+    fn send_halt_both_axes(&mut self, rounds: usize, cancellable: bool) -> IoResult<()> {
+        self.last_high_speed_ticks = [None, None];
+        let no_cancel = MountCancel::never();
+        let cancel = if cancellable {
+            &self.cancel
+        } else {
+            &no_cancel
+        };
+        let mut done = [false; 2];
+        let mut last_err = [None, None];
+        for _ in 0..rounds.max(1) {
+            for idx in 0..2 {
+                if done[idx] {
+                    continue;
+                }
+                if cancel.is_cancelled() {
+                    return Err(cancelled_err());
+                }
+                match talk_axis_with_timeout(
+                    &self.socket,
+                    (idx + 1) as u8,
+                    'K',
+                    "",
+                    MOUNT_IO_ATTEMPT_TIMEOUT,
+                    1,
+                    cancel,
+                ) {
+                    Ok(_) => {
+                        done[idx] = true;
+                        last_err[idx] = None;
+                        self.needs_stop_wait[idx] = true;
+                    }
+                    Err(e) => last_err[idx] = Some(e),
+                }
+            }
+            if done[0] && done[1] {
+                return Ok(());
+            }
+        }
+        Err(last_err[0]
+            .take()
+            .or_else(|| last_err[1].take())
+            .unwrap_or_else(|| Error::new(ErrorKind::TimedOut, "Sky-Watcher :K halt timed out")))
     }
 }
 
@@ -417,7 +460,11 @@ impl RawAxisMount for SkyWatcherMount {
         let a1 = axis1_dir.clamp(-1, 1);
         let a2 = axis2_dir.clamp(-1, 1);
         if (a1 == 0 && a2 == 0) || speed == 0 {
-            return self.halt_and_wait_axes(true);
+            self.send_halt_both_axes(MOUNT_IO_MAX_ATTEMPTS / 2, true)?;
+            self.wait_axis_stopped(1)?;
+            self.wait_axis_stopped(2)?;
+            self.needs_stop_wait = [false, false];
+            return Ok(());
         }
 
         let idx = (speed.clamp(MANUAL_SLEW_MIN_SPEED, MANUAL_SLEW_MAX_SPEED) - 1) as usize;
@@ -430,26 +477,7 @@ impl RawAxisMount for SkyWatcherMount {
 
     fn abort(&mut self) -> IoResult<()> {
         // Bound dead-Wi-Fi abort() to 1 attempt (500 ms) per axis (<= 1.0 s total) and bypass cancellation.
-        self.last_high_speed_ticks = [None, None];
-        let no_cancel = MountCancel::never();
-        let mut res = Ok(());
-        for idx in 0..2 {
-            let r = talk_axis_with_timeout(
-                &self.socket,
-                (idx + 1) as u8,
-                'K',
-                "",
-                MOUNT_IO_ATTEMPT_TIMEOUT,
-                1,
-                &no_cancel,
-            )
-            .map(|_| ());
-            if r.is_ok() {
-                self.needs_stop_wait[idx] = true;
-            }
-            res = res.and(r);
-        }
-        res
+        self.send_halt_both_axes(1, false)
     }
 
     fn stop_axes(&mut self) -> IoResult<()> {
@@ -457,7 +485,7 @@ impl RawAxisMount for SkyWatcherMount {
     }
 
     fn wait_until_stopped(&mut self) -> IoResult<()> {
-        self.halt_and_wait_axes(false)
+        self.halt_and_wait_axes()
     }
 }
 
@@ -555,6 +583,12 @@ fn talk_axis_with_timeout(
                                     if let Ok(err_reply) = from_utf8(&frame)
                                         && is_valid_error_payload(&err_reply[1..])
                                     {
+                                        if attempt > 0
+                                            && cmd == 'J'
+                                            && matches!(&err_reply[1..], "2" | "02")
+                                        {
+                                            return Ok(String::new());
+                                        }
                                         debug!(
                                             "Sky-Watcher rejected {:?} with {:?}",
                                             cmd_str, err_reply
@@ -1011,6 +1045,19 @@ mod tests {
         m.wait_until_stopped().unwrap();
         assert!(k_count() > k_count_after_stationary);
 
+        // manual_slew(0,0,0) sends :K1/:K2 unconditionally (interleaved on :K1 timeout, no gating :f).
+        m.manual_slew(0, 1, 5).unwrap();
+        let before_manual_stop = log.lock().unwrap().len();
+        delay_next_k1.store(true, Ordering::Release);
+        m.manual_slew(0, 0, 0).unwrap();
+        {
+            let cmds = log.lock().unwrap();
+            assert_eq!(
+                &cmds[before_manual_stop..before_manual_stop + 3],
+                [":K1", ":K2", ":K1"]
+            );
+        }
+
         let cmds = log.lock().unwrap();
         assert!(cmds.iter().any(|c| c == ":F1"));
         assert!(cmds.iter().any(|c| c == ":F2"));
@@ -1038,6 +1085,8 @@ mod tests {
         let handle = spawn(move || {
             let mut buf = [0u8; 64];
             let mut j2_seen = 0usize;
+            let mut start2_seen = 0usize;
+            let mut start1_seen = 0usize;
             while let Ok((n, peer)) = srv.recv_from(&mut buf) {
                 let cmd = from_utf8(&buf[..n]).unwrap().trim_end_matches('\r');
                 rx_log_c.lock().unwrap().push(cmd.to_string());
@@ -1080,7 +1129,20 @@ mod tests {
                     ":f1" => {
                         srv.send_to(b"=001\r", peer).unwrap();
                     }
-                    // 6) Coalesced echo + bare `"!\r"` and `"!0\r"` rejections fail fast without waiting for timeout.
+                    // 6) Retried `:J` treats `!2` (already running) as Ok, but still rejects `!3`.
+                    ":J2" => {
+                        start2_seen += 1;
+                        if start2_seen >= 2 {
+                            srv.send_to(b"!2\r", peer).unwrap();
+                        }
+                    }
+                    ":J1" => {
+                        start1_seen += 1;
+                        if start1_seen >= 2 {
+                            srv.send_to(b"!3\r", peer).unwrap();
+                        }
+                    }
+                    // 7) Coalesced echo + bare `"!\r"` and `"!0\r"` rejections fail fast without waiting for timeout.
                     ":G130" => {
                         srv.send_to(b":G130\r!\r", peer).unwrap();
                     }
@@ -1141,6 +1203,28 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidData
         );
+
+        let j2_ok = talk_axis_with_timeout(
+            &cli,
+            2,
+            'J',
+            "",
+            Duration::from_millis(60),
+            UDP_MAX_ATTEMPTS,
+            &MountCancel::never(),
+        );
+        assert_eq!(j2_ok.unwrap(), "");
+        let j1_err = talk_axis_with_timeout(
+            &cli,
+            1,
+            'J',
+            "",
+            Duration::from_millis(60),
+            UDP_MAX_ATTEMPTS,
+            &MountCancel::never(),
+        )
+        .unwrap_err();
+        assert_eq!(j1_err.kind(), ErrorKind::InvalidData);
 
         let t0 = Instant::now();
         let bare_err = talk_axis(&cli, 1, 'G', "30", &MountCancel::never()).unwrap_err();

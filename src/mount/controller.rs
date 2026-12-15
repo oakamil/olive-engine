@@ -1057,7 +1057,8 @@ impl MountController {
             }
         }
 
-        if mode != DisconnectMode::Reconnect
+        let in_manual_slew = matches!(self.state, ControllerState::ManualSlewing { .. });
+        if (mode != DisconnectMode::Reconnect || in_manual_slew)
             && (was_slewing || needs_track_halt)
             && let Some(driver) = self.driver.as_mut()
         {

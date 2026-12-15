@@ -481,6 +481,10 @@ impl MountController {
             };
             if let Err(e) = driver.manual_slew(goal.axis1_dir, goal.axis2_dir, goal.speed) {
                 self.log_io_error("Mount manual slew start failed", &e);
+                self.state = ControllerState::ManualSlewing {
+                    applied: goal,
+                    was_tracking,
+                };
                 self.disconnect_on_io_error();
                 return;
             }
