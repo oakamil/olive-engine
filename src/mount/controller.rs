@@ -58,9 +58,9 @@ const SUSPENDED_MOUNT_NOTICE: &str = "Mount paused in background";
 enum DisconnectMode {
     /// Permanent disable, endpoint change, or shutdown: aborts motion/host-tracking and drops saved model.
     Teardown,
-    /// Link lost: preserves calibrated Class B model and active GoTo/Target Lock target, skips abort on dead link, schedules exponential backoff.
+    /// Link lost: preserves calibrated Class B model and active GoTo/auto-centering target, skips abort on dead link, schedules exponential backoff.
     Reconnect,
-    /// App backgrounded: preserves calibrated Class B model and active Target Lock, aborts active motion/host-tracking, pauses reconnects.
+    /// App backgrounded: preserves calibrated Class B model and active auto-centering, aborts active motion/host-tracking, pauses reconnects.
     Suspend,
 }
 
@@ -101,6 +101,7 @@ enum ControllerState {
 #[derive(Default)]
 struct TargetLockState {
     target: Option<((f64, f64), u64)>,
+    ui_target: Option<(f64, f64)>,
     drift_margin_deg: f64,
     relock_on_sync: bool,
     last_recenter_at: Option<Instant>,
@@ -298,10 +299,6 @@ impl MountController {
             )
     }
 
-    fn keep_target_centered_enabled(&self) -> bool {
-        self.config.as_ref().is_some_and(|c| c.keep_target_centered)
-    }
-
     fn to_jnow(&self, ra_j2000: f64, dec_j2000: f64) -> (f64, f64) {
         j2000_to_jnow(ra_j2000, dec_j2000, &self.timescale)
     }
@@ -345,7 +342,21 @@ impl MountController {
         )
     }
 
-    fn update_wants_solve(&self) {
+    pub(super) fn update_wants_solve(&self) {
+        if matches!(
+            self.state,
+            ControllerState::Idle | ControllerState::Disconnected
+        ) && !self.hc_slewing
+            && !self.tracking_paused
+            && let Some((_, seq)) = self.target_lock.target
+        {
+            let _ = self.handle.with_current_seq(seq, || {
+                self.handle.set_target_lock_armed(true);
+            });
+        } else {
+            self.handle.set_target_lock_armed(false);
+        }
+
         let wants = match self.state {
             ControllerState::WaitingPostStopSolve { .. } => true,
             ControllerState::Calibrating { ref step, .. } => !step.is_slewing(),
@@ -510,29 +521,8 @@ impl MountController {
             && old.same_endpoint(new)
         {
             let gem_flip = new.gem_meridian_flip;
-            let keep_centered = new.keep_target_centered;
             self.config = new_cfg;
             self.reconnect_failures = 0;
-            if !keep_centered {
-                self.target_lock.reset_confirmations();
-                self.handle.set_target_lock_armed(false);
-                self.update_wants_solve();
-            } else if !paused
-                && !matches!(self.state, ControllerState::ManualSlewing { .. })
-                && let Some((tgt, seq)) = self.target_lock.target
-                && !self.handle.is_target_lock_armed()
-            {
-                let can_arm = self.driver.is_none()
-                    || (matches!(self.state, ControllerState::Idle)
-                        && self
-                            .last_status
-                            .is_some_and(|s| self.can_hold_target_lock_in_idle(&s)));
-                if can_arm {
-                    self.arm_target_lock(tgt, seq);
-                } else {
-                    self.clear_target_lock();
-                }
-            }
             if paused {
                 self.handle.set_state_and_notice(
                     MountUiState::Reconnecting,
@@ -554,8 +544,8 @@ impl MountController {
         self.config = new_cfg;
         if let Some(ref cfg) = self.config {
             info!(
-                "Mount control configured: {:?} {}:{} (target_lock={}, gem_flip={})",
-                cfg.protocol, cfg.host, cfg.port, cfg.keep_target_centered, cfg.gem_meridian_flip
+                "Mount control configured: {:?} {}:{} (gem_flip={})",
+                cfg.protocol, cfg.host, cfg.port, cfg.gem_meridian_flip
             );
             self.handle.clear_connected_model();
             if paused {
@@ -640,7 +630,6 @@ impl MountController {
         {
             self.clear_target_lock();
             self.tracking_paused = true;
-            self.update_wants_solve();
             let ui_state = raw.effective_ui_state(self.is_driver_goto_ready());
             self.handle
                 .set_state_and_notice(ui_state, Some(ev.message().to_string()));
@@ -668,7 +657,6 @@ impl MountController {
                         "Manual/external slew detected during centering; cancelling centering",
                     );
                 } else if let Some(ev) = raw.safety_notice {
-                    self.clear_target_lock();
                     self.tracking_paused = true;
                     let ui_state = raw.effective_ui_state(self.is_driver_goto_ready());
                     self.finish_goto_idle(false, false, ui_state, Some(ev.message().to_string()));
@@ -791,11 +779,10 @@ impl MountController {
             };
             self.update_wants_solve();
             self.handle.set_state_and_notice(
-                MountUiState::Centering,
+                MountUiState::Slewing,
                 raw.safety_notice.map(|ev| ev.message().to_string()),
             );
         } else if let Some(ev) = raw.safety_notice {
-            self.clear_target_lock();
             self.tracking_paused = true;
             let fallback = self.ready_idle_ui_state();
             self.finish_goto_idle(true, true, fallback, Some(ev.message().to_string()));
@@ -820,6 +807,7 @@ impl MountController {
             } else {
                 self.clear_target_lock();
             }
+            self.update_wants_solve();
         } else if !raw.is_slewing && self.hc_slewing {
             info!("External mount slew settled");
             self.hc_slewing = false;
@@ -827,7 +815,14 @@ impl MountController {
             settled_hc_slew = true;
         }
         if self.target_lock.target.is_some() && !self.can_hold_target_lock_in_idle(raw) {
-            self.clear_target_lock();
+            let why = if raw.is_parked {
+                "mount parked"
+            } else if raw.at_zero {
+                "mount at zero position"
+            } else {
+                "tracking stopped"
+            };
+            self.disarm_target_lock(why);
         }
         if settled_hc_slew {
             self.update_wants_solve();
@@ -936,11 +931,15 @@ impl MountController {
                             } else {
                                 self.timings.poll_interval_idle
                             };
-                        // Discard any stale abort or manual slew requested while disconnected.
-                        self.handle.clear_abort_request();
+                        let aborted_while_disconnected = self.handle.take_abort_request();
                         self.handle.clear_manual_slew_slot();
+                        let tracking_or_restoring = status.is_tracking
+                            || self.hc_slewing
+                            || self.driver_needs_calibration();
                         if self.target_lock.target.is_some_and(|(_, seq)| {
-                            self.handle.is_stale_cmd(seq)
+                            aborted_while_disconnected
+                                || self.handle.is_stale_cmd(seq)
+                                || !tracking_or_restoring
                                 || !self.can_hold_target_lock_in_idle(&status)
                         }) {
                             self.clear_target_lock();
@@ -1088,29 +1087,22 @@ impl MountController {
         self.sky_offset = None;
         self.site_synced = false;
         self.last_passive_sample = None;
-        let reconnect_target = (mode != DisconnectMode::Teardown && !self.tracking_paused)
-            .then(|| match self.state {
-                ControllerState::Slewing {
-                    target_j2000, seq, ..
-                }
-                | ControllerState::WaitingPostStopSolve {
-                    target_j2000, seq, ..
-                } => Some((target_j2000, seq)),
-                ControllerState::Idle | ControllerState::Disconnected if !self.hc_slewing => {
-                    self.target_lock.target
-                }
-                _ => None,
-            })
-            .flatten();
+        let drop_lock = mode == DisconnectMode::Teardown
+            || self.tracking_paused
+            || self.hc_slewing
+            || matches!(
+                self.state,
+                ControllerState::Calibrating { .. }
+                    | ControllerState::Homing { .. }
+                    | ControllerState::ManualSlewing { .. }
+            );
         self.hc_slewing = false;
         self.state = ControllerState::Disconnected;
-        self.target_lock.target = None;
         self.target_lock.relock_on_sync = false;
-        if let Some((target_j2000, seq)) = reconnect_target {
-            self.arm_target_lock(target_j2000, seq);
-        }
-        if self.target_lock.target.is_none() {
+        if drop_lock {
             self.clear_target_lock();
+        } else {
+            self.update_wants_solve();
         }
         self.handle.set_connected(false);
         self.handle.clear_manual_slew_slot();

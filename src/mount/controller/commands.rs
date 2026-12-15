@@ -14,17 +14,13 @@ use super::calibration::CalPostAction;
 use super::{ControllerState, MountController, SUSPENDED_MOUNT_NOTICE};
 
 impl MountController {
-    /// Adopts `incoming_seq` onto preserved active GoTo / Target Lock state whenever a newer
+    /// Adopts `incoming_seq` onto preserved active GoTo / auto-centering state whenever a newer
     /// command is rejected or ignored without disturbing the ongoing operation.
     pub(super) fn preserve_active_seq(&mut self, incoming_seq: u64) {
-        let armed = self.keep_target_centered_enabled() && !self.tracking_paused;
-        let has_lock = self.target_lock.target.is_some()
-            && !matches!(self.state, ControllerState::ManualSlewing { .. });
-        if !self.handle.with_current_seq(incoming_seq, || {
-            if has_lock {
-                self.handle.set_target_lock_armed(armed);
-            }
-        }) {
+        if !self
+            .handle
+            .sync_ui_target(incoming_seq, None, self.target_lock.ui_target)
+        {
             return;
         }
         match &mut self.state {
@@ -39,6 +35,7 @@ impl MountController {
         if let Some((_, seq)) = self.target_lock.target.as_mut() {
             *seq = incoming_seq;
         }
+        self.update_wants_solve();
     }
 
     /// Stops Class A hardware tracking on non-resuming aborts/stops so firmware cannot
@@ -64,6 +61,28 @@ impl MountController {
         true
     }
 
+    fn finish_idle_core(
+        &mut self,
+        clear_fence: bool,
+        record_stop: bool,
+        keep_lock: bool,
+        ui_state: MountUiState,
+        notice: Option<String>,
+    ) {
+        if !keep_lock {
+            self.clear_target_lock();
+        }
+        self.handle.set_goto_active(false);
+        if clear_fence {
+            self.handle.clear_slewing(record_stop);
+        }
+        self.hc_slewing = false;
+        self.state = ControllerState::Idle;
+        self.next_poll_at = Instant::now() + self.timings.poll_interval_idle;
+        self.update_wants_solve();
+        self.handle.set_state_and_notice(ui_state, notice);
+    }
+
     pub(super) fn finish_goto_idle(
         &mut self,
         clear_fence: bool,
@@ -71,14 +90,7 @@ impl MountController {
         ui_state: MountUiState,
         notice: Option<String>,
     ) {
-        self.handle.set_goto_active(false);
-        if clear_fence {
-            self.handle.clear_slewing(record_stop);
-        }
-        self.hc_slewing = false;
-        self.state = ControllerState::Idle;
-        self.handle.set_state_and_notice(ui_state, notice);
-        self.update_wants_solve();
+        self.finish_idle_core(clear_fence, record_stop, false, ui_state, notice);
     }
 
     pub(super) fn finish_goto_tracking(&mut self, notice: Option<String>) {
@@ -93,7 +105,6 @@ impl MountController {
         match self.ensure_tracking() {
             Ok(StartTrackingOutcome::Started) => true,
             Ok(StartTrackingOutcome::Refused) => {
-                self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
                 self.finish_goto_idle(
                     clear_fence,
@@ -104,13 +115,11 @@ impl MountController {
                 false
             }
             Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
-                self.clear_target_lock();
                 let fallback = self.ready_idle_ui_state();
                 self.finish_goto_idle(clear_fence, record_stop, fallback, Some(msg.to_string()));
                 false
             }
             Err(e) => {
-                self.clear_target_lock();
                 self.log_io_error("Start tracking after GoTo failed", &e);
                 self.disconnect_on_io_error();
                 false
@@ -125,7 +134,13 @@ impl MountController {
     ) {
         let clear_fence = record_stop || self.handle.is_physically_slewing();
         if self.ensure_tracking_or_finish_idle(clear_fence, record_stop) {
-            self.finish_goto_idle(clear_fence, record_stop, MountUiState::Tracking, notice);
+            self.finish_idle_core(
+                clear_fence,
+                record_stop,
+                true,
+                MountUiState::Tracking,
+                notice,
+            );
         }
     }
 
@@ -202,7 +217,6 @@ impl MountController {
                 true
             }
             Ok(false) => {
-                self.clear_target_lock();
                 self.finish_goto_idle(
                     true,
                     aborted_prior_motion,
@@ -298,22 +312,16 @@ impl MountController {
                 self.handle
                     .set_state_and_notice(MountUiState::Slewing, Some(notice));
             }
-            ControllerState::Slewing {
-                fine_passes_done, ..
-            } => {
+            ControllerState::Slewing { .. } => {
                 self.handle.set_goto_active(true);
-                let ui = if fine_passes_done > 0 {
-                    MountUiState::Centering
-                } else {
-                    MountUiState::Slewing
-                };
-                self.handle.set_state_and_notice(ui, Some(notice));
+                self.handle
+                    .set_state_and_notice(MountUiState::Slewing, Some(notice));
             }
             ControllerState::WaitingPostStopSolve { ref mut epoch, .. } => {
                 *epoch = self.handle.clear_slewing(false);
                 self.handle.set_goto_active(true);
                 self.handle
-                    .set_state_and_notice(MountUiState::Centering, Some(notice));
+                    .set_state_and_notice(MountUiState::Slewing, Some(notice));
             }
             ControllerState::ManualSlewing { .. }
             | ControllerState::Idle
@@ -323,7 +331,7 @@ impl MountController {
                     self.handle
                         .set_state_and_notice(MountUiState::Slewing, Some(notice));
                 } else {
-                    self.finish_goto_idle(true, false, idle_state, Some(notice));
+                    self.finish_idle_core(true, false, true, idle_state, Some(notice));
                 }
             }
         }
@@ -335,7 +343,6 @@ impl MountController {
         seq: u64,
         fine_passes_done: u8,
         prev_err_deg: Option<f64>,
-        ui_state: MountUiState,
     ) {
         self.state = ControllerState::Slewing {
             target_j2000,
@@ -347,7 +354,8 @@ impl MountController {
         };
         self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
         self.update_wants_solve();
-        self.handle.set_state_and_notice(ui_state, None);
+        self.handle
+            .set_state_and_notice(MountUiState::Slewing, None);
     }
 
     pub(super) fn start_coarse_goto(
@@ -361,8 +369,6 @@ impl MountController {
         let (ra_jnow, dec_jnow) = self.to_jnow(ra_j2000, dec_j2000);
         // Re-assert fence and active flags right before commanding motors so a concurrent
         // `tick()` slew-stop transition cannot clear them between `MountHandle::goto()` and here.
-        self.clear_target_lock();
-        self.target_lock.last_recenter_at = None;
         self.sync_rejected = false;
         self.tracking_paused = false;
         self.handle.mark_slew_started();
@@ -376,19 +382,16 @@ impl MountController {
                     "Mount coarse GoTo started -> J2000 ({:.4}, {:.4}) / JNow ({:.4}, {:.4})",
                     ra_j2000, dec_j2000, ra_jnow, dec_jnow
                 );
-                self.enter_slewing_state(
-                    (ra_j2000, dec_j2000),
-                    seq,
-                    0,
-                    None,
-                    MountUiState::Slewing,
-                );
+                self.enter_slewing_state((ra_j2000, dec_j2000), seq, 0, None);
             }
             Ok(false) => {
                 warn!("Mount rejected GoTo command");
                 let mut final_state = rejected_state;
                 let mut notice = "Mount rejected GoTo command";
-                if rejected_state == MountUiState::Tracking {
+                if matches!(
+                    rejected_state,
+                    MountUiState::Tracking | MountUiState::AutoCentering
+                ) {
                     match self.ensure_tracking() {
                         Ok(StartTrackingOutcome::Started) => {}
                         Ok(StartTrackingOutcome::Refused) => {
@@ -452,18 +455,23 @@ impl MountController {
             }
 
             let was_tracking = match self.state {
-                ControllerState::Idle => self.last_status.is_some_and(|s| s.is_tracking),
+                ControllerState::Idle => self.last_status.is_some_and(|s| {
+                    (s.is_tracking || self.is_target_lock_active()) && !s.is_parked && !s.at_zero
+                }),
                 ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => {
                     true
                 }
                 _ => false,
             };
-            let relock = if was_tracking && self.is_target_lock_active() {
-                self.target_lock.target
+            if matches!(self.state, ControllerState::Idle)
+                && was_tracking
+                && self.is_target_lock_active()
+            {
+                let seq = pending_start_seq.unwrap_or_else(|| self.handle.cmd_seq());
+                self.adopt_target_seq(seq, true);
             } else {
-                None
-            };
-            self.clear_target_lock();
+                self.clear_target_lock();
+            }
             if self
                 .abort_active_and_unpark("Abort before manual slew failed")
                 .is_none()
@@ -490,11 +498,6 @@ impl MountController {
                 st.is_tracking = false;
                 st.at_zero = false;
             }
-            if let Some((tgt, _)) = relock {
-                let seq = pending_start_seq.unwrap_or_else(|| self.handle.cmd_seq());
-                self.target_lock.target = Some((tgt, seq));
-                self.target_lock.relock_on_sync = true;
-            }
             self.state = ControllerState::ManualSlewing {
                 applied: goal,
                 was_tracking,
@@ -520,13 +523,7 @@ impl MountController {
                 st.at_zero = false;
             }
             self.rearm_bg_sync();
-            self.next_poll_at = Instant::now();
             self.settle_tracking_or_paused_idle(was_tracking, true, None);
-            if !self.tracking_paused
-                && let Some((tgt, seq)) = self.target_lock.target
-            {
-                self.arm_target_lock(tgt, seq);
-            }
         } else {
             // Clear any orphaned optimistic fence/seq from a tap-and-release or deadman expiry
             // that completed before `sync_manual_slew()` entered `ManualSlewing`.
@@ -539,6 +536,7 @@ impl MountController {
 
     pub(super) fn handle_goto(&mut self, ra_j2000: f64, dec_j2000: f64, cmd_seq: u64) {
         if self.handle.is_stale_cmd(cmd_seq) || !self.ensure_connected_or_notify() {
+            self.handle.sync_ui_target(cmd_seq, None, None);
             return;
         }
 
@@ -578,6 +576,7 @@ impl MountController {
         // Uncalibrated Class B mount with >= 1 plate solve: automatically probe Alt-Az vs EQ
         // and build the sky model, then chain straight into slewing to `(ra_j2000, dec_j2000)`.
         if self.driver_needs_calibration() {
+            self.set_locked_target((ra_j2000, dec_j2000), cmd_seq);
             if let ControllerState::Calibrating {
                 ref mut post_action,
                 ..
@@ -607,6 +606,8 @@ impl MountController {
         let Some(aborted_prior_motion) =
             self.abort_active_and_unpark("Abort before new GoTo failed")
         else {
+            self.clear_target_lock();
+            self.handle.sync_ui_target(cmd_seq, None, None);
             return;
         };
 
@@ -616,6 +617,7 @@ impl MountController {
         } else {
             self.current_idle_ui_state()
         };
+        self.set_locked_target((ra_j2000, dec_j2000), cmd_seq);
         self.start_coarse_goto(
             ra_j2000,
             dec_j2000,
@@ -631,6 +633,7 @@ impl MountController {
             .target
             .is_some_and(|(_, lseq)| lseq <= cmd_seq)
         {
+            info!("Disarming auto-centering: target cleared");
             self.clear_target_lock();
         }
         if self.handle.is_stale_cmd(cmd_seq) {
@@ -639,18 +642,19 @@ impl MountController {
 
         match self.state {
             ControllerState::Slewing { .. } | ControllerState::WaitingPostStopSolve { .. } => {
-                self.abort_motion_and_settle(
-                    true,
-                    Some("Slew aborted".to_string()),
-                    "Mount abort on clear target failed",
-                );
+                self.abort_motion_and_settle(true, None, "Mount abort on clear target failed");
             }
             ControllerState::Calibrating { post_action, .. } if post_action.is_goto_active() => {
                 self.abort_motion_and_settle(
                     false,
-                    Some("Calibration aborted".to_string()),
+                    None,
                     "Mount calibration abort on clear target failed",
                 );
+            }
+            ControllerState::Idle if !self.hc_slewing => {
+                self.reconcile_fence_with_state();
+                let ui_state = self.current_idle_ui_state();
+                self.handle.set_state_and_notice(ui_state, None);
             }
             ControllerState::Idle
             | ControllerState::Homing { .. }
@@ -878,7 +882,16 @@ impl MountController {
     }
 
     pub(super) fn handle_abort(&mut self) {
-        self.clear_target_lock();
+        let abort_seq = self.handle.cmd_seq();
+        match self.state {
+            ControllerState::ManualSlewing {
+                was_tracking: true, ..
+            } if self.is_target_lock_active() => self.adopt_target_seq(abort_seq, true),
+            ControllerState::Idle if !self.hc_slewing && self.is_target_lock_active() => {
+                self.adopt_target_seq(abort_seq, false);
+            }
+            _ => self.clear_target_lock(),
+        }
         if !self.is_actively_moving() {
             self.handle.set_goto_active(false);
             // Clear optimistic fence if a queued GoTo or manual slew was superseded before running.
@@ -897,13 +910,8 @@ impl MountController {
             | ControllerState::Idle
             | ControllerState::Disconnected => false,
         };
-        let notice = match self.state {
-            ControllerState::Calibrating { .. } => Some("Calibration aborted".to_string()),
-            ControllerState::ManualSlewing { .. } => None,
-            _ => Some("Slew aborted".to_string()),
-        };
 
-        self.abort_motion_and_settle(resume_tracking, notice, "Mount abort I/O error");
+        self.abort_motion_and_settle(resume_tracking, None, "Mount abort I/O error");
     }
 
     pub(super) fn ensure_tracking(&mut self) -> IoResult<StartTrackingOutcome> {

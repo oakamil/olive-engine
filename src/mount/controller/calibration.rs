@@ -130,7 +130,9 @@ impl MountController {
     }
 
     pub(super) fn start_calibration(&mut self, post_action: CalPostAction) {
-        self.clear_target_lock();
+        if !matches!(post_action, CalPostAction::GoTo(..)) {
+            self.clear_target_lock();
+        }
         self.handle.clear_manual_slew_slot();
         self.tracking_paused = false;
         if self.is_actively_moving() {

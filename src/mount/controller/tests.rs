@@ -318,7 +318,7 @@ impl TestMount {
     }
 
     fn is_centering_ready(&self) -> bool {
-        self.state() == MountUiState::Centering
+        self.state() == MountUiState::Slewing
             && !self.handle.is_physically_slewing()
             && self.handle.wants_solve()
     }
@@ -334,7 +334,10 @@ impl TestMount {
     fn wait_tracking_settled(&self) {
         wait_for(|| {
             !self.handle.is_goto_active()
-                && self.state() == MountUiState::Tracking
+                && matches!(
+                    self.state(),
+                    MountUiState::Tracking | MountUiState::AutoCentering
+                )
                 && !self.handle.is_physically_slewing()
         });
     }
@@ -403,7 +406,7 @@ fn test_closed_loop_goto_stale_epoch_and_single_fine_pass() {
     assert!(handle.is_goto_active());
     assert!(handle.is_physically_slewing());
 
-    tm.wait_state(MountUiState::Centering);
+    tm.wait_centering_ready();
     assert!(!handle.is_physically_slewing());
     assert!(handle.is_goto_active());
 
@@ -414,7 +417,7 @@ fn test_closed_loop_goto_stale_epoch_and_single_fine_pass() {
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 1);
 
     // Fresh post-stop solve with 1.0 deg error triggers sync + fine re-GoTo, which then
-    // re-enters Centering to verify landing before completing into Tracking.
+    // verifies landing before completing into AutoCentering.
     let post_stop_epoch = handle.slew_epoch();
     handle.on_solved(151.0, 30.0, post_stop_epoch);
     wait_for(|| {
@@ -442,10 +445,10 @@ fn test_delayed_post_slew_solve_tracks_open_loop_and_completes_large_correction(
     tm.wait_centering_ready();
     assert!(mock.lock().unwrap().status.is_tracking);
 
-    // Remain in Centering (open-loop tracking, Target Lock not yet armed) well past min_solve_timeout
+    // Remain in Slewing (open-loop tracking, auto-centering not yet armed) well past min_solve_timeout
     // while plate solving is unavailable (e.g. camera cap closed or clouds).
     sleep(fast_timings().min_solve_timeout + Duration::from_millis(40));
-    assert_eq!(tm.state(), MountUiState::Centering);
+    assert_eq!(tm.state(), MountUiState::Slewing);
     assert!(handle.is_goto_active());
     assert!(!handle.is_target_lock_armed());
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 1);
@@ -457,7 +460,7 @@ fn test_delayed_post_slew_solve_tracks_open_loop_and_completes_large_correction(
     assert!(!handle.is_target_lock_armed());
 
     tm.solve_at(60.0, 15.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    wait_for(|| tm.state() == MountUiState::AutoCentering && handle.is_target_lock_armed());
     assert!(!handle.is_goto_active());
 
     tm.stop();
@@ -513,7 +516,7 @@ fn test_at_zero_skips_bg_sync_and_allows_first_goto() {
 
     mock.lock().unwrap().slew_polls_remaining = 1;
     handle.goto(80.0, 25.0);
-    tm.wait_state(MountUiState::Centering);
+    tm.wait_centering_ready();
     let ep = handle.slew_epoch();
     handle.on_solved(82.0, 25.0, ep);
     wait_for(|| {
@@ -651,7 +654,7 @@ fn test_goto_while_slewing_goto_rejected_and_hc_cancels_centering() {
         st.slew_polls_remaining = 1;
     }
     handle.goto(60.0, 30.0);
-    tm.wait_state(MountUiState::Centering);
+    tm.wait_centering_ready();
     {
         let mut st = mock.lock().unwrap();
         st.status.is_slewing = true;
@@ -899,9 +902,9 @@ fn test_class_b_single_solve_unlocks_goto_auto_probes_and_chains_slew() {
     // Final probe solve fits the sky model and immediately chains coarse GoTo -> tgt_b (goto_count == 3)!
     let (ra2, dec2) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(ra2, dec2);
-    wait_for(|| sim.lock().unwrap().goto_count == 3 && tm.state() == MountUiState::Centering);
+    wait_for(|| sim.lock().unwrap().goto_count == 3 && tm.is_centering_ready());
 
-    // Post-slew solve confirms we landed on tgt_b (the retargeted destination) -> Tracking!
+    // Post-slew solve confirms we landed on tgt_b (the retargeted destination) -> AutoCentering!
     let (landed_ra, landed_dec) = solve_sim_j2000(&sim, &ts);
     assert!(
         angular_separation_deg(tgt_b_ra, tgt_b_dec, landed_ra, landed_dec) < 0.25,
@@ -1237,9 +1240,7 @@ fn test_class_b_reconnect_preserves_model_double_drop_and_resets_on_clutch_slip(
         (ra_v + 6.0).rem_euclid(360.0),
         (dec_v + 2.0).clamp(-70.0, 70.0),
     );
-    wait_for(|| {
-        sim.lock().unwrap().goto_count == before_gotos + 1 && tm.state() == MountUiState::Centering
-    });
+    wait_for(|| sim.lock().unwrap().goto_count == before_gotos + 1 && tm.is_centering_ready());
     let (land_ra, land_dec) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(land_ra, land_dec);
     tm.wait_tracking_settled();
@@ -1298,7 +1299,7 @@ fn test_class_b_adaptive_probing_near_zenith_and_horizon() {
 
     let (ra3, dec3) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(ra3, dec3);
-    wait_for(|| sim.lock().unwrap().goto_count == 4 && tm.state() == MountUiState::Centering);
+    wait_for(|| sim.lock().unwrap().goto_count == 4 && tm.is_centering_ready());
     let (land_ra, land_dec) = solve_sim_j2000(&sim, &ts);
     assert!(angular_separation_deg(tgt_ra, 50.0, land_ra, land_dec) < 0.25);
     tm.stop();
@@ -1348,7 +1349,7 @@ fn test_iterative_centering_backlash_deadband_and_stall_guard() {
             && tm.is_centering_ready()
             && handle.slew_epoch() != ep1
     });
-    // Pass 2 lands within 1.0' (0.01°) -> finishes cleanly into Tracking!
+    // Pass 2 lands within 1.0' (0.01°) -> finishes cleanly into AutoCentering!
     tm.solve_at(150.01, 30.0);
     tm.wait_tracking_settled();
     assert_eq!(mock.lock().unwrap().goto_calls.len(), 3);
@@ -1600,19 +1601,31 @@ fn test_reconnect_exponential_backoff_and_reset() {
 }
 
 #[test]
-fn test_target_lock_drift_confirmations_cooldown_toggle_and_tracking_preservation() {
+fn test_auto_centering_drift_confirmations_jump_disarm_and_align_reanchor() {
     let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
     let tm = start_mock_controller(mock.clone(), fast_timings());
     let handle = &tm.handle;
+    handle.set_site_location(Some(89.99), Some(0.0));
 
-    // 1) Initial GoTo converges within 1' -> Target Lock arms and keeps wants_solve == true.
+    // 1) Initial GoTo converges within 1' -> AutoCentering arms and keeps wants_solve == true.
     handle.goto(100.0, 20.0);
     tm.wait_centering_ready();
     tm.solve_at(100.0, 20.0);
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
     assert!(handle.wants_solve());
     assert!(handle.is_target_lock_armed());
+    assert_eq!(handle.active_target_j2000(), Some((100.0, 20.0)));
     let gotos_after_initial = mock.lock().unwrap().goto_calls.len();
+
+    // Rejected below-horizon GoTo while AutoCentering preserves (100.0, 20.0) in active_target_j2000.
+    handle.goto(0.0, -5.0);
+    wait_for(|| {
+        tm.notice()
+            .as_deref()
+            .is_some_and(|n| n.contains("below horizon"))
+            && handle.active_target_j2000() == Some((100.0, 20.0))
+    });
+    assert_eq!(tm.state(), MountUiState::AutoCentering);
 
     // Wait past fast cooldown (40 ms).
     sleep(Duration::from_millis(60));
@@ -1625,79 +1638,70 @@ fn test_target_lock_drift_confirmations_cooldown_toggle_and_tracking_preservatio
     sleep(Duration::from_millis(40));
     assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_initial);
 
-    // 3) 3rd solve > 3.0' triggers fine recenter bump and re-arms on convergence.
+    // 3) 3rd solve > 3.0' triggers fine recenter bump and re-arms AutoCentering on convergence.
     handle.on_solved(100.12, 20.0, ep);
     wait_for(|| {
         mock.lock().unwrap().goto_calls.len() > gotos_after_initial && tm.is_centering_ready()
     });
     tm.solve_at(100.0, 20.0);
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
     assert!(handle.is_target_lock_armed());
     let gotos_after_recenter = mock.lock().unwrap().goto_calls.len();
 
-    // 4) Live toggle keep_target_centered OFF -> disarms lock (keeps tracking); ON -> re-arms!
-    let mut cfg_off = MountConfig::ioptron("127.0.0.1", 8899);
-    cfg_off.keep_target_centered = false;
-    handle.configure(Some(cfg_off));
-    wait_for(|| !handle.is_target_lock_armed());
-    assert_eq!(tm.state(), MountUiState::Tracking);
-
-    handle.configure(Some(MountConfig::ioptron("127.0.0.1", 8899)));
-    wait_for(|| handle.is_target_lock_armed());
-
-    // 5) 3 consecutive > 2.0° solves (manual clutch push) disarm Target Lock without slewing,
-    //    syncing in background while keeping sidereal tracking.
+    // 4) 3 consecutive > 2.0° solves (manual clutch push) disarm AutoCentering -> Tracking
+    //    without slewing, clear active_target_j2000, and surface notice while syncing.
     sleep(Duration::from_millis(60));
     let syncs_before_jump = mock.lock().unwrap().sync_calls.len();
     let ep2 = handle.slew_epoch();
     for _ in 0..3 {
         handle.on_solved(105.0, 20.0, ep2);
     }
-    wait_for(|| !handle.is_target_lock_armed());
+    wait_for(|| !handle.is_target_lock_armed() && handle.active_target_j2000().is_none());
     wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_jump);
     assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_recenter);
     assert_eq!(tm.state(), MountUiState::Tracking);
+    assert!(
+        tm.notice()
+            .as_deref()
+            .is_some_and(|n| n.contains("Auto-centering stopped"))
+    );
 
-    // 6) Clear target during active GoTo slew aborts the slew AND maintains sidereal tracking.
-    {
-        let mut st = mock.lock().unwrap();
-        st.slew_polls_remaining = 50;
-        st.abort_calls = 0;
+    // 5) Clear target and Abort during active GoTo slews halt cleanly with no error notice and keep tracking.
+    for (ra, use_clear) in [(110.0, true), (115.0, false)] {
+        {
+            let mut st = mock.lock().unwrap();
+            st.slew_polls_remaining = 50;
+            st.abort_calls = 0;
+        }
+        handle.goto(ra, 25.0);
+        wait_for(|| tm.state() == MountUiState::Slewing && handle.is_goto_active());
+        if use_clear {
+            handle.clear_target();
+        } else {
+            handle.abort();
+        }
+        tm.wait_tracking_settled();
+        assert!(mock.lock().unwrap().abort_calls >= 1);
+        assert!(!handle.is_target_lock_armed());
+        assert_eq!(handle.active_target_j2000(), None);
+        assert_eq!(tm.notice(), None);
     }
-    handle.goto(110.0, 25.0);
-    wait_for(|| tm.state() == MountUiState::Slewing && handle.is_goto_active());
-    handle.clear_target();
-    tm.wait_tracking_settled();
-    assert!(mock.lock().unwrap().abort_calls >= 1);
-    assert!(!handle.is_target_lock_armed());
 
-    // 7) Abort during active GoTo slew also maintains sidereal tracking and disarms Target Lock.
-    {
-        let mut st = mock.lock().unwrap();
-        st.slew_polls_remaining = 50;
-        st.abort_calls = 0;
-    }
-    handle.goto(115.0, 30.0);
-    tm.wait_state(MountUiState::Slewing);
-    handle.abort();
-    tm.wait_tracking_settled();
-    assert!(mock.lock().unwrap().abort_calls >= 1);
-    assert!(!handle.is_target_lock_armed());
-
-    // 8) TargetPixelChanged keeps Target Lock armed without moving motors, re-anchors onto the
-    //    aligned reticle's solved sky coordinate (even across > 2.0° wide-FOV Tuner shifts),
+    // 6) TargetPixelChanged keeps AutoCentering armed without moving motors, preserves catalog
+    //    active_target_j2000 while re-anchoring onto the aligned sky coordinate (even > 2.0°),
     //    and continues re-centering subsequent drift around that aligned coordinate.
     handle.goto(120.0, 20.0);
     tm.wait_centering_ready();
     tm.solve_at(120.0, 20.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    tm.wait_state(MountUiState::AutoCentering);
     let gotos_before_align = mock.lock().unwrap().goto_calls.len();
     let syncs_before_align = mock.lock().unwrap().sync_calls.len();
     handle.notify_target_pixel_changed();
     tm.solve_at(124.0, 20.0);
     wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_align);
     assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_before_align);
-    assert!(handle.is_target_lock_armed());
+    assert_eq!(tm.state(), MountUiState::AutoCentering);
+    assert_eq!(handle.active_target_j2000(), Some((120.0, 20.0)));
 
     sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
     for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
@@ -1707,7 +1711,7 @@ fn test_target_lock_drift_confirmations_cooldown_toggle_and_tracking_preservatio
         mock.lock().unwrap().goto_calls.len() == gotos_before_align + 1 && tm.is_centering_ready()
     });
     tm.solve_at(124.0, 20.0);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    tm.wait_state(MountUiState::AutoCentering);
 
     tm.stop();
 }
@@ -1722,21 +1726,21 @@ fn test_target_lock_stall_no_loop_and_syncless_fallback() {
     handle.goto(100.0, 20.0);
     tm.wait_centering_ready();
     for _ in 0..=MAX_CENTERING_PASSES {
-        wait_for(|| tm.state() == MountUiState::Tracking || tm.is_centering_ready());
-        if tm.state() == MountUiState::Tracking {
+        wait_for(|| tm.state() == MountUiState::AutoCentering || tm.is_centering_ready());
+        if tm.state() == MountUiState::AutoCentering {
             break;
         }
         let prev_gotos = mock.lock().unwrap().goto_calls.len();
         tm.solve_at(100.1, 20.0); // ~5.6' stuck error
         wait_for(|| {
-            tm.state() == MountUiState::Tracking
+            tm.state() == MountUiState::AutoCentering
                 || mock.lock().unwrap().goto_calls.len() > prev_gotos
         });
-        if tm.state() == MountUiState::Tracking {
+        if tm.state() == MountUiState::AutoCentering {
             break;
         }
     }
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
     assert!(handle.is_target_lock_armed());
     let gotos_after_stall = mock.lock().unwrap().goto_calls.len();
     sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
@@ -1766,9 +1770,9 @@ fn test_target_lock_stall_no_loop_and_syncless_fallback() {
     // Pass 0 off by 0.2° triggers sync rejection + syncless offset fine GoTo.
     tm2.solve_at(100.2, 20.0);
     wait_for(|| mock2.lock().unwrap().goto_calls.len() >= 2 && tm2.is_centering_ready());
-    // Converge -> Target Lock arms despite sync_rejected == true.
+    // Converge -> AutoCentering arms despite sync_rejected == true.
     tm2.solve_at(100.0, 20.0);
-    tm2.wait_state(MountUiState::Tracking);
+    tm2.wait_state(MountUiState::AutoCentering);
     assert!(h2.is_target_lock_armed());
     let gotos_before = mock2.lock().unwrap().goto_calls.len();
 
@@ -1874,7 +1878,7 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
         handle.goto(ra, 20.0);
         tm.wait_centering_ready();
         tm.solve_at(ra, 20.0);
-        wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+        tm.wait_state(MountUiState::AutoCentering);
     };
     let assert_drift_recenters_to = |ra: f64| {
         assert!(handle.is_target_lock_armed());
@@ -1886,7 +1890,7 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
         wait_for(|| mock.lock().unwrap().goto_calls.len() > gotos_before);
         tm.wait_centering_ready();
         tm.solve_at(ra, 20.0);
-        wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+        tm.wait_state(MountUiState::AutoCentering);
     };
     let verify_relocked_at = |ra: f64| {
         assert!(handle.is_target_lock_armed());
@@ -1937,14 +1941,42 @@ fn test_target_lock_preserved_across_set_tracking_tap_manual_slew_and_abort_fenc
     tm.solve_at(105.2, 20.0);
     assert!(!handle.is_target_lock_armed());
 
+    // Transient `!is_tracking` poll (e.g. V3.10 `:GLS#` SYS_STOPPED settle) and `abort()` during
+    // `ManualSlewing` preserve auto-centering, whereas > 2° drift while stopped disarms cleanly.
     arm_at(100.8);
-    set_hc(true);
+    handle.manual_slew(1, 0, 5);
     tm.wait_state(MountUiState::Slewing);
-    set_hc(false);
+    handle.abort();
     tm.wait_tracking_settled();
     mock.lock().unwrap().status.is_tracking = false;
-    wait_for(|| tm.state() == MountUiState::Connected && !handle.is_target_lock_armed());
+    tm.wait_state(MountUiState::Connected);
+    assert!(handle.is_target_lock_armed());
     mock.lock().unwrap().status.is_tracking = true;
+    tm.wait_state(MountUiState::AutoCentering);
+    verify_relocked_at(101.2);
+
+    mock.lock().unwrap().status.is_tracking = false;
+    tm.wait_state(MountUiState::Connected);
+    let start_calls_before = mock.lock().unwrap().start_tracking_calls;
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+        tm.solve_at(106.0, 20.0);
+    }
+    wait_for(|| !handle.is_target_lock_armed() && handle.active_target_j2000().is_none());
+    assert_eq!(
+        mock.lock().unwrap().start_tracking_calls,
+        start_calls_before
+    );
+    mock.lock().unwrap().status.is_tracking = true;
+
+    // Manual slew interrupting an unreached coarse GoTo disarms instead of re-anchoring mid-slew.
+    mock.lock().unwrap().slew_polls_remaining = 50;
+    handle.goto(130.0, 20.0);
+    tm.wait_state(MountUiState::Slewing);
+    handle.manual_slew(1, 0, 5);
+    wait_for(|| !handle.is_goto_active() && handle.active_target_j2000().is_none());
+    handle.stop_manual_slew();
+    tm.wait_tracking_settled();
+    assert_eq!(tm.state(), MountUiState::Tracking);
 
     // 3) Aborting an active slew must keep `frame_fence` (physically_slewing) raised while
     //    `start_tracking()` settles deceleration (e.g. Class B `wait_until_stopped()`).
@@ -2010,7 +2042,7 @@ fn test_class_b_physical_move_resets_cleanly_in_idle_and_mid_goto() {
     tm.wait_centering_ready();
     let (ra_land, dec_land) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(ra_land, dec_land);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    wait_for(|| tm.state() == MountUiState::AutoCentering && handle.is_target_lock_armed());
 
     let moved_rot = *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 15.0_f64.to_radians()).matrix();
     sim.lock().unwrap().rot = moved_rot;
@@ -2126,10 +2158,10 @@ fn test_disconnect_and_endpoint_switch_cancel_poll_and_abort_slew() {
     assert!(t_switch.elapsed() < Duration::from_millis(400));
     assert_eq!(connect_b_calls.load(Ordering::Acquire), 1);
 
-    // 3) Same-endpoint live config update (`keep_target_centered`) must NOT bump `config_gen`
+    // 3) Same-endpoint live config update (`gem_meridian_flip`) must NOT bump `config_gen`
     //    or trigger a reconnect.
     let mut live_cfg = MountConfig::ioptron("127.0.0.1", 8900);
-    live_cfg.keep_target_centered = false;
+    live_cfg.gem_meridian_flip = false;
     handle.configure(Some(live_cfg));
     sleep(Duration::from_millis(50));
     assert_eq!(connect_b_calls.load(Ordering::Acquire), 1);
@@ -2171,7 +2203,7 @@ fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
             .active_estimate_j2000()
             .is_some_and(|(ra, dec)| angular_separation_deg(ra, dec, 120.0, 35.0) < EXACT_TOL_DEG)
     });
-    tm.wait_state(MountUiState::Centering);
+    tm.wait_centering_ready();
     let post_stop_est = handle
         .active_estimate_j2000()
         .expect("estimate must persist post-stop");
@@ -2179,7 +2211,7 @@ fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
 
     tm.solve_at(120.0, 35.0);
     assert!(handle.active_estimate_j2000().is_none());
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
 
     // Class A syncless offset inverse maps shifted readback to true sky J2000 and persists across target #2.
     let (ra2_jnow, dec2_jnow) = j2000_to_jnow(140.0, 30.0, &ts);
@@ -2192,7 +2224,7 @@ fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
         st.status.dec_jnow_deg = dec2_jnow;
     }
     handle.goto(140.0, 30.0);
-    tm.wait_state(MountUiState::Centering);
+    tm.wait_centering_ready();
     let ep1 = handle.slew_epoch();
     let gotos_before = mock.lock().unwrap().goto_calls.len();
     handle.on_solved(140.0, 25.0, ep1);
@@ -2213,7 +2245,7 @@ fn active_estimate_tracks_slew_without_snapback_and_handles_class_a_offset() {
             .is_some_and(|(ra, dec)| angular_separation_deg(ra, dec, 140.0, 30.0) < OFFSET_TOL_DEG)
     });
     tm.solve_at(140.0, 30.0);
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
 
     let (ra3_jnow, dec3_jnow) = j2000_to_jnow(160.0, 30.0, &ts);
     {
@@ -2264,7 +2296,7 @@ fn test_reconnect_mid_centering_rearms_target_lock_and_disarms_when_far_or_clear
     let sep_before = angular_separation_deg(off_ra, off_dec, tgt_ra, tgt_dec);
     assert!(sep_before > 0.3 && sep_before < 0.7);
     tm.solve_at(off_ra, off_dec);
-    wait_for(|| tm.state() == MountUiState::Tracking && handle.is_target_lock_armed());
+    wait_for(|| tm.state() == MountUiState::AutoCentering && handle.is_target_lock_armed());
 
     sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
     let gotos_before_lock = sim.lock().unwrap().goto_count;
@@ -2276,7 +2308,7 @@ fn test_reconnect_mid_centering_rearms_target_lock_and_disarms_when_far_or_clear
     let (centered_ra, centered_dec) = solve_sim_j2000(&sim, &ts);
     assert!(angular_separation_deg(centered_ra, centered_dec, tgt_ra, tgt_dec) < 0.02);
     tm.solve_at(centered_ra, centered_dec);
-    tm.wait_state(MountUiState::Tracking);
+    tm.wait_state(MountUiState::AutoCentering);
 
     // 2) clear_target() or abort_if_active() during reconnect prevents Target Lock re-arm.
     simulate_class_b_drop(&sim, &tm);

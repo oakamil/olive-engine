@@ -115,9 +115,11 @@ struct ManualSlewSlot {
     goal: ManualSlewGoal,
     expires_at: Option<Instant>,
     /// Sequence bumped by `manual_slew()` on a fresh press, consumed by `sync_manual_slew()`
-    /// so a tap-and-release before `sync_manual_slew()` preserves any active GoTo / Target Lock.
+    /// so a tap-and-release before `sync_manual_slew()` preserves any active GoTo / auto-centering.
     pending_start_seq: Option<u64>,
     active_config: Option<MountConfig>,
+    /// Authoritative motorized GoTo UI target `((ra_j2000, dec_j2000), seq)`.
+    ui_target: Option<((f64, f64), u64)>,
 }
 
 impl ManualSlewSlot {
@@ -132,6 +134,7 @@ impl ManualSlewSlot {
         self.stop();
         self.pending_start_seq = None;
         self.active_config = None;
+        self.ui_target = None;
     }
 }
 
@@ -356,9 +359,10 @@ impl MountHandle {
                 .as_ref()
                 .is_some_and(|prev| prev.same_endpoint(cfg));
             let was_enabled = self.shared.enabled.swap(true, Ordering::SeqCst);
-            // Preserve active manual slews and in-flight I/O across same-endpoint live updates (e.g. Target Lock).
+            // Preserve active manual slews and in-flight I/O across same-endpoint live updates (e.g. GEM flip).
             if !same_ep {
                 slot.stop();
+                slot.ui_target = None;
                 slot.active_config = Some(cfg.clone());
                 if was_enabled {
                     self.shared.cancel_signal.bump_config_gen();
@@ -398,6 +402,20 @@ impl MountHandle {
         self.shared.is_enabled() && self.shared.goto_active.load(Ordering::Acquire)
     }
 
+    /// Returns the active motorized GoTo target `(ra_j2000, dec_j2000)` in degrees, or `None`
+    /// when no GoTo/auto-centering target is active or mount control is disabled.
+    pub fn active_target_j2000(&self) -> Option<(f64, f64)> {
+        if !self.shared.is_enabled() {
+            return None;
+        }
+        self.shared
+            .manual_slew
+            .lock()
+            .unwrap()
+            .ui_target
+            .map(|(coords, _)| coords)
+    }
+
     /// Returns `true` while an abort request is queued and awaiting controller processing.
     pub fn is_abort_pending(&self) -> bool {
         self.shared.abort_flag.load(Ordering::Acquire)
@@ -435,21 +453,29 @@ impl MountHandle {
         if !self.shared.is_enabled() {
             return;
         }
-        let _slot = self.shared.manual_slew.lock().unwrap();
+        let mut slot = self.shared.manual_slew.lock().unwrap();
         if !self.shared.is_enabled() {
             return;
         }
         let seq = self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.shared
-            .target_lock_armed
-            .store(false, Ordering::Release);
+        let cmd = make_cmd(seq);
+        match &cmd {
+            MountCmd::GoTo {
+                ra_j2000,
+                dec_j2000,
+                ..
+            } => slot.ui_target = Some(((*ra_j2000, *dec_j2000), seq)),
+            MountCmd::SetTracking { enabled: true, .. } => {}
+            _ => slot.ui_target = None,
+        }
+        self.shared.set_target_lock_armed(false);
         if mark_slew {
             self.shared.mark_slew_started();
         }
         if let Some(active) = goto_active {
             self.shared.goto_active.store(active, Ordering::Release);
         }
-        let _ = self.send_if_active(make_cmd(seq));
+        let _ = self.send_if_active(cmd);
     }
 
     /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
@@ -461,7 +487,7 @@ impl MountHandle {
         });
     }
 
-    /// Disarms Target Lock and halts any active GoTo/centering slew without interrupting
+    /// Disarms auto-centering and halts any active GoTo/centering slew without interrupting
     /// Zero-Position homing or manual slewing.
     pub fn clear_target(&self) {
         self.enqueue_cmd(false, Some(false), |seq| MountCmd::ClearTarget { seq });
@@ -521,9 +547,7 @@ impl MountHandle {
         if !was_active {
             let seq = self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
             slot.pending_start_seq = Some(seq);
-            self.shared
-                .target_lock_armed
-                .store(false, Ordering::Release);
+            self.shared.set_target_lock_armed(false);
             self.shared.goto_active.store(false, Ordering::Release);
             self.shared.mark_slew_started();
         }
@@ -551,15 +575,13 @@ impl MountHandle {
         slot.stop();
         slot.pending_start_seq = None;
         self.shared.cmd_seq.fetch_add(1, Ordering::SeqCst);
-        self.shared
-            .target_lock_armed
-            .store(false, Ordering::Release);
+        self.shared.set_target_lock_armed(false);
         self.shared.goto_active.store(false, Ordering::Release);
         self.shared.abort_flag.store(true, Ordering::SeqCst);
         let _ = self.send_if_active(MountCmd::Wake);
     }
 
-    /// Aborts active motion or disarms Target Lock if enabled and no abort is already pending.
+    /// Aborts active motion (or pending reconnect auto-centering) if enabled and no abort is pending.
     pub fn abort_if_active(&self) {
         if self.is_enabled()
             && !self.is_abort_pending()
@@ -592,7 +614,7 @@ impl MountHandle {
         });
     }
 
-    /// Re-arms background mount sync and re-anchors active Target Lock after `target_pixel` changes.
+    /// Re-arms background mount sync and re-anchors active auto-centering after `target_pixel` changes.
     pub fn notify_target_pixel_changed(&self) {
         if !self.shared.is_enabled() {
             return;
@@ -849,6 +871,32 @@ impl MountShared {
         true
     }
 
+    /// Synchronizes `slot.ui_target` for `seq` while holding `manual_slew`.
+    /// When `expected_prev` is `Some(prev)`, adopts `seq` onto an unchanged `prev` target (even after `take_abort_request()`).
+    pub(super) fn sync_ui_target(
+        &self,
+        seq: u64,
+        expected_prev: Option<u64>,
+        ui_target: Option<(f64, f64)>,
+    ) -> bool {
+        let mut slot = self.manual_slew.lock().unwrap();
+        let ok = if let Some(prev) = expected_prev {
+            self.is_enabled()
+                && seq == self.cmd_seq.load(Ordering::Acquire)
+                && slot.ui_target.is_some_and(|(_, s)| s == prev)
+        } else {
+            !self.is_stale_cmd(seq)
+        };
+        if ok {
+            slot.ui_target = ui_target.map(|coords| (coords, seq));
+        } else if (ui_target.is_none() || expected_prev.is_some())
+            && slot.ui_target.is_some_and(|(_, s)| s <= seq)
+        {
+            slot.ui_target = None;
+        }
+        ok
+    }
+
     pub(super) fn manual_slew_wait(&self, now: Instant) -> Duration {
         self.manual_slew
             .lock()
@@ -877,10 +925,6 @@ impl MountShared {
         self.abort_flag.swap(false, Ordering::SeqCst)
     }
 
-    pub(super) fn clear_abort_request(&self) {
-        self.abort_flag.store(false, Ordering::SeqCst);
-    }
-
     pub(super) fn set_connected(&self, connected: bool) {
         self.connected.store(connected, Ordering::Release);
     }
@@ -889,12 +933,29 @@ impl MountShared {
         self.goto_active.store(active, Ordering::Release);
     }
 
+    fn resolve_tracking_state(&self, state: MountUiState) -> MountUiState {
+        match (state, self.is_target_lock_armed()) {
+            (MountUiState::Tracking, true) => MountUiState::AutoCentering,
+            (MountUiState::AutoCentering, false) => MountUiState::Tracking,
+            _ => state,
+        }
+    }
+
     pub(super) fn is_target_lock_armed(&self) -> bool {
         self.target_lock_armed.load(Ordering::Acquire)
     }
 
     pub(super) fn set_target_lock_armed(&self, armed: bool) {
         self.target_lock_armed.store(armed, Ordering::Release);
+        let mut guard = self.telemetry.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let next = self.resolve_tracking_state(guard.0.state);
+        if guard.0.state != next {
+            guard.0.state = next;
+            guard.1 += 1;
+        }
     }
 
     #[cfg(test)]
@@ -991,6 +1052,7 @@ impl MountShared {
         if state != MountUiState::Disabled && !self.enabled.load(Ordering::Acquire) {
             return;
         }
+        let state = self.resolve_tracking_state(state);
         if guard.0.state == state && guard.0.notice == notice {
             return;
         }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Omair Kamil
 // See LICENSE.md in the repository root for license terms.
 
-//! Closed-loop astrometric centering, Class A syncless offset, Target Lock, and background sync.
+//! Closed-loop astrometric centering, Class A syncless offset, auto-centering, and background sync.
 
 use std::time::{Duration, Instant};
 
@@ -13,13 +13,13 @@ use super::super::{
     transport_sky_coord,
 };
 use super::calibration::CalPostAction;
-use super::{ControllerState, MountController};
+use super::{ControllerState, MountController, TargetLockState};
 
 pub(super) const GOTO_CENTERING_TOLERANCE_DEG: f64 = 1.0 / 60.0;
 const BG_SYNC_TOLERANCE_DEG: f64 = 3.0 / 60.0;
 const TARGET_LOCK_DRIFT_THRESHOLD_DEG: f64 = 3.0 / 60.0;
 const TARGET_LOCK_STALL_MARGIN_DEG: f64 = 2.0 / 60.0;
-const TARGET_LOCK_MAX_DRIFT_DEG: f64 = 2.0; // Disarm Target Lock on >2° manual clutch move
+const TARGET_LOCK_MAX_DRIFT_DEG: f64 = 2.0; // Disarm auto-centering on >2° manual clutch move
 pub(super) const TARGET_LOCK_CONFIRM_SOLVES: u8 = 3;
 pub(super) const TARGET_LOCK_MIN_RECENTER_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const MAX_CENTERING_PASSES: u8 = 5;
@@ -32,45 +32,76 @@ const POLE_SINGULARITY_SKIP_DEG: f64 = 88.0;
 
 impl MountController {
     pub(super) fn is_target_lock_active(&self) -> bool {
-        self.target_lock.target.is_some()
-            && !self.tracking_paused
-            && self.keep_target_centered_enabled()
+        self.target_lock.target.is_some() && !self.tracking_paused
     }
 
-    /// Holds `target_lock.target` while actively tracking, externally slewing, or awaiting
-    /// post-reconnect Class B sky-model verification.
     pub(super) fn can_hold_target_lock_in_idle(&self, raw: &MountRawStatus) -> bool {
-        !self.tracking_paused
-            && !raw.is_parked
-            && !raw.at_zero
-            && (raw.is_tracking
-                || self.hc_slewing
-                || (self.driver_needs_calibration()
-                    && self.needs_bg_sync
-                    && !self.sync_rejected
-                    && !raw.is_slewing))
+        !self.tracking_paused && !raw.is_parked && !raw.at_zero
     }
 
-    pub(super) fn arm_target_lock(&mut self, target_j2000: (f64, f64), seq: u64) {
-        let enabled = self.keep_target_centered_enabled() && !self.tracking_paused;
-        if !self.handle.with_current_seq(seq, || {
-            self.handle.set_target_lock_armed(enabled);
-        }) {
-            return;
+    pub(super) fn set_locked_target(&mut self, target_j2000: (f64, f64), seq: u64) {
+        self.target_lock = TargetLockState {
+            target: Some((target_j2000, seq)),
+            ui_target: Some(target_j2000),
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn adopt_target_seq(&mut self, seq: u64, relock: bool) {
+        let ui_target = self.target_lock.ui_target;
+        if let Some((_, ref mut tseq)) = self.target_lock.target
+            && self.handle.sync_ui_target(seq, Some(*tseq), ui_target)
+        {
+            *tseq = seq;
+            if relock {
+                self.target_lock.relock_on_sync = true;
+            }
+            self.update_wants_solve();
+        } else {
+            self.clear_target_lock();
         }
-        self.target_lock.target = Some((target_j2000, seq));
-        self.target_lock.last_recenter_at = Some(Instant::now());
-        self.target_lock.reset_confirmations();
-        self.update_wants_solve();
     }
 
     pub(super) fn clear_target_lock(&mut self) {
-        self.target_lock.target = None;
-        self.target_lock.drift_margin_deg = 0.0;
-        self.target_lock.relock_on_sync = false;
-        self.target_lock.reset_confirmations();
-        self.handle.set_target_lock_armed(false);
+        if let Some((_, seq)) = self.target_lock.target {
+            self.handle.sync_ui_target(seq, None, None);
+        }
+        self.target_lock = TargetLockState::default();
         self.update_wants_solve();
+    }
+
+    /// Disarms active auto-centering with a log entry and user-facing `"Auto-centering stopped: ..."` notice.
+    pub(super) fn disarm_target_lock(&mut self, reason: &str) {
+        if self.target_lock.target.is_none() {
+            return;
+        }
+        info!("Disarming auto-centering: {}", reason);
+        self.clear_target_lock();
+        let tel = self.handle.telemetry();
+        if self.driver.is_some() && (!self.tracking_paused || tel.notice.is_none()) {
+            self.handle.set_state_and_notice(
+                tel.state,
+                Some(format!("Auto-centering stopped: {}", reason)),
+            );
+        }
+    }
+
+    fn finish_post_stop_tracking(&mut self, err_deg: f64, notice: Option<String>) {
+        self.finish_goto_tracking(notice);
+        if self.target_lock.target.is_some() {
+            let margin =
+                (err_deg + TARGET_LOCK_STALL_MARGIN_DEG - TARGET_LOCK_DRIFT_THRESHOLD_DEG).max(0.0);
+            if TARGET_LOCK_DRIFT_THRESHOLD_DEG + margin <= TARGET_LOCK_MAX_DRIFT_DEG {
+                self.target_lock.drift_margin_deg = margin;
+                self.target_lock.last_recenter_at = Some(Instant::now());
+                self.target_lock.reset_confirmations();
+            } else {
+                self.disarm_target_lock(&format!(
+                    "residual error {:.1}° > {:.0}°",
+                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
+                ));
+            }
+        }
     }
 
     pub(super) fn rearm_bg_sync(&mut self) {
@@ -127,7 +158,6 @@ impl MountController {
     }
 
     fn finish_class_b_model_reset_idle(&mut self, solved_jnow: (f64, f64)) {
-        self.clear_target_lock();
         self.tracking_paused = true;
         if let Some(st) = self.last_status.as_mut() {
             st.is_tracking = false;
@@ -186,7 +216,7 @@ impl MountController {
                     if self.driver.is_none() {
                         return;
                     }
-                    if let Some((target, seq)) = self.target_lock.target {
+                    if let Some((target, _)) = self.target_lock.target {
                         let sync_ok = !self.sync_rejected || self.sky_offset.is_some();
                         let active = sync_ok
                             && self.is_driver_calibrated()
@@ -195,26 +225,27 @@ impl MountController {
                                 .is_some_and(|s| self.can_hold_target_lock_in_idle(&s));
                         let err_deg =
                             angular_separation_deg(ra_j2000, dec_j2000, target.0, target.1);
-                        if !active
-                            || (!self.target_lock.relock_on_sync
-                                && err_deg > TARGET_LOCK_MAX_DRIFT_DEG)
-                        {
-                            if active && self.keep_target_centered_enabled() {
-                                info!(
-                                    "Skipping Target Lock re-arm: {:.2}° from target (> {:.1}°)",
-                                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
-                                );
-                            }
+                        if !active {
                             self.clear_target_lock();
-                        } else if self.target_lock.relock_on_sync {
-                            self.target_lock.drift_margin_deg = 0.0;
-                            self.target_lock.relock_on_sync = false;
-                            self.arm_target_lock((ra_j2000, dec_j2000), seq);
-                            if self.handle.is_target_lock_armed() {
-                                info!("Target Lock re-armed at updated position");
-                            }
+                        } else if !self.target_lock.relock_on_sync
+                            && err_deg > TARGET_LOCK_MAX_DRIFT_DEG
+                        {
+                            self.disarm_target_lock(&format!(
+                                "mount moved > {:.0}° off target",
+                                TARGET_LOCK_MAX_DRIFT_DEG
+                            ));
                         } else {
+                            if self.target_lock.relock_on_sync {
+                                if let Some((ref mut tgt, _)) = self.target_lock.target {
+                                    *tgt = (ra_j2000, dec_j2000);
+                                }
+                                self.target_lock.drift_margin_deg = 0.0;
+                                self.target_lock.relock_on_sync = false;
+                                self.target_lock.reset_confirmations();
+                                info!("Auto-centering re-armed at updated position");
+                            }
                             self.target_lock.last_recenter_at = Some(Instant::now());
+                            self.update_wants_solve();
                         }
                     }
                     return;
@@ -290,15 +321,7 @@ impl MountController {
                 }
             }
             self.needs_bg_sync = false;
-            let margin_deg =
-                (err_deg + TARGET_LOCK_STALL_MARGIN_DEG - TARGET_LOCK_DRIFT_THRESHOLD_DEG).max(0.0);
-            if TARGET_LOCK_DRIFT_THRESHOLD_DEG + margin_deg <= TARGET_LOCK_MAX_DRIFT_DEG {
-                self.target_lock.drift_margin_deg = margin_deg;
-                self.arm_target_lock(target_j2000, seq);
-            } else {
-                self.clear_target_lock();
-            }
-            self.finish_goto_tracking(None);
+            self.finish_post_stop_tracking(err_deg, None);
             return;
         }
 
@@ -396,10 +419,13 @@ impl MountController {
                             "Mount rejected sync (readback offset {:.2}°); skipping fine re-GoTo",
                             rej.offset_deg
                         );
-                        self.finish_goto_tracking(Some(format!(
-                            "Mount rejected sync (offset {:.2}°)",
-                            rej.offset_deg
-                        )));
+                        self.finish_post_stop_tracking(
+                            err_deg,
+                            Some(format!(
+                                "Mount rejected sync (offset {:.2}°)",
+                                rej.offset_deg
+                            )),
+                        );
                         return;
                     }
                     sync_rejection = Some(rej);
@@ -449,10 +475,10 @@ impl MountController {
                     "Mount rejected sync (offset {:.2}° > {:.0}°); skipping syncless re-GoTo",
                     rb_sep, CLASS_A_MAX_OFFSET_CENTER_DEG
                 );
-                self.finish_goto_tracking(Some(format!(
-                    "Mount rejected sync (offset {:.2}°)",
-                    rb_sep
-                )));
+                self.finish_post_stop_tracking(
+                    err_deg,
+                    Some(format!("Mount rejected sync (offset {:.2}°)", rb_sep)),
+                );
                 return;
             }
             info!(
@@ -485,17 +511,14 @@ impl MountController {
         };
         match driver.goto_jnow(cmd_jnow.0, cmd_jnow.1, true) {
             Ok(true) => {
-                self.enter_slewing_state(
-                    target_j2000,
-                    seq,
-                    fine_passes_done + 1,
-                    Some(err_deg),
-                    MountUiState::Centering,
-                );
+                self.enter_slewing_state(target_j2000, seq, fine_passes_done + 1, Some(err_deg));
             }
             Ok(false) => {
                 warn!("Mount rejected fine re-GoTo command");
-                self.finish_goto_tracking(Some("Mount rejected centering slew".to_string()));
+                self.finish_post_stop_tracking(
+                    err_deg,
+                    Some("Mount rejected centering slew".to_string()),
+                );
             }
             Err(e) => {
                 self.log_io_error("Mount fine re-GoTo I/O error", &e);
@@ -508,13 +531,13 @@ impl MountController {
         let Some((target, seq)) = self.target_lock.target else {
             return;
         };
-        if self.handle.is_stale_cmd(seq) || !self.is_target_lock_active() {
+        if self.handle.is_stale_cmd(seq) || !self.is_target_lock_active() || self.hc_slewing {
             return;
         }
-        if !self
-            .last_status
-            .is_some_and(|s| s.is_actively_tracking_sky())
-        {
+        let Some(status) = self.last_status else {
+            return;
+        };
+        if status.is_slewing || status.is_parked || status.at_zero {
             return;
         }
 
@@ -530,14 +553,19 @@ impl MountController {
             self.target_lock.jump_confirmations =
                 self.target_lock.jump_confirmations.saturating_add(1);
             if self.target_lock.jump_confirmations >= TARGET_LOCK_CONFIRM_SOLVES {
-                warn!(
-                    "Disarming Target Lock: mount jumped {:.2}° off target (> {:.1}°); syncing to current sky",
-                    err_deg, TARGET_LOCK_MAX_DRIFT_DEG
-                );
                 self.rearm_bg_sync();
-                self.clear_target_lock();
-                self.handle_background_sync(solved_ra_j2000, solved_dec_j2000);
+                if status.is_tracking {
+                    self.handle_background_sync(solved_ra_j2000, solved_dec_j2000);
+                }
+                self.disarm_target_lock(&format!(
+                    "mount moved > {:.0}° off target",
+                    TARGET_LOCK_MAX_DRIFT_DEG
+                ));
             }
+            return;
+        }
+
+        if !status.is_tracking {
             return;
         }
 
@@ -554,11 +582,7 @@ impl MountController {
         if let Some((alt, _)) = self.alt_az_now(target_ra_jnow, target_dec_jnow) {
             let (min_alt, max_alt) = self.handle.slew_limits();
             if alt < min_alt || alt > max_alt {
-                info!(
-                    "Disarming Target Lock: target altitude {:.1}° outside limits ({:.1}°–{:.1}°)",
-                    alt, min_alt, max_alt
-                );
-                self.clear_target_lock();
+                self.disarm_target_lock(&format!("target altitude {:.1}° outside limits", alt));
                 return;
             }
         }
@@ -588,11 +612,11 @@ impl MountController {
         }) {
             return;
         }
-        self.clear_target_lock();
         self.target_lock.last_recenter_at = Some(Instant::now());
+        self.target_lock.reset_confirmations();
 
         info!(
-            "Target Lock drift {:.3}° > {:.3}°; syncing and issuing fine recenter",
+            "Auto-centering drift {:.3}° > {:.3}°; syncing and issuing fine recenter",
             err_deg, threshold_deg
         );
         self.issue_fine_recenter(
@@ -711,8 +735,10 @@ impl MountController {
             match self.ensure_tracking() {
                 Ok(StartTrackingOutcome::Started) => {}
                 Ok(StartTrackingOutcome::Refused) => {
-                    self.sync_rejected = true;
-                    self.update_wants_solve();
+                    if !self.is_target_lock_active() {
+                        self.sync_rejected = true;
+                        self.update_wants_solve();
+                    }
                     return;
                 }
                 Ok(StartTrackingOutcome::SafetyHalt(msg)) => {
@@ -767,14 +793,16 @@ impl MountController {
                         rej.offset_deg,
                     );
                 }
-                let cur_state = self.handle.telemetry().state;
-                self.handle.set_state_and_notice(
-                    cur_state,
-                    Some(format!(
-                        "Mount rejected sync (offset {:.2}°)",
-                        rej.offset_deg
-                    )),
-                );
+                if !self.is_target_lock_active() || self.sky_offset.is_none() {
+                    let cur_state = self.handle.telemetry().state;
+                    self.handle.set_state_and_notice(
+                        cur_state,
+                        Some(format!(
+                            "Mount rejected sync (offset {:.2}°)",
+                            rej.offset_deg
+                        )),
+                    );
+                }
                 self.update_wants_solve();
             }
             Err(e) => {

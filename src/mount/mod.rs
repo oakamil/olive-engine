@@ -94,9 +94,6 @@ pub struct MountConfig {
     pub host: String,
     /// Mount TCP or UDP port.
     pub port: u16,
-    /// Automatically re-centers the GoTo target if it drifts while tracking (`true` by default).
-    #[serde(default = "default_true")]
-    pub keep_target_centered: bool,
     /// Enforces counterweight-down GEM pier-side flips and `+10°` meridian tracking halt (`true` by default).
     #[serde(default = "default_true")]
     pub gem_meridian_flip: bool,
@@ -118,13 +115,12 @@ impl MountConfig {
         Self::new(MountProtocol::CelestronAux, host, port)
     }
 
-    /// Constructs a mount config with Target Lock (`keep_target_centered`) and GEM meridian safety enabled.
+    /// Constructs a mount config with GEM meridian safety enabled.
     pub fn new(protocol: MountProtocol, host: impl Into<String>, port: u16) -> Self {
         Self {
             protocol,
             host: host.into(),
             port,
-            keep_target_centered: true,
             gem_meridian_flip: true,
         }
     }
@@ -152,12 +148,12 @@ pub enum MountUiState {
     AtZero,
     /// Mount is parked.
     Parked,
-    /// Physical motors are actively slewing (coarse GoTo, homing, manual, or external slew).
+    /// Physical motors are slewing or closed-loop plate-solve centering is in progress.
     Slewing,
-    /// Waiting for a post-slew plate solve or executing a fine closed-loop centering pass.
-    Centering,
     /// Actively tracking the sky at sidereal rate.
     Tracking,
+    /// Actively tracking the sky at sidereal rate with closed-loop auto-centering armed.
+    AutoCentering,
     /// Disconnected or background-suspended; waiting to reconnect.
     Reconnecting,
 }
@@ -243,10 +239,6 @@ impl MountRawStatus {
         } else {
             self.ui_state()
         }
-    }
-
-    fn is_actively_tracking_sky(&self) -> bool {
-        self.is_tracking && !self.is_slewing && !self.is_parked && !self.at_zero
     }
 }
 

@@ -386,6 +386,20 @@ impl EngineStateData {
         self.mount_can_set_zero = mt.can_set_zero;
     }
 
+    /// Updates active target coordinates (or clears both target and angular offsets when `None`).
+    pub fn set_target(&mut self, target: Option<(f64, f64)>) {
+        let (next_ra, next_dec) = target.unzip();
+        self.target_ra = next_ra;
+        self.target_dec = next_dec;
+        if target.is_none() {
+            self.offset_ra = None;
+            self.offset_dec = None;
+            self.offset_alt = None;
+            self.offset_az = None;
+            self.offset_angle = None;
+        }
+    }
+
     fn clear_pointing(&mut self) {
         self.ra = None;
         self.dec = None;
@@ -456,8 +470,6 @@ pub struct Engine {
         std::sync::Arc<std::sync::RwLock<crate::telescope_server::Lx200Controller>>,
     pub alpaca_server_handle: Option<tokio::task::JoinHandle<()>>,
     pub rt_handle: Option<tokio::runtime::Handle>,
-    target_ra: Option<f64>,
-    target_dec: Option<f64>,
     target_pixel: Option<(f64, f64)>,
     target_pixel_key: String,
     storage: Option<Arc<dyn olive_imu::storage::PersistentStorage>>,
@@ -637,6 +649,9 @@ impl Engine {
                     let op = shared_pos_clone.target_op.load(Ordering::Acquire);
                     if op == Some(TargetOp::Abort) {
                         mount_handle_poll.abort_if_active();
+                        if mount_handle_poll.active_target_j2000().is_some() {
+                            mount_handle_poll.clear_target();
+                        }
                     }
 
                     let (lat, lon, has_pending_ui_goto) =
@@ -670,6 +685,17 @@ impl Engine {
                             .store(slewing, Ordering::Release);
                     }
 
+                    let mount_target = mount_handle_poll.active_target_j2000();
+                    if !has_pending_ext_slew
+                        && let Ok(mut state) = engine_state_clone.write()
+                        && state.requested_target_ra.is_none()
+                        && state.requested_target_dec.is_none()
+                        && shared_pos_clone.target_op.load(Ordering::Acquire)
+                            != Some(TargetOp::Slew)
+                    {
+                        state.set_target(mount_target);
+                    }
+
                     let (mt, seq) = mount_handle_poll.telemetry_with_seq();
                     if seq != last_mount_seq {
                         last_mount_seq = seq;
@@ -685,6 +711,11 @@ impl Engine {
                     shared_pos_clone.is_slewing.store(false, Ordering::Release);
                     if let Ok(mut state) = engine_state_clone.write() {
                         state.apply_mount_telemetry(MountTelemetry::default());
+                        if state.requested_target_ra.is_none()
+                            && state.requested_target_dec.is_none()
+                        {
+                            state.set_target(None);
+                        }
                     }
                 }
 
@@ -842,8 +873,6 @@ impl Engine {
             distortion: None,
             active_zoom: start_zoom,
             shared_position,
-            target_ra: None,
-            target_dec: None,
             target_pixel,
             target_pixel_key,
             storage,
@@ -1024,8 +1053,6 @@ impl Engine {
         &mut self,
         solved: bool,
         centroids: usize,
-        target_ra: Option<f64>,
-        target_dec: Option<f64>,
         exposure_us: i32,
         post_process: Duration,
         extract: Duration,
@@ -1043,8 +1070,6 @@ impl Engine {
 
         if let Ok(mut state) = self.engine_state.write() {
             state.centroids = centroids;
-            state.target_ra = target_ra;
-            state.target_dec = target_dec;
             state.exposure_us = exposure_us;
             state.post_process_ms = post_process.as_secs_f64() * 1000.0;
             state.extract_ms = extract.as_secs_f64() * 1000.0;
@@ -1587,8 +1612,6 @@ impl Engine {
         self.update_solve_stats(
             false,
             0,
-            None,
-            None,
             self.camera.get_exposure(),
             Duration::ZERO,
             Duration::ZERO,
@@ -1622,10 +1645,7 @@ impl Engine {
             // 1. Process Local UI Requests (GoTo, Abort, Pixel Align & Sync)
             if let Ok(mut st) = self.engine_state.write() {
                 if st.requested_target_clear {
-                    self.target_ra = None;
-                    self.target_dec = None;
-                    st.target_ra = None;
-                    st.target_dec = None;
+                    st.set_target(None);
                     st.requested_target_clear = false;
                     let already_dispatched = replace(&mut st.mount_clear_dispatched, false);
                     active_sync = None;
@@ -1634,9 +1654,11 @@ impl Engine {
                         if !already_dispatched {
                             self.mount_handle.clear_target();
                         }
+                        let slewing = self.mount_handle.is_goto_active()
+                            || self.mount_handle.is_physically_slewing();
                         self.shared_position
                             .is_slewing
-                            .store(false, Ordering::Release);
+                            .store(slewing, Ordering::Release);
                     }
                 }
 
@@ -1648,10 +1670,7 @@ impl Engine {
                         } else {
                             (ra, dec)
                         };
-                    self.target_ra = Some(ra_j2000);
-                    self.target_dec = Some(dec_j2000);
-                    st.target_ra = Some(ra_j2000);
-                    st.target_dec = Some(dec_j2000);
+                    st.set_target(Some((ra_j2000, dec_j2000)));
                     st.requested_target_ra = None;
                     st.requested_target_dec = None;
                     st.requested_target_epoch = None;
@@ -1713,7 +1732,7 @@ impl Engine {
                     let coords = st
                         .requested_sync_coords
                         .take()
-                        .or(self.target_ra.zip(self.target_dec));
+                        .or(st.target_ra.zip(st.target_dec));
                     if let Some((s_ra, s_dec)) = coords {
                         self.shared_position
                             .target_ra
@@ -1741,11 +1760,8 @@ impl Engine {
             let target_dec = self.shared_position.target_dec.load(Ordering::Relaxed);
 
             if target_op == Some(TargetOp::Abort) {
-                self.target_ra = None;
-                self.target_dec = None;
                 if let Ok(mut st) = self.engine_state.write() {
-                    st.target_ra = None;
-                    st.target_dec = None;
+                    st.set_target(None);
                 }
                 self.mount_handle.abort_if_active();
                 self.mount_handle.clear_target();
@@ -1759,19 +1775,15 @@ impl Engine {
                     .is_slewing
                     .store(false, Ordering::Release);
             } else if target_op == Some(TargetOp::Slew)
-                && target_ra.is_some()
-                && target_dec.is_some()
+                && let (Some(t_ra), Some(t_dec)) = (target_ra, target_dec)
             {
-                let t_ra = target_ra.unwrap();
-                let t_dec = target_dec.unwrap();
-                self.target_ra = Some(t_ra);
-                self.target_dec = Some(t_dec);
                 if let Ok(mut st) = self.engine_state.write() {
-                    st.target_ra = Some(t_ra);
-                    st.target_dec = Some(t_dec);
-                }
-                if self.mount_handle.is_enabled() {
-                    self.mount_handle.goto(t_ra, t_dec);
+                    st.set_target(Some((t_ra, t_dec)));
+                    st.requested_target_clear = false;
+                    st.mount_clear_dispatched = false;
+                    if self.mount_handle.is_enabled() {
+                        self.mount_handle.goto(t_ra, t_dec);
+                    }
                 }
                 // CAS avoids clobbering a concurrent Abort or newer Slew posted by LX200/Alpaca.
                 if self
@@ -2134,8 +2146,6 @@ impl Engine {
                         self.update_solve_stats(
                             true,
                             count,
-                            self.target_ra,
-                            self.target_dec,
                             exp_time.as_micros() as i32,
                             pp_time,
                             extract_time,
@@ -2172,8 +2182,6 @@ impl Engine {
                         self.update_solve_stats(
                             false,
                             count,
-                            self.target_ra,
-                            self.target_dec,
                             exp_time.as_micros() as i32,
                             pp_time,
                             extract_time,
@@ -2588,8 +2596,6 @@ mod tests {
             distortion: None,
             active_zoom: 1.0,
             shared_position,
-            target_ra: None,
-            target_dec: None,
             target_pixel: None,
             target_pixel_key: "target_pixel_demo".to_string(),
             storage: None,
@@ -2620,8 +2626,6 @@ mod tests {
         engine.update_solve_stats(
             true,
             25,
-            None,
-            None,
             33000,
             Duration::from_millis(5),
             Duration::from_millis(10),
@@ -2637,8 +2641,6 @@ mod tests {
         engine.update_solve_stats(
             false,
             5,
-            None,
-            None,
             330000,
             Duration::from_millis(5),
             Duration::from_millis(10),
@@ -2654,8 +2656,6 @@ mod tests {
         engine.update_solve_stats(
             true,
             30,
-            None,
-            None,
             33000,
             Duration::from_millis(5),
             Duration::from_millis(10),
@@ -2696,8 +2696,6 @@ mod tests {
         engine.update_solve_stats(
             false,
             4,
-            None,
-            None,
             33000,
             Duration::from_millis(2),
             Duration::from_millis(5),
@@ -2749,8 +2747,6 @@ mod tests {
         engine.update_solve_stats(
             true,
             30,
-            None,
-            None,
             33000,
             Duration::from_millis(5),
             Duration::from_millis(10),
