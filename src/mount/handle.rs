@@ -75,8 +75,8 @@ pub(super) enum MountCmd {
     },
     Wake,
     Solved {
-        ra_j2000: f64,
-        dec_j2000: f64,
+        ep_j2000: (f64, f64),
+        center_j2000: (f64, f64),
         epoch: u64,
     },
     TargetPixelChanged,
@@ -593,8 +593,14 @@ impl MountHandle {
         }
     }
 
-    /// Delivers a verified plate solve (`(ra_j2000, dec_j2000)` in degrees) stamped with `epoch`.
-    pub fn on_solved(&self, ra_j2000: f64, dec_j2000: f64, epoch: u64) {
+    /// Delivers a verified plate solve carrying both the aligned eyepiece coordinate
+    /// `ep_j2000` and raw camera optical center `center_j2000` (J2000 degrees).
+    pub fn on_solved_with_center(
+        &self,
+        ep_j2000: (f64, f64),
+        center_j2000: (f64, f64),
+        epoch: u64,
+    ) {
         if !self.shared.is_enabled() {
             return;
         }
@@ -608,13 +614,13 @@ impl MountHandle {
             return;
         }
         let _ = self.send_if_active(MountCmd::Solved {
-            ra_j2000,
-            dec_j2000,
+            ep_j2000,
+            center_j2000,
             epoch,
         });
     }
 
-    /// Re-arms background mount sync and re-anchors active auto-centering after `target_pixel` changes.
+    /// Refreshes boresight offset and re-anchors active auto-centering after `target_pixel` changes.
     pub fn notify_target_pixel_changed(&self) {
         if !self.shared.is_enabled() {
             return;
@@ -742,6 +748,11 @@ impl MountHandle {
             self.shared.lifecycle_cv.notify_all();
         }
         let _ = self.send_if_active(MountCmd::Resume);
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_solved(&self, ra_j2000: f64, dec_j2000: f64, epoch: u64) {
+        self.on_solved_with_center((ra_j2000, dec_j2000), (ra_j2000, dec_j2000), epoch);
     }
 
     #[cfg(test)]

@@ -504,8 +504,9 @@ fn test_sync_rejection_latch_and_start_tracking_before_sync() {
     assert_eq!(mock.lock().unwrap().sync_calls.len(), 1);
 
     handle.notify_target_pixel_changed();
-    handle.on_solved(20.0, 20.0, ep);
-    wait_for(|| mock.lock().unwrap().sync_calls.len() == 2);
+    handle.on_solved_with_center((25.0, 20.0), (20.0, 20.0), ep);
+    wait_for(|| !handle.wants_solve());
+    assert_eq!(mock.lock().unwrap().sync_calls.len(), 1);
 
     tm.stop();
 }
@@ -1693,9 +1694,9 @@ fn test_auto_centering_drift_confirmations_jump_disarm_and_align_reanchor() {
         assert_eq!(tm.notice(), None);
     }
 
-    // 6) TargetPixelChanged keeps AutoCentering armed without moving motors, preserves catalog
-    //    active_target_j2000 while re-anchoring onto the aligned sky coordinate (even > 2.0°),
-    //    and continues re-centering subsequent drift around that aligned coordinate.
+    // 6) TargetPixelChanged keeps AutoCentering armed without syncing or moving motors, preserves
+    //    catalog active_target_j2000 while re-anchoring onto the aligned eyepiece coordinate
+    //    (even > 2.0° from camera center), and slews camera center with the offset on drift.
     handle.goto(120.0, 20.0);
     tm.wait_centering_ready();
     tm.solve_at(120.0, 20.0);
@@ -1703,63 +1704,72 @@ fn test_auto_centering_drift_confirmations_jump_disarm_and_align_reanchor() {
     let gotos_before_align = mock.lock().unwrap().goto_calls.len();
     let syncs_before_align = mock.lock().unwrap().sync_calls.len();
     handle.notify_target_pixel_changed();
-    tm.solve_at(124.0, 20.0);
-    wait_for(|| mock.lock().unwrap().sync_calls.len() > syncs_before_align);
+    handle.on_solved_with_center((124.0, 20.0), (120.0, 20.0), handle.slew_epoch());
+    sleep(Duration::from_millis(30));
+    assert_eq!(mock.lock().unwrap().sync_calls.len(), syncs_before_align);
     assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_before_align);
     assert_eq!(tm.state(), MountUiState::AutoCentering);
     assert_eq!(handle.active_target_j2000(), Some((120.0, 20.0)));
 
     sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+    let ep_drift = handle.slew_epoch();
     for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
-        tm.solve_at(124.2, 20.0);
+        handle.on_solved_with_center((124.2, 20.0), (120.2, 20.0), ep_drift);
     }
     wait_for(|| {
         mock.lock().unwrap().goto_calls.len() == gotos_before_align + 1 && tm.is_centering_ready()
     });
-    tm.solve_at(124.0, 20.0);
+    assert!((mock.lock().unwrap().goto_calls.last().unwrap().0 - 120.0).abs() < 1.0);
+    handle.on_solved_with_center((124.0, 20.0), (120.0, 20.0), handle.slew_epoch());
     tm.wait_state(MountUiState::AutoCentering);
 
     tm.stop();
 }
 
 #[test]
-fn test_target_lock_stall_no_loop_and_syncless_fallback() {
-    // 1) Stalled GoTo finishing > 3.0' arms Target Lock with a widened deadband (no loop,
-    //    yet still recenters once real tracking drift exceeds that widened margin).
+fn test_target_lock_stall_recovery_rejection_disarm_and_syncless_fallback() {
+    // 1) A stalled GoTo (> 3.0' residual) still enforces the 3.0' threshold after cooldown + 3
+    //    solves (recovering once backlash clears), while an explicit command rejection disarms.
     let mock = MockMountState::idle_tracking(true, 100.0, 20.0);
     let tm = start_mock_controller(mock.clone(), fast_timings());
     let handle = &tm.handle;
     handle.goto(100.0, 20.0);
-    tm.wait_centering_ready();
-    for _ in 0..=MAX_CENTERING_PASSES {
-        wait_for(|| tm.state() == MountUiState::AutoCentering || tm.is_centering_ready());
-        if tm.state() == MountUiState::AutoCentering {
-            break;
-        }
-        let prev_gotos = mock.lock().unwrap().goto_calls.len();
+    loop {
+        tm.wait_centering_ready();
+        let prev = mock.lock().unwrap().goto_calls.len();
         tm.solve_at(100.1, 20.0); // ~5.6' stuck error
         wait_for(|| {
             tm.state() == MountUiState::AutoCentering
-                || mock.lock().unwrap().goto_calls.len() > prev_gotos
+                || (mock.lock().unwrap().goto_calls.len() > prev && tm.is_centering_ready())
         });
         if tm.state() == MountUiState::AutoCentering {
             break;
         }
     }
-    tm.wait_state(MountUiState::AutoCentering);
     assert!(handle.is_target_lock_armed());
     let gotos_after_stall = mock.lock().unwrap().goto_calls.len();
     sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
     let ep = handle.slew_epoch();
-    for _ in 0..3 {
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
         handle.on_solved(100.1, 20.0, ep);
     }
-    sleep(Duration::from_millis(30));
-    assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_stall);
-    for _ in 0..3 {
-        handle.on_solved(100.25, 20.0, ep);
+    wait_for(|| {
+        mock.lock().unwrap().goto_calls.len() > gotos_after_stall && tm.is_centering_ready()
+    });
+    tm.solve_at(100.0, 20.0);
+    tm.wait_state(MountUiState::AutoCentering);
+
+    mock.lock().unwrap().goto_accepts = false;
+    sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+    let ep_rej = handle.slew_epoch();
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+        handle.on_solved(100.1, 20.0, ep_rej);
     }
-    wait_for(|| mock.lock().unwrap().goto_calls.len() > gotos_after_stall);
+    wait_for(|| {
+        tm.state() == MountUiState::Tracking
+            && !handle.is_target_lock_armed()
+            && tm.notice() == Some(MountNotice::CommandRejected)
+    });
     tm.stop();
 
     // 2) Syncless Class A offset fallback works during Target Lock even when sync_rejected == true.
@@ -2050,6 +2060,56 @@ fn test_class_b_physical_move_resets_cleanly_in_idle_and_mid_goto() {
     let (ra_land, dec_land) = solve_sim_j2000(&sim, &ts);
     tm.solve_at(ra_land, dec_land);
     wait_for(|| tm.state() == MountUiState::AutoCentering && handle.is_target_lock_armed());
+
+    // 1a) 5° off-center target_pixel alignment must NOT reset GimbalSkyModel or stop GoTo, must
+    //     center a subsequent GoTo on the off-center eyepiece, and must recenter a 1° tripod bump.
+    let ep_from_ctr = |c: (f64, f64)| transport_sky_coord(0.0, 0.0, c.0, c.1, 0.0, 5.0);
+    let solve_off_center = |epoch: u64| {
+        let ctr = solve_sim_j2000(&sim, &ts);
+        let ep = ep_from_ctr(ctr);
+        handle.on_solved_with_center(ep, ctr, epoch);
+        ep
+    };
+    let gotos_before_align = sim.lock().unwrap().goto_count;
+    handle.notify_target_pixel_changed();
+    let ep0 = solve_off_center(handle.slew_epoch());
+    sleep(Duration::from_millis(30));
+    assert_eq!(tm.state(), MountUiState::AutoCentering);
+    assert_eq!(tm.notice(), None);
+    assert_eq!(sim.lock().unwrap().goto_count, gotos_before_align);
+
+    let off_tgt = ((ep0.0 + 6.0).rem_euclid(360.0), ep0.1.clamp(-60.0, 60.0));
+    let assert_converges_off_center = || {
+        loop {
+            tm.wait_centering_ready();
+            let prev = sim.lock().unwrap().goto_count;
+            solve_off_center(handle.slew_epoch());
+            wait_for(|| {
+                tm.state() == MountUiState::AutoCentering
+                    || (sim.lock().unwrap().goto_count > prev && tm.is_centering_ready())
+            });
+            if tm.state() == MountUiState::AutoCentering {
+                break;
+            }
+        }
+        let ep = ep_from_ctr(solve_sim_j2000(&sim, &ts));
+        assert!(angular_separation_deg(ep.0, ep.1, off_tgt.0, off_tgt.1) < 1.0 / 60.0);
+    };
+
+    handle.goto(off_tgt.0, off_tgt.1);
+    assert_converges_off_center();
+
+    // 1.0° tripod-leg shift (encoders stationary) -> AutoCentering recenters eyepiece < 1'.
+    sim.lock().unwrap().rot =
+        *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 1.0_f64.to_radians()).matrix();
+    sleep(fast_timings().target_lock_cooldown + Duration::from_millis(20));
+    let gotos_before_bump = sim.lock().unwrap().goto_count;
+    let bump_epoch = handle.slew_epoch();
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+        solve_off_center(bump_epoch);
+    }
+    wait_for(|| sim.lock().unwrap().goto_count > gotos_before_bump);
+    assert_converges_off_center();
 
     let moved_rot = *Rotation3::from_euler_angles(0.4, -0.25, 0.9 + 15.0_f64.to_radians()).matrix();
     sim.lock().unwrap().rot = moved_rot;

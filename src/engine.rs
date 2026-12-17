@@ -2144,7 +2144,12 @@ impl Engine {
                             && self.shared_position.target_op.load(Ordering::Acquire)
                                 != Some(TargetOp::Abort)
                         {
-                            self.mount_handle.on_solved(ra, dec, frame_slew_epoch);
+                            let center = (solution.ra.unwrap(), solution.dec.unwrap());
+                            self.mount_handle.on_solved_with_center(
+                                (ra, dec),
+                                center,
+                                frame_slew_epoch,
+                            );
                         }
 
                         self.update_solve_stats(

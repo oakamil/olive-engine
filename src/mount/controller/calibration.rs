@@ -293,20 +293,27 @@ impl MountController {
 
     pub(super) fn handle_calibration_solve(
         &mut self,
-        ra_j2000: f64,
-        dec_j2000: f64,
+        ep_j2000: (f64, f64),
+        center_j2000: (f64, f64),
         solve_epoch: u64,
     ) {
         let ControllerState::Calibrating { step, post_action } = self.state else {
             return;
         };
-        let (ra_jnow, dec_jnow) = self.to_jnow(ra_j2000, dec_j2000);
+        let (CalStep::WaitInitialSolve { epoch, .. }
+        | CalStep::WaitAx2Solve { epoch, .. }
+        | CalStep::WaitAx1Solve { epoch, .. }) = step
+        else {
+            return;
+        };
+        if solve_epoch != epoch {
+            return;
+        }
+        self.record_boresight(ep_j2000, center_j2000);
+        let (ra_jnow, dec_jnow) = self.to_jnow(center_j2000.0, center_j2000.1);
 
         match step {
-            CalStep::WaitInitialSolve { epoch, .. } => {
-                if solve_epoch != epoch {
-                    return;
-                }
+            CalStep::WaitInitialSolve { .. } => {
                 let alt0_opt = self.alt_az_now(ra_jnow, dec_jnow).map(|(alt, _)| alt);
                 if let Some(alt) = alt0_opt
                     && !(CALIBRATION_HARD_MIN_ALT_DEG..=CALIBRATION_HARD_MAX_ALT_DEG).contains(&alt)
@@ -326,7 +333,7 @@ impl MountController {
                 }
                 let next_action = match post_action {
                     CalPostAction::ReturnToInitialAndTrack => {
-                        CalPostAction::GoTo(ra_j2000, dec_j2000, self.handle.cmd_seq())
+                        CalPostAction::GoTo(ep_j2000.0, ep_j2000.1, self.handle.cmd_seq())
                     }
                     other => other,
                 };
@@ -360,13 +367,8 @@ impl MountController {
                 );
             }
             CalStep::WaitAx2Solve {
-                epoch,
-                retreat_from_alt0,
-                ..
+                retreat_from_alt0, ..
             } => {
-                if solve_epoch != epoch {
-                    return;
-                }
                 let alt1_opt = self.alt_az_now(ra_jnow, dec_jnow).map(|(alt, _)| alt);
                 if let Some(alt0) = retreat_from_alt0 {
                     let moved_toward_edge = alt1_opt.is_some_and(|alt1| {
@@ -410,10 +412,7 @@ impl MountController {
                     },
                 );
             }
-            CalStep::WaitAx1Solve { epoch, .. } => {
-                if solve_epoch != epoch {
-                    return;
-                }
+            CalStep::WaitAx1Solve { .. } => {
                 let Some(driver) = self.driver.as_mut() else {
                     return;
                 };

@@ -362,7 +362,7 @@ impl MountController {
         aborted_prior_motion: bool,
         rejected_state: MountUiState,
     ) {
-        let (ra_jnow, dec_jnow) = self.to_jnow(ra_j2000, dec_j2000);
+        let (ra_jnow, dec_jnow) = self.eyepiece_to_center_jnow((ra_j2000, dec_j2000));
         // Re-assert fence and active flags right before commanding motors so a concurrent
         // `tick()` slew-stop transition cannot clear them between `MountHandle::goto()` and here.
         self.sync_rejected = false;

@@ -101,7 +101,6 @@ enum ControllerState {
 struct TargetLockState {
     target: Option<((f64, f64), u64)>,
     ui_target: Option<(f64, f64)>,
-    drift_margin_deg: f64,
     relock_on_sync: bool,
     last_recenter_at: Option<Instant>,
     drift_confirmations: u8,
@@ -210,6 +209,8 @@ pub(super) struct MountController {
     sync_rejected: bool,
     /// Persistent Class A rotation mapping shifted readback -> true JNow sky when firmware rejects hardware sync.
     sky_offset: Option<Matrix3<f64>>,
+    /// Latest verified `(eyepiece_j2000, center_j2000)` solve pair mapping `target_pixel` <-> camera optical center.
+    boresight: Option<((f64, f64), (f64, f64))>,
     tracking_paused: bool,
     target_lock: TargetLockState,
     last_passive_sample: Option<(Instant, f64, f64)>,
@@ -246,6 +247,7 @@ impl MountController {
             needs_bg_sync: false,
             sync_rejected: false,
             sky_offset: None,
+            boresight: None,
             tracking_paused: false,
             target_lock: TargetLockState::default(),
             last_passive_sample: None,
@@ -362,6 +364,7 @@ impl MountController {
             ControllerState::Idle => {
                 self.driver_needs_calibration()
                     || self.is_target_lock_active()
+                    || self.boresight.is_none()
                     || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
             }
             ControllerState::Disconnected
@@ -466,17 +469,17 @@ impl MountController {
                 }
             }
             MountCmd::Solved {
-                ra_j2000,
-                dec_j2000,
+                ep_j2000,
+                center_j2000,
                 epoch,
-            } => self.handle_solved(ra_j2000, dec_j2000, epoch),
+            } => self.handle_solved(ep_j2000, center_j2000, epoch),
             MountCmd::TargetPixelChanged => {
+                self.boresight = None;
                 if self.target_lock.target.is_some() && matches!(self.state, ControllerState::Idle)
                 {
                     self.target_lock.relock_on_sync = true;
                     self.target_lock.reset_confirmations();
                 }
-                self.rearm_bg_sync();
                 self.update_wants_solve();
             }
         }
@@ -1069,6 +1072,9 @@ impl MountController {
         self.active_cancel = MountCancel::never();
         self.last_status = None;
         self.sky_offset = None;
+        if mode != DisconnectMode::Reconnect {
+            self.boresight = None;
+        }
         self.site_synced = false;
         self.last_passive_sample = None;
         let drop_lock = mode == DisconnectMode::Teardown
