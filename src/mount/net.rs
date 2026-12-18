@@ -3,7 +3,7 @@
 
 //! Cancellable TCP/UDP socket helpers and lock-free cancellation tokens for mount I/O.
 
-use std::io::{Error, ErrorKind, Read, Result as IoResult};
+use std::io::{Error, ErrorKind, Read, Result as IoResult, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -32,6 +32,9 @@ pub(super) const MOUNT_IO_MAX_ATTEMPTS: usize =
 pub(super) const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 const TCP_DRAIN_MAX_CHUNKS: usize = 16;
 pub(super) const TCP_DRAIN_BUF_SIZE: usize = 256;
+const HASH_TERM: u8 = b'#';
+const INITIAL_HASH_BUF_CAP: usize = 32;
+const MAX_HASH_REPLY_LEN: usize = 128;
 
 #[derive(Default)]
 pub(super) struct CancelSignal {
@@ -105,19 +108,141 @@ pub fn cancelled_err() -> Error {
     Error::new(ErrorKind::Interrupted, "Mount operation cancelled")
 }
 
-/// Non-blockingly drains unread RX bytes and shuts down a TCP stream so BSD/Darwin/Linux
-/// emits a clean TCP `FIN` rather than a `RST` when the socket is dropped.
-pub(super) fn close_tcp_cleanly(stream: &mut TcpStream) {
-    let _ = stream.set_nonblocking(true);
+/// Non-blockingly drains unread RX bytes from a live TCP stream and restores blocking mode.
+pub(super) fn drain_tcp_nonblocking(stream: &mut TcpStream) -> IoResult<()> {
+    stream.set_nonblocking(true)?;
     let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
     for _ in 0..TCP_DRAIN_MAX_CHUNKS {
         match stream.read(&mut discard) {
             Ok(0) => break,
             Ok(_) => continue,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(_) => break,
         }
     }
+    stream.set_nonblocking(false)
+}
+
+pub(super) fn send_raw(stream: &mut TcpStream, bytes: &[u8]) -> IoResult<()> {
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+fn poll_read_cancellable(
+    stream: &mut TcpStream,
+    dst: &mut [u8],
+    deadline: Instant,
+    shrunk_timeout: &mut bool,
+    cancel: &MountCancel,
+    timeout_msg: &'static str,
+) -> IoResult<usize> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, timeout_msg));
+        }
+        if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
+            stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
+            *shrunk_timeout = true;
+        }
+        match stream.read(dst) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "Mount peer closed connection",
+                ));
+            }
+            Ok(n) => return Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(super) fn read_exact_cancellable(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    total_timeout: Duration,
+    cancel: &MountCancel,
+) -> IoResult<()> {
+    let deadline = Instant::now() + total_timeout;
+    let mut read_so_far = 0usize;
+    let mut shrunk_timeout = false;
+    let mut res = Ok(());
+    while read_so_far < buf.len() {
+        match poll_read_cancellable(
+            stream,
+            &mut buf[read_so_far..],
+            deadline,
+            &mut shrunk_timeout,
+            cancel,
+            "Mount fixed-length reply timed out",
+        ) {
+            Ok(n) => read_so_far += n,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    if shrunk_timeout {
+        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+    }
+    res
+}
+
+pub(super) fn read_until_hash_cancellable(
+    stream: &mut TcpStream,
+    total_timeout: Duration,
+    skip_leading_hash: bool,
+    cancel: &MountCancel,
+) -> IoResult<Vec<u8>> {
+    let deadline = Instant::now() + total_timeout;
+    let mut buf = Vec::with_capacity(INITIAL_HASH_BUF_CAP);
+    let mut byte = [0u8; 1];
+    let mut shrunk_timeout = false;
+    let mut skipped_leading = false;
+    let res = loop {
+        if let Err(e) = poll_read_cancellable(
+            stream,
+            &mut byte,
+            deadline,
+            &mut shrunk_timeout,
+            cancel,
+            "Mount '#' reply timed out",
+        ) {
+            break Err(e);
+        }
+        if byte[0] == HASH_TERM {
+            if skip_leading_hash && buf.is_empty() && !skipped_leading {
+                skipped_leading = true;
+                continue;
+            }
+            break Ok(buf);
+        }
+        if buf.len() >= MAX_HASH_REPLY_LEN {
+            break Err(invalid_data("Mount '#' reply exceeded maximum length"));
+        }
+        buf.push(byte[0]);
+    };
+    if shrunk_timeout {
+        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+    }
+    res
+}
+
+/// Non-blockingly drains unread RX bytes and shuts down a TCP stream so BSD/Darwin/Linux
+/// emits a clean TCP `FIN` rather than a `RST` when the socket is dropped.
+pub(super) fn close_tcp_cleanly(stream: &mut TcpStream) {
+    let _ = drain_tcp_nonblocking(stream);
     let _ = stream.shutdown(Shutdown::Both);
 }
 

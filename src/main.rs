@@ -72,7 +72,7 @@ struct Args {
     #[arg(long)]
     mount_host: Option<String>,
 
-    /// Wireless mount protocol (`ioptron`, `skywatcher`, `celestron`)
+    /// Wireless mount protocol (`ioptron`, `skywatcher`, `celestron`, `lx200`)
     #[arg(long, value_enum, default_value_t = MountProtocol::Ioptron)]
     mount_protocol: MountProtocol,
 }

@@ -3,7 +3,7 @@
 
 //! Wireless motorized telescope mount control and closed-loop astrometric GoTo.
 //!
-//! Supports Class A sky-coordinate mounts (iOptron) and Class B raw two-axis motor
+//! Supports Class A sky-coordinate mounts (iOptron, LX200) and Class B raw two-axis motor
 //! controllers (Sky-Watcher SynScan, Celestron NexStar AUX) behind [`MountHandle`].
 
 mod celestron_aux;
@@ -11,6 +11,7 @@ mod controller;
 mod handle;
 mod ioptron;
 mod kinematic;
+mod lx200;
 mod net;
 mod sky_model;
 mod skywatcher;
@@ -42,6 +43,7 @@ use sky_model::{GimbalSkyModel, rotation_between_unit_vecs, sph_to_unit_vec, uni
 const IOPTRON_DEFAULT_PORT: u16 = 8899;
 const SKYWATCHER_DEFAULT_PORT: u16 = 11880;
 const CELESTRON_AUX_DEFAULT_PORT: u16 = 2000;
+const LX200_DEFAULT_PORT: u16 = 4030;
 const J2000_EPOCH: f64 = 2000.0;
 const J2000_JULIAN_DATE: f64 = 2_451_545.0;
 const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
@@ -58,6 +60,9 @@ pub enum MountProtocol {
     /// Class B: Celestron NexStar AUX Wi-Fi Motor Controller over TCP (default port 2000).
     #[value(name = "celestron", alias = "celestron-aux", alias = "nexstar")]
     CelestronAux,
+    /// Class A: Unified LX200 over Wi-Fi TCP — ZWO AM3/AM5, OnStep/OnStepX, Meade, Generic (default port 4030).
+    #[value(name = "lx200", alias = "zwo", alias = "onstep", alias = "meade")]
+    Lx200,
 }
 
 impl MountProtocol {
@@ -67,6 +72,7 @@ impl MountProtocol {
             "ioptron" => Some(MountProtocol::Ioptron),
             "celestron" => Some(MountProtocol::CelestronAux),
             "skywatcher" => Some(MountProtocol::SkyWatcher),
+            "lx200" | "zwo" | "onstep" | "meade" => Some(MountProtocol::Lx200),
             _ => None,
         }
     }
@@ -77,6 +83,7 @@ impl MountProtocol {
             MountProtocol::Ioptron => IOPTRON_DEFAULT_PORT,
             MountProtocol::SkyWatcher => SKYWATCHER_DEFAULT_PORT,
             MountProtocol::CelestronAux => CELESTRON_AUX_DEFAULT_PORT,
+            MountProtocol::Lx200 => LX200_DEFAULT_PORT,
         }
     }
 }
@@ -113,6 +120,11 @@ impl MountConfig {
     /// Convenience constructor for a Celestron NexStar AUX Wi-Fi mount (`TCP 2000`).
     pub fn celestron_aux(host: impl Into<String>, port: u16) -> Self {
         Self::new(MountProtocol::CelestronAux, host, port)
+    }
+
+    /// Convenience constructor for a unified LX200 Wi-Fi mount (`TCP 4030` / `9998`).
+    pub fn lx200(host: impl Into<String>, port: u16) -> Self {
+        Self::new(MountProtocol::Lx200, host, port)
     }
 
     /// Constructs a mount config with GEM meridian safety enabled.

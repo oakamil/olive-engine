@@ -27,6 +27,7 @@ use super::handle::MountHandle;
 use super::handle::{ManualSlewGoal, MountCmd, MountShared, ZeroAction};
 use super::ioptron::IoptronMount;
 use super::kinematic::KinematicMount;
+use super::lx200::Lx200Mount;
 use super::net::{MountCancel, TcpConnector, UdpConnector};
 use super::sky_model::GimbalSkyModel;
 use super::skywatcher::SkyWatcherMount;
@@ -187,6 +188,12 @@ pub(super) fn default_driver_factory(
                 cfg.gem_meridian_flip,
             )))
         }
+        MountProtocol::Lx200 => Ok(Box::new(Lx200Mount::connect(
+            &cfg.host,
+            cfg.port,
+            tcp_connector,
+            cancel.clone(),
+        )?)),
     }
 }
 
@@ -865,18 +872,18 @@ impl MountController {
                         let _ = driver.stop_tracking()?;
                     }
                     let mut status = driver.poll()?;
-                    if status.is_parked {
-                        info!("Mount {} is parked; sending unpark", model);
-                        if driver.unpark()? {
-                            status = driver.poll()?;
-                        }
-                    }
                     let mut site_synced = status.gps_locked;
                     if !status.gps_locked
                         && let Some((lat, lon)) = self.handle.site_location()
                     {
                         driver.sync_site_time(lat, lon, Utc::now().timestamp_millis())?;
                         site_synced = true;
+                    }
+                    if status.is_parked {
+                        info!("Mount {} is parked; sending unpark", model);
+                        if driver.unpark()? {
+                            status = driver.poll()?;
+                        }
                     }
                     Ok((status, site_synced))
                 })();

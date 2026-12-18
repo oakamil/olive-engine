@@ -6,7 +6,7 @@
 //! Supports HAZ31, AZ Mount Pro, HAZ46/71/130, HAE/HEM, CEM, GEM, and iEQ Pro
 //! mounts with automatic V2.5 vs V3.10 dialect detection via `:GLS#` length.
 
-use std::io::{Error, ErrorKind, Read, Result as IoResult, Write};
+use std::io::{Error, ErrorKind, Result as IoResult};
 use std::net::TcpStream;
 use std::str::from_utf8;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Timelike};
 use log::{debug, info, trace};
 
+use super::net::{read_exact_cancellable, read_until_hash_cancellable, send_raw};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
     MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome,
@@ -23,11 +24,8 @@ use super::{
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
 const MOUNT_INFO_LEN: usize = 4;
-const HASH_TERM: u8 = b'#';
 const ACK_OK: u8 = b'1';
 const ACK_REJECT: u8 = b'0';
-const INITIAL_HASH_BUF_CAP: usize = 32;
-const MAX_HASH_REPLY_LEN: usize = 64;
 
 const GLS_V25_LEN: usize = 19;
 const GLS_V25_GPS_IDX: usize = 13;
@@ -128,7 +126,7 @@ impl IoptronMount {
                 return Err(cancelled_err());
             }
             send_raw(&mut stream, b":GLS#")?;
-            let gls = read_until_hash_cancellable(&mut stream, MOUNT_IO_TIMEOUT, &cancel)?;
+            let gls = read_until_hash_cancellable(&mut stream, MOUNT_IO_TIMEOUT, false, &cancel)?;
             let (dialect, _gps, _sys) = parse_gls(&gls)?;
             Ok((dialect, code))
         })();
@@ -181,14 +179,22 @@ impl IoptronMount {
         match self.dialect {
             IoptronDialect::V25 => {
                 send_raw(&mut self.stream, b":GEC#")?;
-                let payload =
-                    read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
+                let payload = read_until_hash_cancellable(
+                    &mut self.stream,
+                    MOUNT_IO_TIMEOUT,
+                    false,
+                    &self.cancel,
+                )?;
                 parse_gec_v25(&payload)
             }
             IoptronDialect::V310 => {
                 send_raw(&mut self.stream, b":GEP#")?;
-                let payload =
-                    read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
+                let payload = read_until_hash_cancellable(
+                    &mut self.stream,
+                    MOUNT_IO_TIMEOUT,
+                    false,
+                    &self.cancel,
+                )?;
                 parse_gep_v310(&payload)
             }
         }
@@ -288,7 +294,8 @@ impl MountDriver for IoptronMount {
             return Err(cancelled_err());
         }
         send_raw(&mut self.stream, b":GLS#")?;
-        let gls = read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, &self.cancel)?;
+        let gls =
+            read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, false, &self.cancel)?;
         let (dialect, gps_locked, sys_status) = parse_gls(&gls)?;
         if dialect != self.dialect {
             return Err(invalid_data(format!(
@@ -423,11 +430,6 @@ fn invalid_input(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, msg.into())
 }
 
-fn send_raw(stream: &mut TcpStream, bytes: &[u8]) -> IoResult<()> {
-    stream.write_all(bytes)?;
-    stream.flush()
-}
-
 fn send_action_on(
     stream: &mut TcpStream,
     cmd: &str,
@@ -453,110 +455,6 @@ fn send_action_on(
             other, cmd
         ))),
     }
-}
-
-fn poll_read_cancellable(
-    stream: &mut TcpStream,
-    dst: &mut [u8],
-    deadline: Instant,
-    shrunk_timeout: &mut bool,
-    cancel: &MountCancel,
-    timeout_msg: &'static str,
-) -> IoResult<usize> {
-    loop {
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(Error::new(ErrorKind::TimedOut, timeout_msg));
-        }
-        if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
-            stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
-            *shrunk_timeout = true;
-        }
-        match stream.read(dst) {
-            Ok(0) => {
-                return Err(Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "iOptron peer closed connection",
-                ));
-            }
-            Ok(n) => return Ok(n),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn read_exact_cancellable(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    total_timeout: Duration,
-    cancel: &MountCancel,
-) -> IoResult<()> {
-    let deadline = Instant::now() + total_timeout;
-    let mut read_so_far = 0usize;
-    let mut shrunk_timeout = false;
-    let mut res = Ok(());
-    while read_so_far < buf.len() {
-        match poll_read_cancellable(
-            stream,
-            &mut buf[read_so_far..],
-            deadline,
-            &mut shrunk_timeout,
-            cancel,
-            "iOptron fixed-length reply timed out",
-        ) {
-            Ok(n) => read_so_far += n,
-            Err(e) => {
-                res = Err(e);
-                break;
-            }
-        }
-    }
-    if shrunk_timeout {
-        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
-    }
-    res
-}
-
-fn read_until_hash_cancellable(
-    stream: &mut TcpStream,
-    total_timeout: Duration,
-    cancel: &MountCancel,
-) -> IoResult<Vec<u8>> {
-    let deadline = Instant::now() + total_timeout;
-    let mut buf = Vec::with_capacity(INITIAL_HASH_BUF_CAP);
-    let mut byte = [0u8; 1];
-    let mut shrunk_timeout = false;
-    let res = loop {
-        if let Err(e) = poll_read_cancellable(
-            stream,
-            &mut byte,
-            deadline,
-            &mut shrunk_timeout,
-            cancel,
-            "iOptron '#' reply timed out",
-        ) {
-            break Err(e);
-        }
-        if byte[0] == HASH_TERM {
-            break Ok(buf);
-        }
-        if buf.len() >= MAX_HASH_REPLY_LEN {
-            break Err(invalid_data("iOptron '#' reply exceeded maximum length"));
-        }
-        buf.push(byte[0]);
-    };
-    if shrunk_timeout {
-        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
-    }
-    res
 }
 
 fn identify_model(dialect: IoptronDialect, code: &str) -> (String, bool, ZeroSupport) {
@@ -790,6 +688,7 @@ fn format_utc_v25(utc_ms: i64) -> IoResult<(String, String)> {
 mod tests {
     use super::super::CancelSignal;
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::{sleep, spawn};
