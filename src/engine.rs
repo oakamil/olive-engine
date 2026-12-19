@@ -495,7 +495,7 @@ fn angle_diff_deg(a: f64, b: f64) -> f64 {
     if diff > 180.0 { diff - 360.0 } else { diff }
 }
 
-fn resolve_site_location(
+pub(crate) fn resolve_site_location(
     state: &EngineStateData,
     shared_pos: &SharedPosition,
 ) -> (Option<f64>, Option<f64>) {
@@ -556,7 +556,6 @@ impl Engine {
         rt_handle: Option<tokio::runtime::Handle>,
         storage: Option<Arc<dyn olive_imu::storage::PersistentStorage>>,
         alpaca_fd_receiver: Option<Receiver<i32>>,
-        alpaca_discovery_fd_receiver: Option<Receiver<i32>>,
     ) -> Self {
         let fused_solver = Arc::new(
             olive_solve::FusedSolver::new(
@@ -585,9 +584,10 @@ impl Engine {
         let lx200_controller = server.get_controller();
         let alpaca_server = AlpacaServer::new(
             shared_position.clone(),
+            engine_state.clone(),
+            timescale.clone(),
             is_running.clone(),
             alpaca_fd_receiver,
-            alpaca_discovery_fd_receiver,
         );
         let (telescope_server_handle, alpaca_server_handle) = if let Some(ref h) = rt_handle {
             let t_handle = h.spawn(async move {
@@ -1684,10 +1684,10 @@ impl Engine {
 
                     if self.mount_handle.is_enabled() {
                         self.mount_handle.goto(ra_j2000, dec_j2000);
+                        self.shared_position
+                            .is_slewing
+                            .store(true, Ordering::Release);
                     }
-                    self.shared_position
-                        .is_slewing
-                        .store(true, Ordering::Release);
                     info!("Engine received UI target request: RA={}, Dec={}", ra, dec);
                 }
                 if let Some(cmd) = st.pending_target_pixel_cmd.take() {
@@ -1807,9 +1807,11 @@ impl Engine {
                     self.shared_position
                         .target_dec
                         .store(None, Ordering::Relaxed);
-                    self.shared_position
-                        .is_slewing
-                        .store(true, Ordering::Release);
+                    if self.mount_handle.is_enabled() {
+                        self.shared_position
+                            .is_slewing
+                            .store(true, Ordering::Release);
+                    }
                 }
             }
 
