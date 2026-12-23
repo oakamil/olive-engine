@@ -20,11 +20,13 @@ use starfield::time::Timescale;
 use super::sky_model::{GimbalSkyModel, TrackingHaltReason, wrap_pi};
 use super::{
     MountDriver, MountNotice, MountRawStatus, SafetyEvent, StartTrackingOutcome, SyncRejection,
-    angular_separation_deg,
+    TrackingRate, angular_separation_deg,
 };
 
 /// Sidereal angular rate (rad/s). Shared with `SkyWatcherMount`.
 pub(super) const SIDEREAL_RAD_PER_SEC: f64 = 7.292_115_855_3e-5;
+/// Eastward mean lunar RA drift relative to sidereal (`15.041"/s - 14.492"/s` ≈ `0.549"/s`).
+const LUNAR_RA_DRIFT_DEG_PER_SEC: f64 = 0.549_014_9 / 3_600.0;
 /// Minimum non-zero tracking velocity below which axes are commanded to halt (rad/s).
 pub(super) const MIN_RATE_RAD_PER_SEC: f64 = 1e-7;
 /// Bitmask for 24-bit unsigned motor encoder counts and step offsets (`0..2^24`).
@@ -154,12 +156,14 @@ pub(super) struct KinematicMount<M: RawAxisMount> {
     model: GimbalSkyModel,
     restored_unverified: bool,
     tracking: bool,
+    tracking_rate: TrackingRate,
     manual_moving: bool,
     pending_goto: Option<PendingGoto>,
     in_continuation_leg: bool,
     our_slew_started_at: Option<Instant>,
     our_slew_seen: bool,
     track_target_jnow: Option<(f64, f64)>,
+    track_anchor_at: Option<DateTime<Utc>>,
     cmd_rates: Option<(f64, f64)>,
     last_axes_sample: Option<(f64, f64, Instant)>,
     /// `Some(was_tracking)` while an external/hand-controller slew is in progress.
@@ -176,12 +180,14 @@ impl<M: RawAxisMount> KinematicMount<M> {
             model,
             restored_unverified: false,
             tracking: false,
+            tracking_rate: TrackingRate::Sidereal,
             manual_moving: false,
             pending_goto: None,
             in_continuation_leg: false,
             our_slew_started_at: None,
             our_slew_seen: false,
             track_target_jnow: None,
+            track_anchor_at: None,
             cmd_rates: None,
             last_axes_sample: None,
             ext_slew_was_tracking: None,
@@ -228,14 +234,36 @@ impl<M: RawAxisMount> KinematicMount<M> {
         self.tracking = false;
         self.manual_moving = false;
         self.track_target_jnow = None;
+        self.track_anchor_at = None;
         self.reset_slew_and_rate_state();
     }
 
-    fn finish_local_sync(&mut self, ra_deg: f64, dec_deg: f64) {
+    fn finish_local_sync(&mut self, ra_deg: f64, dec_deg: f64, now: DateTime<Utc>) {
         if self.tracking {
             self.track_target_jnow = Some((ra_deg, dec_deg));
+            self.track_anchor_at = Some(now);
         }
         self.last_axes_sample = None;
+    }
+
+    fn ra_drift_deg_per_sec(&self) -> f64 {
+        match self.tracking_rate {
+            TrackingRate::Sidereal => 0.0,
+            TrackingRate::Lunar => LUNAR_RA_DRIFT_DEG_PER_SEC,
+        }
+    }
+
+    fn effective_track_target_jnow(&self, now: DateTime<Utc>) -> Option<(f64, f64)> {
+        let (ra0, dec0) = self.track_target_jnow?;
+        let drift = self.ra_drift_deg_per_sec();
+        if drift == 0.0 {
+            return Some((ra0, dec0));
+        }
+        let dt_s = self
+            .track_anchor_at
+            .map_or(0.0, |t0| (now - t0).num_milliseconds() as f64 / 1000.0)
+            .max(0.0);
+        Some(((ra0 + drift * dt_s).rem_euclid(360.0), dec0))
     }
 
     fn model_sky_error_deg(
@@ -314,7 +342,7 @@ impl<M: RawAxisMount> KinematicMount<M> {
         cur_ax2: f64,
         now: DateTime<Utc>,
     ) -> IoResult<Option<MountNotice>> {
-        let Some((ra_jnow, dec_jnow)) = self.track_target_jnow else {
+        let Some((ra_jnow, dec_jnow)) = self.effective_track_target_jnow(now) else {
             return Ok(None);
         };
         let ((t1, t2), (v1, v2)) = match self.model.tracking_target_and_rates(
@@ -324,6 +352,7 @@ impl<M: RawAxisMount> KinematicMount<M> {
             cur_ax2,
             now,
             &self.timescale,
+            self.ra_drift_deg_per_sec(),
         ) {
             Ok(res) => res,
             Err(reason) => {
@@ -490,12 +519,14 @@ impl<M: RawAxisMount> KinematicMount<M> {
                     }
                     self.tracking = false;
                     self.track_target_jnow = None;
+                    self.track_anchor_at = None;
                     self.cmd_rates = None;
                     is_slewing = true;
                 } else {
                     if self.ext_slew_was_tracking.take() == Some(true) && self.is_calibrated() {
                         self.track_target_jnow =
                             self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
+                        self.track_anchor_at = self.track_target_jnow.map(|_| now);
                         self.tracking = self.track_target_jnow.is_some();
                     }
                     if self.tracking && self.is_calibrated() {
@@ -588,12 +619,13 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
             return Ok(false);
         }
         let (cur_ax1, cur_ax2) = self.raw.read_axes_rad()?;
+        let now = Utc::now();
         let Some((t1, t2)) = self.model.jnow_to_axes_with_lead(
             ra_deg,
             dec_deg,
             cur_ax1,
             cur_ax2,
-            Utc::now(),
+            now,
             &self.timescale,
             centering,
             |d1, d2| self.estimate_lead_ms(d1, d2),
@@ -608,6 +640,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         self.command_goto_leg(cur_ax1, cur_ax2, t1, t2, MAX_GOTO_CONTINUATION_LEGS, false)?;
         self.manual_moving = false;
         self.track_target_jnow = Some((ra_deg, dec_deg));
+        self.track_anchor_at = Some(now);
         self.tracking = true;
         Ok(true)
     }
@@ -628,7 +661,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                     "Restored Class B sky model verified on reconnect (residual {:.2}°)",
                     verify_err
                 );
-                self.finish_local_sync(ra_deg, dec_deg);
+                self.finish_local_sync(ra_deg, dec_deg, now);
                 return Ok(Ok(()));
             }
             info!(
@@ -656,7 +689,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
                 return Ok(Ok(()));
             }
             // Update track target only while actively tracking so paused syncs don't leave a stale target.
-            self.finish_local_sync(ra_deg, dec_deg);
+            self.finish_local_sync(ra_deg, dec_deg, now);
             return Ok(Ok(()));
         }
 
@@ -704,6 +737,7 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         self.raw.invalidate_rate_cache();
         if !self.tracking || self.track_target_jnow.is_none() {
             self.track_target_jnow = self.model.axes_to_jnow(ax1, ax2, now, &self.timescale);
+            self.track_anchor_at = Some(now);
         }
         self.tracking = self.track_target_jnow.is_some();
         if !self.tracking {
@@ -719,6 +753,20 @@ impl<M: RawAxisMount> MountDriver for KinematicMount<M> {
         self.clear_motion_state();
         self.raw.stop_axes()?;
         Ok(true)
+    }
+
+    fn set_tracking_rate(&mut self, rate: TrackingRate) -> IoResult<()> {
+        if self.tracking_rate == rate {
+            return Ok(());
+        }
+        let now = Utc::now();
+        if let Some(cur) = self.effective_track_target_jnow(now) {
+            self.track_target_jnow = Some(cur);
+            self.track_anchor_at = Some(now);
+        }
+        self.tracking_rate = rate;
+        self.cmd_rates = None;
+        Ok(())
     }
 
     fn jog_axes_rad(&mut self, d_ax1: f64, d_ax2: f64) -> IoResult<bool> {
@@ -1219,5 +1267,39 @@ mod tests {
         sleep(Duration::from_millis(55));
         let st_after = km.poll().unwrap();
         assert!(!st_after.is_slewing && st_after.is_tracking);
+    }
+
+    #[test]
+    fn test_lunar_tracking_rate_slows_eq_ra_velocity() {
+        let ts = Arc::new(Timescale::default());
+        let raw = LegSimMount {
+            ax1: 0.2,
+            ax2: 0.1,
+            start_delay_polls: 0,
+            slewing_polls: 0,
+            stalled: false,
+            legs: Vec::new(),
+            last_rates: None,
+        };
+        let mut km = KinematicMount::new(raw, ts.clone(), true);
+        let t0 = Utc::now();
+        for (ax1, ax2) in [(0.0, 0.0), (0.3, 0.0), (0.3, 0.3)] {
+            let (ra, dec) = earth_vec_to_jnow(sph_to_unit_vec(ax1, ax2), t0, &ts);
+            km.model.add_observation(ax1, ax2, ra, dec, t0, &ts);
+        }
+        assert!(km.is_calibrated());
+        let (ra0, dec0) = earth_vec_to_jnow(sph_to_unit_vec(0.2, 0.1), t0, &ts);
+        km.tracking = true;
+        km.track_target_jnow = Some((ra0, dec0));
+        km.track_anchor_at = Some(t0);
+        km.refresh_tracking(0.2, 0.1, t0).unwrap();
+        let sidereal_r1 = km.cmd_rates.unwrap().0.abs();
+
+        km.set_tracking_rate(TrackingRate::Lunar).unwrap();
+        km.refresh_tracking(0.2, 0.1, t0).unwrap();
+        let lunar_r1 = km.cmd_rates.unwrap().0.abs();
+
+        let expected_delta = LUNAR_RA_DRIFT_DEG_PER_SEC.to_radians();
+        assert!((sidereal_r1 - lunar_r1 - expected_delta).abs() < 5e-7);
     }
 }

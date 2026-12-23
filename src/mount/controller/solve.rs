@@ -9,8 +9,8 @@ use log::{debug, info, warn};
 
 use super::super::sky_model::{rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 use super::super::{
-    MountNotice, MountRawStatus, MountUiState, StartTrackingOutcome, angular_separation_deg,
-    jnow_to_j2000, transport_sky_coord,
+    MountNotice, MountRawStatus, MountUiState, StartTrackingOutcome, TrackingRate,
+    angular_separation_deg, jnow_to_j2000, transport_sky_coord,
 };
 use super::calibration::CalPostAction;
 use super::{ControllerState, MountController, TargetLockState};
@@ -34,11 +34,21 @@ impl MountController {
         self.target_lock.target.is_some() && !self.tracking_paused
     }
 
+    pub(super) fn is_auto_centering_active(&self) -> bool {
+        self.is_target_lock_active() && self.tracking_rate == TrackingRate::Sidereal
+    }
+
     pub(super) fn can_hold_target_lock_in_idle(&self, raw: &MountRawStatus) -> bool {
         !self.tracking_paused && !raw.is_parked && !raw.at_zero
     }
 
-    pub(super) fn set_locked_target(&mut self, target_j2000: (f64, f64), seq: u64) {
+    pub(super) fn set_locked_target(
+        &mut self,
+        target_j2000: (f64, f64),
+        seq: u64,
+        rate: TrackingRate,
+    ) {
+        self.tracking_rate = rate;
         self.target_lock = TargetLockState {
             target: Some((target_j2000, seq)),
             ui_target: Some(target_j2000),
@@ -84,7 +94,9 @@ impl MountController {
 
     fn finish_post_stop_tracking(&mut self, err_deg: f64, notice: Option<MountNotice>) {
         let will_disarm = self.target_lock.target.is_some()
-            && (notice.is_some() || err_deg > TARGET_LOCK_MAX_DRIFT_DEG);
+            && (notice.is_some()
+                || (self.tracking_rate == TrackingRate::Sidereal
+                    && err_deg > TARGET_LOCK_MAX_DRIFT_DEG));
         self.finish_goto_tracking(if will_disarm { None } else { notice });
         if self.target_lock.target.is_some() {
             if !will_disarm {
@@ -242,7 +254,8 @@ impl MountController {
                             angular_separation_deg(ep_j2000.0, ep_j2000.1, target.0, target.1);
                         if !active {
                             self.clear_target_lock();
-                        } else if !self.target_lock.relock_on_sync
+                        } else if self.tracking_rate == TrackingRate::Sidereal
+                            && !self.target_lock.relock_on_sync
                             && err_deg > TARGET_LOCK_MAX_DRIFT_DEG
                         {
                             self.disarm_target_lock(
@@ -267,7 +280,7 @@ impl MountController {
                     }
                     return;
                 }
-                if self.is_target_lock_active() {
+                if self.is_auto_centering_active() {
                     self.handle_target_lock_solve(ep_j2000, center_j2000);
                 }
             }
@@ -533,7 +546,7 @@ impl MountController {
         let Some((target, seq)) = self.target_lock.target else {
             return;
         };
-        if self.handle.is_stale_cmd(seq) || !self.is_target_lock_active() || self.hc_slewing {
+        if self.handle.is_stale_cmd(seq) || !self.is_auto_centering_active() || self.hc_slewing {
             return;
         }
         let Some(status) = self.last_status else {

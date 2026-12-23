@@ -170,6 +170,14 @@ pub enum MountUiState {
     Reconnecting,
 }
 
+/// Sidereal vs. lunar mount tracking rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackingRate {
+    #[default]
+    Sidereal,
+    Lunar,
+}
+
 /// User-facing mount warning or error notice published in [`crate::engine::EngineStateData`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -336,10 +344,14 @@ trait MountDriver: Send {
     fn goto_jnow(&mut self, ra_deg: f64, dec_deg: f64, centering: bool) -> IoResult<bool>;
     /// Syncs pointing alignment to `(ra_deg, dec_deg)` JNow, returning `Ok(Err(SyncRejection))` if rejected.
     fn sync_jnow(&mut self, ra_deg: f64, dec_deg: f64) -> IoResult<Result<(), SyncRejection>>;
-    /// Enables sidereal tracking.
+    /// Enables tracking.
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome>;
-    /// Stops sidereal tracking (`Ok(false)` if refused by firmware).
+    /// Stops tracking (`Ok(false)` if refused by firmware).
     fn stop_tracking(&mut self) -> IoResult<bool>;
+    /// Selects sidereal vs. lunar tracking rate.
+    fn set_tracking_rate(&mut self, _rate: TrackingRate) -> IoResult<()> {
+        Ok(())
+    }
     /// Bounded, non-cancellable emergency halt of all active mount motion.
     fn abort(&mut self) -> IoResult<()>;
     /// Unparks the mount (`Ok(false)` if refused by firmware).

@@ -9,7 +9,7 @@ use std::time::Instant;
 use log::{info, warn};
 
 use super::super::handle::ZeroAction;
-use super::super::{MountNotice, MountUiState, StartTrackingOutcome};
+use super::super::{MountNotice, MountUiState, StartTrackingOutcome, TrackingRate};
 use super::calibration::CalPostAction;
 use super::{ControllerState, MountController};
 
@@ -372,6 +372,11 @@ impl MountController {
         let Some(driver) = self.driver.as_mut() else {
             return;
         };
+        if let Err(e) = driver.set_tracking_rate(self.tracking_rate) {
+            self.log_io_error("Mount set tracking rate I/O error", &e);
+            self.disconnect_on_io_error();
+            return;
+        }
         match driver.goto_jnow(ra_jnow, dec_jnow, false) {
             Ok(true) => {
                 info!(
@@ -459,7 +464,7 @@ impl MountController {
                 && self.is_target_lock_active()
             {
                 let seq = pending_start_seq.unwrap_or_else(|| self.handle.cmd_seq());
-                self.adopt_target_seq(seq, true);
+                self.adopt_target_seq(seq, self.tracking_rate == TrackingRate::Sidereal);
             } else {
                 self.clear_target_lock();
             }
@@ -529,7 +534,13 @@ impl MountController {
         }
     }
 
-    pub(super) fn handle_goto(&mut self, ra_j2000: f64, dec_j2000: f64, cmd_seq: u64) {
+    pub(super) fn handle_goto(
+        &mut self,
+        ra_j2000: f64,
+        dec_j2000: f64,
+        rate: TrackingRate,
+        cmd_seq: u64,
+    ) {
         if self.handle.is_stale_cmd(cmd_seq) || !self.ensure_connected_or_notify() {
             self.handle.sync_ui_target(cmd_seq, None, None);
             return;
@@ -567,7 +578,7 @@ impl MountController {
         // Uncalibrated Class B mount with >= 1 plate solve: automatically probe Alt-Az vs EQ
         // and build the sky model, then chain straight into slewing to `(ra_j2000, dec_j2000)`.
         if self.driver_needs_calibration() {
-            self.set_locked_target((ra_j2000, dec_j2000), cmd_seq);
+            self.set_locked_target((ra_j2000, dec_j2000), cmd_seq, rate);
             if let ControllerState::Calibrating {
                 ref mut post_action,
                 ..
@@ -608,7 +619,7 @@ impl MountController {
         } else {
             self.current_idle_ui_state()
         };
-        self.set_locked_target((ra_j2000, dec_j2000), cmd_seq);
+        self.set_locked_target((ra_j2000, dec_j2000), cmd_seq, rate);
         self.start_coarse_goto(
             ra_j2000,
             dec_j2000,
@@ -756,6 +767,7 @@ impl MountController {
             return;
         }
 
+        self.tracking_rate = TrackingRate::Sidereal;
         self.clear_target_lock();
         if !self.stop_class_a_tracking_if_needed() {
             return;
@@ -818,6 +830,7 @@ impl MountController {
             return;
         }
 
+        self.tracking_rate = TrackingRate::Sidereal;
         self.clear_target_lock();
         self.handle.clear_manual_slew_slot();
         let aborted_active = self.is_actively_moving();
@@ -879,7 +892,9 @@ impl MountController {
         match self.state {
             ControllerState::ManualSlewing {
                 was_tracking: true, ..
-            } if self.is_target_lock_active() => self.adopt_target_seq(abort_seq, true),
+            } if self.is_target_lock_active() => {
+                self.adopt_target_seq(abort_seq, self.tracking_rate == TrackingRate::Sidereal)
+            }
             ControllerState::Idle if !self.hc_slewing && self.is_target_lock_active() => {
                 self.adopt_target_seq(abort_seq, false);
             }

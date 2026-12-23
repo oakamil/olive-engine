@@ -22,8 +22,8 @@ use super::net::{
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
     MountCancel, MountDriver, MountNotice, MountRawStatus, StartTrackingOutcome, SyncRejection,
-    TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly, connect_tcp_stream,
-    invalid_data,
+    TcpConnector, TrackingRate, angular_separation_deg, cancelled_err, close_tcp_cleanly,
+    connect_tcp_stream, invalid_data,
 };
 
 const GVP_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -73,6 +73,7 @@ pub(super) struct Lx200Mount {
     has_ack: bool,   // Meade/Generic 0x06 ACK answered
     has_d: bool,     // Meade/Generic :D# answered
     last_sky_jnow: Option<(f64, f64)>,
+    tracking_rate: Option<TrackingRate>,
     manual_axes: [i8; 2],
     last_manual_speed: Option<u8>,
 }
@@ -134,6 +135,7 @@ impl Lx200Mount {
             has_ack: false,
             has_d: false,
             last_sky_jnow: None,
+            tracking_rate: None,
             manual_axes: [0, 0],
             last_manual_speed: None,
         };
@@ -570,6 +572,9 @@ impl MountDriver for Lx200Mount {
         if self.dialect == Lx200Dialect::OnStep && reply == b'3' {
             // OnStep standby: enable tracking and retry `:MS#` once.
             if self.send_bool(":Te#")? {
+                if self.tracking_rate == Some(TrackingRate::Lunar) {
+                    self.send_no_reply(":TL#")?;
+                }
                 reply = self.send_ms_once()?;
             }
         }
@@ -662,7 +667,12 @@ impl MountDriver for Lx200Mount {
         match self.dialect {
             Lx200Dialect::Zwo | Lx200Dialect::OnStep => {
                 match self.send_bool_status(":Te#", MOUNT_IO_TIMEOUT)? {
-                    BoolReply::Ok => Ok(StartTrackingOutcome::Started),
+                    BoolReply::Ok => {
+                        if self.tracking_rate == Some(TrackingRate::Lunar) {
+                            self.send_no_reply(":TL#")?;
+                        }
+                        Ok(StartTrackingOutcome::Started)
+                    }
                     BoolReply::ErrorCode(code)
                         if self.dialect == Lx200Dialect::Zwo && code == "8" =>
                     {
@@ -691,6 +701,9 @@ impl MountDriver for Lx200Mount {
                 }
                 let cmd = if self.is_alt_az { ":AA#" } else { ":AP#" };
                 self.send_no_reply(cmd)?;
+                if self.tracking_rate == Some(TrackingRate::Lunar) {
+                    self.send_no_reply(":TL#")?;
+                }
                 Ok(StartTrackingOutcome::Started)
             }
         }
@@ -701,6 +714,19 @@ impl MountDriver for Lx200Mount {
             Lx200Dialect::Zwo | Lx200Dialect::OnStep => self.send_bool(":Td#"),
             Lx200Dialect::Meade => Ok(false),
         }
+    }
+
+    fn set_tracking_rate(&mut self, rate: TrackingRate) -> IoResult<()> {
+        if self.tracking_rate == Some(rate) {
+            return Ok(());
+        }
+        let cmd = match rate {
+            TrackingRate::Sidereal => ":TQ#",
+            TrackingRate::Lunar => ":TL#",
+        };
+        self.send_no_reply(cmd)?;
+        self.tracking_rate = Some(rate);
+        Ok(())
     }
 
     fn abort(&mut self) -> IoResult<()> {
@@ -1504,5 +1530,28 @@ mod tests {
             }
         }));
         assert!(Lx200Mount::connect("127.0.0.1", self_port, None, MountCancel::never()).is_err());
+    }
+
+    #[test]
+    fn lx200_tracking_rate_sends_tl_and_tq() {
+        let (port, log) = spawn_mock_lx200(Arc::new(|cmd, s| match cmd {
+            b":GVP#" => s.write_all(b"AM5#").unwrap(),
+            b":GV#" => s.write_all(b"1.6.1#").unwrap(),
+            b":Gps#" => s.write_all(b"0#").unwrap(),
+            b":GU#" => s.write_all(b"N#").unwrap(),
+            b":GR#" => s.write_all(b"01:00:00#").unwrap(),
+            b":GD#" => s.write_all(b"+10*00:00#").unwrap(),
+            b":Te#" => s.write_all(b"1").unwrap(),
+            _ => {}
+        }));
+        let mut m = Lx200Mount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap();
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap(); // No-op when unchanged
+        m.set_tracking_rate(TrackingRate::Lunar).unwrap();
+        assert_eq!(m.start_tracking().unwrap(), StartTrackingOutcome::Started);
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap();
+        let cmds: Vec<String> = log.lock().unwrap().clone();
+        assert_eq!(cmds.iter().filter(|c| *c == ":TL#").count(), 2);
+        assert_eq!(cmds.iter().filter(|c| *c == ":TQ#").count(), 2);
     }
 }

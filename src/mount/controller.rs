@@ -33,7 +33,7 @@ use super::sky_model::GimbalSkyModel;
 use super::skywatcher::SkyWatcherMount;
 use super::{
     MountConfig, MountDriver, MountNotice, MountProtocol, MountRawStatus, MountUiState,
-    SafetyEvent, j2000_to_jnow,
+    SafetyEvent, TrackingRate, j2000_to_jnow,
 };
 use calibration::{CalPostAction, CalStep};
 use solve::{MAX_CENTERING_PASSES, TARGET_LOCK_MIN_RECENTER_INTERVAL};
@@ -219,6 +219,7 @@ pub(super) struct MountController {
     /// Latest verified `(eyepiece_j2000, center_j2000)` solve pair mapping `target_pixel` <-> camera optical center.
     boresight: Option<((f64, f64), (f64, f64))>,
     tracking_paused: bool,
+    tracking_rate: TrackingRate,
     target_lock: TargetLockState,
     last_passive_sample: Option<(Instant, f64, f64)>,
     next_poll_at: Instant,
@@ -256,6 +257,7 @@ impl MountController {
             sky_offset: None,
             boresight: None,
             tracking_paused: false,
+            tracking_rate: TrackingRate::Sidereal,
             target_lock: TargetLockState::default(),
             last_passive_sample: None,
             next_poll_at: Instant::now(),
@@ -355,7 +357,7 @@ impl MountController {
             self.state,
             ControllerState::Idle | ControllerState::Disconnected
         ) && !self.hc_slewing
-            && !self.tracking_paused
+            && self.is_auto_centering_active()
             && let Some((_, seq)) = self.target_lock.target
         {
             let _ = self.handle.with_current_seq(seq, || {
@@ -370,7 +372,7 @@ impl MountController {
             ControllerState::Calibrating { ref step, .. } => !step.is_slewing(),
             ControllerState::Idle => {
                 self.driver_needs_calibration()
-                    || self.is_target_lock_active()
+                    || self.is_auto_centering_active()
                     || self.boresight.is_none()
                     || (!self.tracking_paused && self.needs_bg_sync && !self.sync_rejected)
             }
@@ -463,8 +465,9 @@ impl MountController {
             MountCmd::GoTo {
                 ra_j2000,
                 dec_j2000,
+                rate,
                 seq,
-            } => self.handle_goto(ra_j2000, dec_j2000, seq),
+            } => self.handle_goto(ra_j2000, dec_j2000, rate, seq),
             MountCmd::ClearTarget { seq } => self.handle_clear_target(seq),
             MountCmd::Calibrate { seq } => self.handle_calibrate(seq),
             MountCmd::SetTracking { enabled, seq } => self.handle_set_tracking(enabled, seq),
@@ -482,7 +485,9 @@ impl MountController {
             } => self.handle_solved(ep_j2000, center_j2000, epoch),
             MountCmd::TargetPixelChanged => {
                 self.boresight = None;
-                if self.target_lock.target.is_some() && matches!(self.state, ControllerState::Idle)
+                if self.target_lock.target.is_some()
+                    && self.tracking_rate == TrackingRate::Sidereal
+                    && matches!(self.state, ControllerState::Idle)
                 {
                     self.target_lock.relock_on_sync = true;
                     self.target_lock.reset_confirmations();
@@ -799,7 +804,9 @@ impl MountController {
             self.next_poll_at = Instant::now() + self.timings.poll_interval_slewing;
             self.handle.mark_slew_started();
             if self.is_target_lock_active() {
-                self.target_lock.relock_on_sync = true;
+                if self.tracking_rate == TrackingRate::Sidereal {
+                    self.target_lock.relock_on_sync = true;
+                }
             } else {
                 self.clear_target_lock();
             }
@@ -885,6 +892,7 @@ impl MountController {
                             status = driver.poll()?;
                         }
                     }
+                    driver.set_tracking_rate(self.tracking_rate)?;
                     Ok((status, site_synced))
                 })();
 
@@ -1064,6 +1072,7 @@ impl MountController {
             DisconnectMode::Teardown => {
                 self.saved_sky_model = None;
                 self.tracking_paused = false;
+                self.tracking_rate = TrackingRate::Sidereal;
             }
         }
 

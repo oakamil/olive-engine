@@ -904,11 +904,13 @@ impl GimbalSkyModel {
         cur_ax2: f64,
         time: DateTime<Utc>,
         ts: &Timescale,
+        ra_drift_deg_per_sec: f64,
     ) -> Result<((f64, f64), (f64, f64)), TrackingHaltReason> {
         if !(ra_jnow_deg.is_finite()
             && dec_jnow_deg.is_finite()
             && cur_ax1.is_finite()
-            && cur_ax2.is_finite())
+            && cur_ax2.is_finite()
+            && ra_drift_deg_per_sec.is_finite())
         {
             return Err(TrackingHaltReason::InvalidState);
         }
@@ -927,7 +929,7 @@ impl GimbalSkyModel {
 
         // 50 ms step avoids >180° azimuth wrap artifacts inside the <0.1° zenith keyhole.
         let u_next = jnow_to_earth_vec(
-            ra_jnow_deg,
+            ra_jnow_deg + ra_drift_deg_per_sec / TRACKING_RATE_INV_DT_SECS,
             dec_jnow_deg,
             time + TimeDelta::milliseconds(TRACKING_RATE_DT_MS),
             ts,
@@ -1013,7 +1015,7 @@ mod tests {
 
         // Verify all-sky pointing accuracy and 10s dual-axis tracking.
         let ((_, _), (r1, r2)) = model
-            .tracking_target_and_rates(target_ra, target_dec, cmd_ax1, cmd_ax2, t0, &ts)
+            .tracking_target_and_rates(target_ra, target_dec, cmd_ax1, cmd_ax2, t0, &ts, 0.0)
             .unwrap();
         let t10 = t0 + TimeDelta::seconds(10);
         let (tracked_ra, tracked_dec) = simulate_mount_sky(
@@ -1055,7 +1057,7 @@ mod tests {
         );
         assert_eq!(
             model
-                .tracking_target_and_rates(f64::NAN, 10.0, 0.2, 0.6, t0, &ts)
+                .tracking_target_and_rates(f64::NAN, 10.0, 0.2, 0.6, t0, &ts, 0.0)
                 .unwrap_err(),
             TrackingHaltReason::InvalidState
         );
@@ -1132,7 +1134,7 @@ mod tests {
             .jnow_to_axes(lst0_deg, lat - 0.05, 0.3, 0.7, t0, &ts)
             .unwrap();
         let ((_, _), (r1, r2)) = aa_model
-            .tracking_target_and_rates(lst0_deg, lat - 0.05, z1, z2, t0, &ts)
+            .tracking_target_and_rates(lst0_deg, lat - 0.05, z1, z2, t0, &ts, 0.0)
             .unwrap();
         assert!(r1.is_finite() && r2.is_finite());
         assert!(
@@ -1462,14 +1464,14 @@ mod tests {
         let t_5deg = t0 + TimeDelta::minutes(24);
         assert!(
             model
-                .tracking_target_and_rates(track_ra, 30.0, tr1, tr2, t_5deg, &ts)
+                .tracking_target_and_rates(track_ra, 30.0, tr1, tr2, t_5deg, &ts, 0.0)
                 .is_ok()
         );
         // 48 minutes later -> HA = +11° (> +10° meridian safety limit -> MeridianLimit halt!)
         let t_11deg = t0 + TimeDelta::minutes(48);
         assert_eq!(
             model
-                .tracking_target_and_rates(track_ra, 30.0, tr1, tr2, t_11deg, &ts)
+                .tracking_target_and_rates(track_ra, 30.0, tr1, tr2, t_11deg, &ts, 0.0)
                 .unwrap_err(),
             TrackingHaltReason::MeridianLimit
         );
@@ -1481,7 +1483,7 @@ mod tests {
         assert!((flip2.to_degrees() - 150.0).abs() < 0.5);
         assert!(
             model
-                .tracking_target_and_rates(track_ra, 30.0, flip1, flip2, t_11deg, &ts)
+                .tracking_target_and_rates(track_ra, 30.0, flip1, flip2, t_11deg, &ts, 0.0)
                 .is_ok()
         );
 

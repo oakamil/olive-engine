@@ -17,7 +17,8 @@ use super::super::net::{MOUNT_CONNECT_TIMEOUT, MOUNT_IO_TIMEOUT, MountCancel, ca
 use super::super::sky_model::{earth_vec_to_jnow, sph_to_unit_vec, unit_vec_to_sph_deg};
 use super::super::{
     MountConfig, MountDriver, MountNotice, MountRawStatus, MountUiState, StartTrackingOutcome,
-    SyncRejection, angular_separation_deg, j2000_to_jnow, jnow_to_j2000, transport_sky_coord,
+    SyncRejection, TrackingRate, angular_separation_deg, j2000_to_jnow, jnow_to_j2000,
+    transport_sky_coord,
 };
 use super::solve::{
     GOTO_CENTERING_TOLERANCE_DEG, MAX_CENTERING_PASSES, TARGET_LOCK_CONFIRM_SOLVES,
@@ -47,6 +48,7 @@ struct MockMountState {
     start_tracking_calls: usize,
     start_tracking_delay: Duration,
     stop_tracking_calls: usize,
+    tracking_rates: Vec<TrackingRate>,
     site_sync_calls: usize,
     set_zero_calls: usize,
     goto_zero_calls: usize,
@@ -89,6 +91,7 @@ impl MockMountState {
             start_tracking_calls: 0,
             start_tracking_delay: Duration::ZERO,
             stop_tracking_calls: 0,
+            tracking_rates: Vec::new(),
             site_sync_calls: 0,
             set_zero_calls: 0,
             goto_zero_calls: 0,
@@ -262,6 +265,11 @@ impl MountDriver for MockMountDriver {
         st.stop_tracking_calls += 1;
         st.status.is_tracking = false;
         Ok(true)
+    }
+
+    fn set_tracking_rate(&mut self, rate: TrackingRate) -> IoResult<()> {
+        self.shared.lock().unwrap().tracking_rates.push(rate);
+        Ok(())
     }
 
     fn abort(&mut self) -> IoResult<()> {
@@ -2457,4 +2465,64 @@ fn test_dormant_handle_spawns_no_worker_and_drop_tears_down_active_worker() {
     drop(active);
     wait_for(|| mock.lock().unwrap().driver_dropped);
     assert_eq!(mock.lock().unwrap().abort_calls, 1);
+}
+
+#[test]
+fn test_lunar_goto_tracks_without_auto_centering_and_persists_across_manual_and_stop() {
+    let mock = MockMountState::idle_tracking(true, 45.0, 20.0);
+    let tm = start_mock_controller(mock.clone(), fast_timings());
+    let handle = &tm.handle;
+    tm.wait_state(MountUiState::Tracking);
+
+    // 1) Lunar GoTo switches rate to Lunar, runs initial centering, and finishes in Tracking
+    //    (not AutoCentering) while keeping the Moon target card visible.
+    handle.goto_with_rate(100.0, 20.0, TrackingRate::Lunar);
+    tm.wait_centering_ready();
+    tm.solve_at(100.0, 20.0);
+    tm.wait_state(MountUiState::Tracking);
+    assert!(!handle.is_target_lock_armed());
+    assert!(!handle.wants_solve());
+    assert_eq!(handle.active_target_j2000(), Some((100.0, 20.0)));
+    assert_eq!(
+        mock.lock().unwrap().tracking_rates,
+        vec![TrackingRate::Sidereal, TrackingRate::Lunar]
+    );
+
+    // 2) Manual crater panning preserves Lunar rate and target card; drift solves never recenter.
+    let gotos_after_center = mock.lock().unwrap().goto_calls.len();
+    handle.manual_slew(1, 0, 4);
+    tm.wait_state(MountUiState::Slewing);
+    handle.stop_manual_slew();
+    tm.wait_tracking_settled();
+    assert_eq!(handle.active_target_j2000(), Some((100.0, 20.0)));
+    assert_eq!(
+        mock.lock().unwrap().tracking_rates,
+        vec![TrackingRate::Sidereal, TrackingRate::Lunar]
+    );
+    for _ in 0..TARGET_LOCK_CONFIRM_SOLVES {
+        tm.solve_at(100.3, 20.0);
+    }
+    assert_eq!(mock.lock().unwrap().goto_calls.len(), gotos_after_center);
+    assert_eq!(tm.state(), MountUiState::Tracking);
+
+    // 3) Stop clears target card while maintaining Lunar rate; next normal GoTo restores Sidereal.
+    handle.clear_target();
+    wait_for(|| handle.active_target_j2000().is_none());
+    assert_eq!(
+        mock.lock().unwrap().tracking_rates,
+        vec![TrackingRate::Sidereal, TrackingRate::Lunar]
+    );
+
+    handle.goto(120.0, 25.0);
+    tm.wait_centering_ready();
+    tm.solve_at(120.0, 25.0);
+    tm.wait_state(MountUiState::AutoCentering);
+    assert_eq!(
+        mock.lock().unwrap().tracking_rates,
+        vec![
+            TrackingRate::Sidereal,
+            TrackingRate::Lunar,
+            TrackingRate::Sidereal
+        ]
+    );
 }

@@ -18,8 +18,8 @@ use super::net::{read_exact_cancellable, read_until_hash_cancellable, send_raw};
 use super::{
     MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
     MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome,
-    SyncRejection, TcpConnector, angular_separation_deg, cancelled_err, close_tcp_cleanly,
-    connect_tcp_stream, invalid_data,
+    SyncRejection, TcpConnector, TrackingRate, angular_separation_deg, cancelled_err,
+    close_tcp_cleanly, connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
@@ -83,6 +83,7 @@ pub(super) struct IoptronMount {
     model_name: String,
     is_alt_az: bool,
     zero_support: ZeroSupport,
+    tracking_rate: Option<TrackingRate>,
     manual_axes: [i8; 2],
     last_manual_speed: Option<u8>,
 }
@@ -152,6 +153,7 @@ impl IoptronMount {
             model_name,
             is_alt_az,
             zero_support,
+            tracking_rate: None,
             manual_axes: [0, 0],
             last_manual_speed: None,
         })
@@ -347,15 +349,31 @@ impl MountDriver for IoptronMount {
     }
 
     fn start_tracking(&mut self) -> IoResult<StartTrackingOutcome> {
-        Ok(if self.send_action(":ST1#")? {
-            StartTrackingOutcome::Started
-        } else {
-            StartTrackingOutcome::Refused
-        })
+        if !self.send_action(":ST1#")? {
+            return Ok(StartTrackingOutcome::Refused);
+        }
+        if self.tracking_rate == Some(TrackingRate::Lunar) {
+            let _ = self.send_action(":RT1#")?;
+        }
+        Ok(StartTrackingOutcome::Started)
     }
 
     fn stop_tracking(&mut self) -> IoResult<bool> {
         self.send_action(":ST0#")
+    }
+
+    fn set_tracking_rate(&mut self, rate: TrackingRate) -> IoResult<()> {
+        if self.tracking_rate == Some(rate) {
+            return Ok(());
+        }
+        let cmd = match rate {
+            TrackingRate::Sidereal => ":RT0#",
+            TrackingRate::Lunar => ":RT1#",
+        };
+        if self.send_action(cmd)? {
+            self.tracking_rate = Some(rate);
+        }
+        Ok(())
     }
 
     fn abort(&mut self) -> IoResult<()> {
@@ -1145,5 +1163,19 @@ mod tests {
             IoptronMount::connect("127.0.0.1", rej_port, None, MountCancel::never()).unwrap();
         assert!(!rej.set_zero_position().unwrap());
         assert!(!rej.goto_zero_position().unwrap());
+    }
+
+    #[test]
+    fn test_tracking_rate_switches_lunar_and_sidereal() {
+        let (port, log) = spawn_mock_ioptron_server(IoptronDialect::V310, b"0035", b'2', b'1');
+        let mut m = IoptronMount::connect("127.0.0.1", port, None, MountCancel::never()).unwrap();
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap();
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap(); // No-op when unchanged
+        m.set_tracking_rate(TrackingRate::Lunar).unwrap();
+        assert_eq!(m.start_tracking().unwrap(), StartTrackingOutcome::Started);
+        m.set_tracking_rate(TrackingRate::Sidereal).unwrap();
+        let cmds: Vec<String> = log.lock().unwrap().clone();
+        assert_eq!(cmds.iter().filter(|c| *c == ":RT1#").count(), 2);
+        assert_eq!(cmds.iter().filter(|c| *c == ":RT0#").count(), 2);
     }
 }

@@ -19,7 +19,9 @@ use tokio::task::spawn_blocking;
 use tokio::time::interval;
 
 use crate::alpaca_server::AlpacaServer;
-use crate::mount::{MountHandle, MountNotice, MountTelemetry, MountUiState, transport_sky_coord};
+use crate::mount::{
+    MountHandle, MountNotice, MountTelemetry, MountUiState, TrackingRate, transport_sky_coord,
+};
 use crate::telescope_server::{
     Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
@@ -275,6 +277,8 @@ pub struct EngineStateData {
     pub requested_target_dec: Option<f64>,
     /// Commanded target epoch (e.g. J2000 or current year).
     pub requested_target_epoch: Option<f64>,
+    /// `true` when the commanded target should track at lunar rate without auto-centering.
+    pub requested_target_lunar: bool,
     /// Flag requesting active target coordinates be cleared.
     pub requested_target_clear: bool,
     /// Pending target pixel alignment command.
@@ -354,6 +358,7 @@ impl Default for EngineStateData {
             requested_target_ra: None,
             requested_target_dec: None,
             requested_target_epoch: None,
+            requested_target_lunar: false,
             requested_target_clear: false,
             pending_target_pixel_cmd: None,
             is_imu_estimate: false,
@@ -1668,6 +1673,11 @@ impl Engine {
 
                 if let (Some(ra), Some(dec)) = (st.requested_target_ra, st.requested_target_dec) {
                     let epoch = st.requested_target_epoch.unwrap_or(J2000_EPOCH);
+                    let rate = if st.requested_target_lunar {
+                        TrackingRate::Lunar
+                    } else {
+                        TrackingRate::Sidereal
+                    };
                     let (ra_j2000, dec_j2000) =
                         if (epoch - J2000_EPOCH).abs() > EPOCH_PRECESSION_EPS {
                             precess_coordinates(ra, dec, epoch, J2000_EPOCH, &self.timescale)
@@ -1678,17 +1688,21 @@ impl Engine {
                     st.requested_target_ra = None;
                     st.requested_target_dec = None;
                     st.requested_target_epoch = None;
+                    st.requested_target_lunar = false;
                     st.mount_clear_dispatched = false;
                     active_sync = None;
                     self.clear_pending_sync_op();
 
                     if self.mount_handle.is_enabled() {
-                        self.mount_handle.goto(ra_j2000, dec_j2000);
+                        self.mount_handle.goto_with_rate(ra_j2000, dec_j2000, rate);
                         self.shared_position
                             .is_slewing
                             .store(true, Ordering::Release);
                     }
-                    info!("Engine received UI target request: RA={}, Dec={}", ra, dec);
+                    info!(
+                        "Engine received UI target request: RA={}, Dec={}, rate={:?}",
+                        ra, dec, rate
+                    );
                 }
                 if let Some(cmd) = st.pending_target_pixel_cmd.take() {
                     active_sync = None;

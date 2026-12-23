@@ -18,7 +18,7 @@ use super::controller::{
     ControllerTimings, DriverFactory, MountController, default_driver_factory,
 };
 use super::net::{CancelSignal, MountCancel, TcpConnector, UdpConnector};
-use super::{MountConfig, MountNotice, MountTelemetry, MountUiState};
+use super::{MountConfig, MountNotice, MountTelemetry, MountUiState, TrackingRate};
 
 const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
 const DEFAULT_EXPECTED_SOLVE_WINDOW_MS: u64 = 2_000;
@@ -54,6 +54,7 @@ pub(super) enum MountCmd {
     GoTo {
         ra_j2000: f64,
         dec_j2000: f64,
+        rate: TrackingRate,
         seq: u64,
     },
     ClearTarget {
@@ -478,11 +479,17 @@ impl MountHandle {
         let _ = self.send_if_active(cmd);
     }
 
-    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees.
+    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees at sidereal rate.
     pub fn goto(&self, ra_j2000: f64, dec_j2000: f64) {
+        self.goto_with_rate(ra_j2000, dec_j2000, TrackingRate::Sidereal);
+    }
+
+    /// Initiates a motorized GoTo to J2000 `(ra_j2000, dec_j2000)` in degrees with `rate`.
+    pub fn goto_with_rate(&self, ra_j2000: f64, dec_j2000: f64, rate: TrackingRate) {
         self.enqueue_cmd(true, Some(true), |seq| MountCmd::GoTo {
             ra_j2000,
             dec_j2000,
+            rate,
             seq,
         });
     }
