@@ -17,7 +17,7 @@ use crate::telescope_server::AtomicOptionF64;
 use super::controller::{
     ControllerTimings, DriverFactory, MountController, default_driver_factory,
 };
-use super::net::{CancelSignal, MountCancel, TcpConnector, UdpConnector};
+use super::net::{CancelSignal, MountCancel, SerialConnector, TcpConnector, UdpConnector};
 use super::{MountConfig, MountNotice, MountTelemetry, MountUiState, TrackingRate};
 
 const FRAME_FENCE_MARGIN: Duration = Duration::from_millis(250);
@@ -222,6 +222,7 @@ pub(super) struct MountShared {
     expected_solve_window_ms: AtomicU64,
     connector: Mutex<Option<TcpConnector>>,
     udp_connector: Mutex<Option<UdpConnector>>,
+    serial_connector: Mutex<Option<SerialConnector>>,
 }
 
 /// Thread-safe handle for configuring and controlling an optional motorized telescope mount.
@@ -277,6 +278,7 @@ impl MountHandle {
             expected_solve_window_ms: AtomicU64::new(DEFAULT_EXPECTED_SOLVE_WINDOW_MS),
             connector: Mutex::new(connector),
             udp_connector: Mutex::new(None),
+            serial_connector: Mutex::new(None),
         });
         Arc::new(Self {
             shared,
@@ -345,6 +347,12 @@ impl MountHandle {
     /// Installs or clears an optional platform UDP socket connector (e.g. Android/iOS Wi-Fi socket).
     pub fn set_udp_connector(&self, connector: Option<UdpConnector>) {
         *self.shared.udp_connector.lock().unwrap() = connector;
+        self.request_reconnect_if_enabled();
+    }
+
+    /// Installs or clears an optional platform serial transport connector (e.g. Android USB serial).
+    pub fn set_serial_connector(&self, connector: Option<SerialConnector>) {
+        *self.shared.serial_connector.lock().unwrap() = connector;
         self.request_reconnect_if_enabled();
     }
 
@@ -829,10 +837,17 @@ impl MountShared {
         self.lifecycle_cv.notify_all();
     }
 
-    pub(super) fn connectors(&self) -> (Option<TcpConnector>, Option<UdpConnector>) {
+    pub(super) fn connectors(
+        &self,
+    ) -> (
+        Option<TcpConnector>,
+        Option<UdpConnector>,
+        Option<SerialConnector>,
+    ) {
         (
             self.connector.lock().unwrap().clone(),
             self.udp_connector.lock().unwrap().clone(),
+            self.serial_connector.lock().unwrap().clone(),
         )
     }
 

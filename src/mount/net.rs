@@ -31,7 +31,7 @@ pub(super) const MOUNT_IO_MAX_ATTEMPTS: usize =
 /// Minimum non-zero socket timeout passed to `SO_RCVTIMEO` (POSIX treats `0` as infinite block).
 pub(super) const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 const TCP_DRAIN_MAX_CHUNKS: usize = 16;
-pub(super) const TCP_DRAIN_BUF_SIZE: usize = 256;
+const TCP_DRAIN_BUF_SIZE: usize = 256;
 const HASH_TERM: u8 = b'#';
 const INITIAL_HASH_BUF_CAP: usize = 32;
 const MAX_HASH_REPLY_LEN: usize = 128;
@@ -92,12 +92,119 @@ impl MountCancel {
     }
 }
 
+/// Blocking byte-stream (or datagram) transport shared across TCP, UDP, and USB-serial mounts.
+pub trait ByteTransport: Send {
+    fn write_all(&mut self, buf: &[u8]) -> IoResult<()>;
+    /// Reads up to `buf.len()` bytes before `timeout`.
+    /// Returns `Ok(0)` on EOF/detach and `Err(TimedOut | WouldBlock)` when no data arrives in time.
+    fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> IoResult<usize>;
+    fn drain_rx(&mut self) -> IoResult<()>;
+    fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> IoResult<()> {
+        Ok(())
+    }
+}
+
 /// Optional platform TCP socket factory (e.g. Android `ConnectivityManager` or iOS `en0` Wi-Fi socket).
 pub type TcpConnector = Arc<dyn Fn(&str, u16, &MountCancel) -> IoResult<TcpStream> + Send + Sync>;
 
 /// Optional platform UDP socket factory (e.g. Android `TRANSPORT_WIFI` or iOS `en0` bound socket).
 /// Returned `UdpSocket`s must already be `connect`ed to `(host, port)`.
 pub type UdpConnector = Arc<dyn Fn(&str, u16) -> IoResult<UdpSocket> + Send + Sync>;
+
+/// Optional platform serial transport opener (e.g. Android `UsbManager` via JNI or desktop serial).
+pub type SerialConnector =
+    Arc<dyn Fn(&str, u32, &MountCancel) -> IoResult<Box<dyn ByteTransport>> + Send + Sync>;
+
+pub(super) struct TcpTransport {
+    stream: TcpStream,
+    last_read_timeout: Option<Duration>,
+}
+
+impl TcpTransport {
+    pub(super) fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            last_read_timeout: None,
+        }
+    }
+}
+
+impl Drop for TcpTransport {
+    fn drop(&mut self) {
+        close_tcp_cleanly(&mut self.stream);
+    }
+}
+
+impl ByteTransport for TcpTransport {
+    fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+        self.stream.write_all(buf)?;
+        self.stream.flush()
+    }
+
+    fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> IoResult<usize> {
+        let clamped = timeout.max(MIN_SOCKET_TIMEOUT);
+        if self.last_read_timeout != Some(clamped) {
+            self.stream.set_read_timeout(Some(clamped))?;
+            self.last_read_timeout = Some(clamped);
+        }
+        self.stream.read(buf)
+    }
+
+    fn drain_rx(&mut self) -> IoResult<()> {
+        drain_tcp_stream(&mut self.stream, true)
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> IoResult<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+}
+
+pub(super) struct UdpTransport {
+    socket: UdpSocket,
+    last_read_timeout: Option<Duration>,
+}
+
+impl UdpTransport {
+    pub(super) fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            last_read_timeout: None,
+        }
+    }
+}
+
+impl ByteTransport for UdpTransport {
+    fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+        self.socket.send(buf)?;
+        Ok(())
+    }
+
+    fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> IoResult<usize> {
+        let clamped = timeout.max(MIN_SOCKET_TIMEOUT);
+        if self.last_read_timeout != Some(clamped) {
+            self.socket.set_read_timeout(Some(clamped))?;
+            self.last_read_timeout = Some(clamped);
+        }
+        match self.socket.recv(buf) {
+            // Map 0-byte empty UDP datagrams to WouldBlock so Ok(0) uniformly signals EOF.
+            Ok(0) => Err(Error::new(ErrorKind::WouldBlock, "Empty UDP datagram")),
+            other => other,
+        }
+    }
+
+    fn drain_rx(&mut self) -> IoResult<()> {
+        if self.socket.set_nonblocking(true).is_ok() {
+            let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
+            while self.socket.recv(&mut discard).is_ok() {}
+            let _ = self.socket.set_nonblocking(false);
+        }
+        Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> IoResult<()> {
+        self.socket.set_write_timeout(timeout)
+    }
+}
 
 pub(super) fn invalid_data(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
@@ -108,32 +215,35 @@ pub fn cancelled_err() -> Error {
     Error::new(ErrorKind::Interrupted, "Mount operation cancelled")
 }
 
-/// Non-blockingly drains unread RX bytes from a live TCP stream and restores blocking mode.
-pub(super) fn drain_tcp_nonblocking(stream: &mut TcpStream) -> IoResult<()> {
+fn drain_tcp_stream(stream: &mut TcpStream, eof_is_err: bool) -> IoResult<()> {
     stream.set_nonblocking(true)?;
-    let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
-    for _ in 0..TCP_DRAIN_MAX_CHUNKS {
-        match stream.read(&mut discard) {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => break,
+    let res = (|| -> IoResult<()> {
+        let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
+        for _ in 0..TCP_DRAIN_MAX_CHUNKS {
+            match stream.read(&mut discard) {
+                Ok(0) if eof_is_err => {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "Mount peer closed connection",
+                    ));
+                }
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
         }
-    }
-    stream.set_nonblocking(false)
-}
-
-pub(super) fn send_raw(stream: &mut TcpStream, bytes: &[u8]) -> IoResult<()> {
-    stream.write_all(bytes)?;
-    stream.flush()
+        Ok(())
+    })();
+    let restore = stream.set_nonblocking(false);
+    res.and(restore)
 }
 
 fn poll_read_cancellable(
-    stream: &mut TcpStream,
+    io: &mut dyn ByteTransport,
     dst: &mut [u8],
     deadline: Instant,
-    shrunk_timeout: &mut bool,
     cancel: &MountCancel,
     timeout_msg: &'static str,
 ) -> IoResult<usize> {
@@ -145,11 +255,8 @@ fn poll_read_cancellable(
         if rem.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut, timeout_msg));
         }
-        if rem < MOUNT_IO_ATTEMPT_TIMEOUT {
-            stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
-            *shrunk_timeout = true;
-        }
-        match stream.read(dst) {
+        let slice = rem.min(MOUNT_IO_ATTEMPT_TIMEOUT).max(MIN_SOCKET_TIMEOUT);
+        match io.read_timeout(dst, slice) {
             Ok(0) => {
                 return Err(Error::new(
                     ErrorKind::UnexpectedEof,
@@ -168,39 +275,28 @@ fn poll_read_cancellable(
 }
 
 pub(super) fn read_exact_cancellable(
-    stream: &mut TcpStream,
+    io: &mut dyn ByteTransport,
     buf: &mut [u8],
     total_timeout: Duration,
     cancel: &MountCancel,
 ) -> IoResult<()> {
     let deadline = Instant::now() + total_timeout;
     let mut read_so_far = 0usize;
-    let mut shrunk_timeout = false;
-    let mut res = Ok(());
     while read_so_far < buf.len() {
-        match poll_read_cancellable(
-            stream,
+        let n = poll_read_cancellable(
+            io,
             &mut buf[read_so_far..],
             deadline,
-            &mut shrunk_timeout,
             cancel,
             "Mount fixed-length reply timed out",
-        ) {
-            Ok(n) => read_so_far += n,
-            Err(e) => {
-                res = Err(e);
-                break;
-            }
-        }
+        )?;
+        read_so_far += n;
     }
-    if shrunk_timeout {
-        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
-    }
-    res
+    Ok(())
 }
 
 pub(super) fn read_until_hash_cancellable(
-    stream: &mut TcpStream,
+    io: &mut dyn ByteTransport,
     total_timeout: Duration,
     skip_leading_hash: bool,
     cancel: &MountCancel,
@@ -208,41 +304,27 @@ pub(super) fn read_until_hash_cancellable(
     let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(INITIAL_HASH_BUF_CAP);
     let mut byte = [0u8; 1];
-    let mut shrunk_timeout = false;
     let mut skipped_leading = false;
-    let res = loop {
-        if let Err(e) = poll_read_cancellable(
-            stream,
-            &mut byte,
-            deadline,
-            &mut shrunk_timeout,
-            cancel,
-            "Mount '#' reply timed out",
-        ) {
-            break Err(e);
-        }
+    loop {
+        poll_read_cancellable(io, &mut byte, deadline, cancel, "Mount '#' reply timed out")?;
         if byte[0] == HASH_TERM {
             if skip_leading_hash && buf.is_empty() && !skipped_leading {
                 skipped_leading = true;
                 continue;
             }
-            break Ok(buf);
+            return Ok(buf);
         }
         if buf.len() >= MAX_HASH_REPLY_LEN {
-            break Err(invalid_data("Mount '#' reply exceeded maximum length"));
+            return Err(invalid_data("Mount '#' reply exceeded maximum length"));
         }
         buf.push(byte[0]);
-    };
-    if shrunk_timeout {
-        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
     }
-    res
 }
 
 /// Non-blockingly drains unread RX bytes and shuts down a TCP stream so BSD/Darwin/Linux
 /// emits a clean TCP `FIN` rather than a `RST` when the socket is dropped.
 pub(super) fn close_tcp_cleanly(stream: &mut TcpStream) {
-    let _ = drain_tcp_nonblocking(stream);
+    let _ = drain_tcp_stream(stream, false);
     let _ = stream.shutdown(Shutdown::Both);
 }
 

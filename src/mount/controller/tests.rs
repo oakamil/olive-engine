@@ -391,7 +391,7 @@ fn start_mock_controller(
 ) -> TestMount {
     let ts = Arc::new(Timescale::default());
     let mock_factory = mock;
-    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
+    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _serial, _ts, cancel| {
         Ok(Box::new(MockMountDriver {
             shared: mock_factory.clone(),
             cancel: cancel.clone(),
@@ -599,7 +599,7 @@ fn test_configure_then_immediate_goto_and_goto_then_immediate_abort() {
     let mock = MockMountState::idle_tracking(true, 10.0, 10.0);
     let ts = Arc::new(Timescale::default());
     let mock_factory = mock.clone();
-    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
+    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _serial, _ts, cancel| {
         Ok(Box::new(MockMountDriver {
             shared: mock_factory.clone(),
             cancel: cancel.clone(),
@@ -849,7 +849,7 @@ fn start_sim_class_b(
         fail_connects_remaining: 0,
     }));
     let sim_factory = sim.clone();
-    let factory: DriverFactory = Box::new(move |cfg, _conn, _udp, ts_ref, _cancel| {
+    let factory: DriverFactory = Box::new(move |cfg, _conn, _udp, _serial, ts_ref, _cancel| {
         {
             let mut s = sim_factory.lock().unwrap();
             if s.fail_connects_remaining > 0 {
@@ -1575,7 +1575,7 @@ fn test_suspend_resume_preserves_class_b_model_and_handles_races() {
 fn test_reconnect_exponential_backoff_and_reset() {
     let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let attempts_f = attempts.clone();
-    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, _cancel| {
+    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _serial, _ts, _cancel| {
         attempts_f.lock().unwrap().push(Instant::now());
         Err(Error::new(
             ErrorKind::ConnectionRefused,
@@ -2164,8 +2164,12 @@ fn test_disconnect_and_endpoint_switch_cancel_poll_and_abort_slew() {
     let in_slow_factory = in_slow_connect.clone();
     let connect_b_factory = connect_b_calls.clone();
 
-    let factory: DriverFactory = Box::new(move |cfg, _conn, _udp, _ts, cancel| {
-        if cfg.port == 9999 {
+    let factory: DriverFactory = Box::new(move |cfg, _conn, _udp, _serial, _ts, cancel| {
+        let port = match cfg.endpoint {
+            super::super::MountEndpoint::Network { port, .. } => port,
+            _ => 0,
+        };
+        if port == 9999 {
             in_slow_factory.store(true, Ordering::Release);
             let deadline = Instant::now() + MOUNT_CONNECT_TIMEOUT;
             while Instant::now() < deadline {
@@ -2178,7 +2182,7 @@ fn test_disconnect_and_endpoint_switch_cancel_poll_and_abort_slew() {
             in_slow_factory.store(false, Ordering::Release);
             return Err(Error::new(ErrorKind::TimedOut, "slow connect timed out"));
         }
-        if cfg.port == 8900 {
+        if port == 8900 {
             connect_b_factory.fetch_add(1, Ordering::AcqRel);
         }
         Ok(Box::new(MockMountDriver {
@@ -2444,7 +2448,7 @@ fn test_dormant_handle_spawns_no_worker_and_drop_tears_down_active_worker() {
     // automatically cancel/abort active motion and exit the worker thread.
     let mock = MockMountState::idle_tracking(true, 45.0, 20.0);
     let mock_factory = mock.clone();
-    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _ts, cancel| {
+    let factory: DriverFactory = Box::new(move |_cfg, _conn, _udp, _serial, _ts, cancel| {
         Ok(Box::new(MockMountDriver {
             shared: mock_factory.clone(),
             cancel: cancel.clone(),
@@ -2525,4 +2529,67 @@ fn test_lunar_goto_tracks_without_auto_centering_and_persists_across_manual_and_
             TrackingRate::Sidereal
         ]
     );
+}
+
+#[test]
+fn test_serial_baud_auto_probe_falls_back_to_second_baud() {
+    use std::collections::VecDeque;
+
+    struct BaudMock {
+        baud: u32,
+        rx: VecDeque<u8>,
+    }
+
+    impl super::super::ByteTransport for BaudMock {
+        fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+            if self.baud != 9_600 {
+                // Wrong baud: garbled bytes -> InvalidData on `:MountInfo#`.
+                self.rx.extend(b"????");
+            } else if buf == b":MountInfo#" {
+                self.rx.extend(b"5035");
+            } else if buf == b":GLS#" {
+                self.rx.extend(b"+000000+00000021000#");
+            }
+            Ok(())
+        }
+
+        fn read_timeout(&mut self, buf: &mut [u8], _timeout: Duration) -> IoResult<usize> {
+            let n = buf.len().min(self.rx.len());
+            if n == 0 {
+                return Err(Error::new(ErrorKind::TimedOut, "baud mock timeout"));
+            }
+            for slot in &mut buf[..n] {
+                *slot = self.rx.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+
+        fn drain_rx(&mut self) -> IoResult<()> {
+            self.rx.clear();
+            Ok(())
+        }
+    }
+
+    let tried = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let tried_c = tried.clone();
+    let serial_conn: super::super::SerialConnector = Arc::new(move |_dev, baud, _cancel| {
+        tried_c.lock().unwrap().push(baud);
+        Ok(Box::new(BaudMock {
+            baud,
+            rx: VecDeque::new(),
+        }))
+    });
+    let cfg = MountConfig::serial(super::super::MountProtocol::Ioptron, "0403:6001", 0);
+    let ts = Arc::new(Timescale::default());
+    let driver = super::default_driver_factory(
+        &cfg,
+        None,
+        None,
+        Some(&serial_conn),
+        &ts,
+        &MountCancel::never(),
+    )
+    .unwrap();
+    assert_eq!(*tried.lock().unwrap(), vec![115_200, 9_600]);
+    assert_eq!(driver.model_name(), "AZ Mount Pro");
 }

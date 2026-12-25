@@ -8,6 +8,7 @@
 //! generic LX200 core with automatic `:GVP#` dialect detection.
 
 use std::io::{Error, ErrorKind, Result as IoResult};
+#[cfg(test)]
 use std::net::TcpStream;
 use std::str::from_utf8;
 use std::thread::sleep;
@@ -16,18 +17,16 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Timelike};
 use log::{debug, info, trace, warn};
 
-use super::net::{
-    drain_tcp_nonblocking, read_exact_cancellable, read_until_hash_cancellable, send_raw,
-};
+use super::net::{read_exact_cancellable, read_until_hash_cancellable};
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT,
-    MountCancel, MountDriver, MountNotice, MountRawStatus, StartTrackingOutcome, SyncRejection,
-    TcpConnector, TrackingRate, angular_separation_deg, cancelled_err, close_tcp_cleanly,
+    ByteTransport, MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT,
+    MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountNotice, MountRawStatus, StartTrackingOutcome,
+    SyncRejection, TcpConnector, TcpTransport, TrackingRate, angular_separation_deg, cancelled_err,
     connect_tcp_stream, invalid_data,
 };
 
 const GVP_TIMEOUT: Duration = Duration::from_millis(1_500);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const CM_TIMEOUT: Duration = Duration::from_millis(1_000);
 const MS_REASON_TIMEOUT: Duration = Duration::from_millis(500);
 const ACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
@@ -60,9 +59,9 @@ enum BoolReply {
     ErrorCode(String),
 }
 
-/// Blocking TCP client for unified LX200-compatible mounts.
+/// Blocking client for unified LX200-compatible Wi-Fi TCP and USB-serial mounts.
 pub(super) struct Lx200Mount {
-    stream: TcpStream,
+    io: Box<dyn ByteTransport>,
     cancel: MountCancel,
     dialect: Lx200Dialect,
     model_name: String,
@@ -78,12 +77,6 @@ pub(super) struct Lx200Mount {
     last_manual_speed: Option<u8>,
 }
 
-impl Drop for Lx200Mount {
-    fn drop(&mut self) {
-        close_tcp_cleanly(&mut self.stream);
-    }
-}
-
 impl Lx200Mount {
     /// Connects to an LX200 Wi-Fi mount over TCP and performs dialect auto-detection.
     pub(super) fn connect(
@@ -93,26 +86,28 @@ impl Lx200Mount {
         cancel: MountCancel,
     ) -> IoResult<Self> {
         let stream = connect_tcp_stream(host, port, connector, &cancel)?;
-        Self::from_stream(stream, cancel)
+        Self::from_transport(
+            Box::new(TcpTransport::new(stream)),
+            MOUNT_IO_TIMEOUT,
+            cancel,
+        )
     }
 
-    fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
-        let product = match probe_gvp(&mut stream, &cancel) {
-            Ok(p) => p,
-            Err(e) => {
-                close_tcp_cleanly(&mut stream);
-                return Err(e);
-            }
-        };
+    pub(super) fn from_transport(
+        mut io: Box<dyn ByteTransport>,
+        pre_gr_timeout: Duration,
+        cancel: MountCancel,
+    ) -> IoResult<Self> {
+        let product = probe_gvp(&mut *io, &cancel)?;
         if let Some(ref p) = product
             && p.eq_ignore_ascii_case("lx200server")
         {
-            close_tcp_cleanly(&mut stream);
             return Err(Error::other(
                 "Refusing to connect to Olive's own Lx200Server",
             ));
         }
 
+        let has_gvp = product.is_some();
         let dialect = match product.as_deref() {
             Some(p) if is_zwo_product(p) => Lx200Dialect::Zwo,
             Some(p) if is_onstep_product(p) => Lx200Dialect::OnStep,
@@ -124,7 +119,7 @@ impl Lx200Mount {
             .unwrap_or_else(|| "LX200".to_string());
 
         let mut mount = Self {
-            stream,
+            io,
             cancel,
             dialect,
             model_name,
@@ -138,6 +133,16 @@ impl Lx200Mount {
             tracking_rate: None,
             manual_axes: [0, 0],
             last_manual_speed: None,
+        };
+
+        // When `:GVP#` timed out, fail fast via `:GR#` before optional Meade probes so a silent
+        // wrong-baud serial attempt drops out in ~2.1s rather than 6.3s.
+        let pre_gr = if has_gvp {
+            None
+        } else {
+            let gr = mount.query_hash_timeout(b":GR#", pre_gr_timeout, true)?;
+            parse_ra_deg(&gr)?;
+            Some(gr)
         };
 
         match mount.dialect {
@@ -156,7 +161,7 @@ impl Lx200Mount {
                 mount.is_alt_az = flags.contains(&b'A') || flags.contains(&b'L');
             }
             Lx200Dialect::Meade => {
-                // Probe `:D#` before `:GW#` so `:GW#` is always followed by `:GR#` (`skip_leading_hash = true`).
+                // Probe `:D#` before `:GW#` so `:GW#` is always followed by `:GR#`/`:GD#` (`skip_leading_hash = true`).
                 if mount
                     .query_hash_timeout(b":D#", PROBE_TIMEOUT, false)
                     .is_ok()
@@ -169,7 +174,7 @@ impl Lx200Mount {
                     mount.is_alt_az = matches!(gw[0], b'A' | b'L');
                 } else if let Some(ack) = mount.probe_ack(PROBE_TIMEOUT)? {
                     if ack == b'D' {
-                        return Err(Error::other("Meade mount is in firmware downloader mode"));
+                        return Err(invalid_data("Meade mount is in firmware downloader mode"));
                     }
                     mount.has_ack = true;
                     mount.is_alt_az = matches!(ack, b'A' | b'L');
@@ -178,7 +183,10 @@ impl Lx200Mount {
         }
 
         // Generic precision check and coordinate link validation across all dialects.
-        let gr = mount.query_hash(b":GR#")?;
+        let gr = match pre_gr {
+            Some(gr) => gr,
+            None => mount.query_hash(b":GR#")?,
+        };
         let mut ra = parse_ra_deg(&gr)?;
         if is_low_precision_ra(&gr) {
             mount.send_no_reply(":U#")?;
@@ -210,9 +218,9 @@ impl Lx200Mount {
         if self.cancel.is_cancelled() {
             return Err(cancelled_err());
         }
-        drain_tcp_nonblocking(&mut self.stream)?;
+        self.io.drain_rx()?;
         trace!("LX200 TX: {:?}", String::from_utf8_lossy(bytes));
-        send_raw(&mut self.stream, bytes)
+        self.io.write_all(bytes)
     }
 
     fn send_no_reply(&mut self, cmd: &str) -> IoResult<()> {
@@ -231,22 +239,18 @@ impl Lx200Mount {
         skip_leading_hash: bool,
     ) -> IoResult<Vec<u8>> {
         self.send_cmd_bytes(cmd)?;
-        let res = read_until_hash_cancellable(
-            &mut self.stream,
-            timeout,
-            skip_leading_hash,
-            &self.cancel,
-        )?;
+        let res =
+            read_until_hash_cancellable(&mut *self.io, timeout, skip_leading_hash, &self.cancel)?;
         trace!("LX200 RX: {:?}#", String::from_utf8_lossy(&res));
         Ok(res)
     }
 
     fn read_status_byte(&mut self, timeout: Duration) -> IoResult<u8> {
         let mut b = [0u8; 1];
-        read_exact_cancellable(&mut self.stream, &mut b, timeout, &self.cancel)?;
+        read_exact_cancellable(&mut *self.io, &mut b, timeout, &self.cancel)?;
         // Skip at most one stray delayed '#' from a prior command over a slow serial bridge.
         if b[0] == b'#' {
-            read_exact_cancellable(&mut self.stream, &mut b, timeout, &self.cancel)?;
+            read_exact_cancellable(&mut *self.io, &mut b, timeout, &self.cancel)?;
         }
         Ok(b[0])
     }
@@ -260,7 +264,7 @@ impl Lx200Mount {
             b'0' => Ok(BoolReply::Rejected),
             b'e' => {
                 let code_bytes = read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     MOUNT_IO_TIMEOUT,
                     false,
                     &self.cancel,
@@ -318,7 +322,7 @@ impl Lx200Mount {
         self.send_cmd_bytes(b":GW#")?;
         let mut buf = [0u8; 3];
         if ok_or_timeout(read_exact_cancellable(
-            &mut self.stream,
+            &mut *self.io,
             &mut buf,
             timeout,
             &self.cancel,
@@ -330,7 +334,7 @@ impl Lx200Mount {
         }
         let mut trail = [0u8; 1];
         let framed = ok_or_timeout(read_exact_cancellable(
-            &mut self.stream,
+            &mut *self.io,
             &mut trail,
             GW_HASH_PEEK_TIMEOUT,
             &self.cancel,
@@ -345,7 +349,7 @@ impl Lx200Mount {
         let mut raw = [0u8; 4];
         let len = 3 + usize::from(self.gw_framed);
         read_exact_cancellable(
-            &mut self.stream,
+            &mut *self.io,
             &mut raw[..len],
             MOUNT_IO_TIMEOUT,
             &self.cancel,
@@ -363,7 +367,7 @@ impl Lx200Mount {
     fn read_ack(&mut self, timeout: Duration) -> IoResult<u8> {
         self.send_cmd_bytes(&[0x06])?;
         let mut b = [0u8; 1];
-        read_exact_cancellable(&mut self.stream, &mut b, timeout, &self.cancel)?;
+        read_exact_cancellable(&mut *self.io, &mut b, timeout, &self.cancel)?;
         Ok(b[0])
     }
 
@@ -582,7 +586,7 @@ impl MountDriver for Lx200Mount {
             b'0' => Ok(true),
             b'e' => {
                 let code = read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     MOUNT_IO_TIMEOUT,
                     false,
                     &self.cancel,
@@ -596,7 +600,7 @@ impl MountDriver for Lx200Mount {
             other => {
                 if self.dialect == Lx200Dialect::Meade {
                     let _ = ok_or_timeout(read_until_hash_cancellable(
-                        &mut self.stream,
+                        &mut *self.io,
                         MS_REASON_TIMEOUT,
                         false,
                         &self.cancel,
@@ -614,7 +618,7 @@ impl MountDriver for Lx200Mount {
         }
         self.send_cmd_bytes(b":CM#")?;
         let mut reply = ok_or_timeout(read_until_hash_cancellable(
-            &mut self.stream,
+            &mut *self.io,
             CM_TIMEOUT,
             true,
             &self.cancel,
@@ -622,9 +626,9 @@ impl MountDriver for Lx200Mount {
         if reply.is_none() && self.dialect == Lx200Dialect::Meade && (self.has_gw || self.has_ack) {
             // Older AutoStar #497 buffers `:CM#`'s reply until another byte arrives;
             // `0x06` flushes `<msg>#` followed by its own 1-byte alignment ACK.
-            send_raw(&mut self.stream, &[0x06])?;
+            self.io.write_all(&[0x06])?;
             reply = ok_or_timeout(read_until_hash_cancellable(
-                &mut self.stream,
+                &mut *self.io,
                 MS_REASON_TIMEOUT,
                 true,
                 &self.cancel,
@@ -632,7 +636,7 @@ impl MountDriver for Lx200Mount {
             if reply.is_some() {
                 let mut ack = [0u8; 1];
                 let _ = ok_or_timeout(read_exact_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     &mut ack,
                     ACK_FLUSH_TIMEOUT,
                     &self.cancel,
@@ -730,11 +734,9 @@ impl MountDriver for Lx200Mount {
     }
 
     fn abort(&mut self) -> IoResult<()> {
-        let _ = self
-            .stream
-            .set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
-        let res = send_raw(&mut self.stream, ABORT_ALL_CMD);
-        let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
+        let _ = self.io.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        let res = self.io.write_all(ABORT_ALL_CMD);
+        let _ = self.io.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
         self.manual_axes = [0, 0];
         if res.is_ok() {
             sleep(NO_REPLY_SETTLE);
@@ -865,7 +867,7 @@ impl MountDriver for Lx200Mount {
             };
             if let Some(t1) = first_timeout
                 && ok_or_timeout(read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     t1,
                     false,
                     &self.cancel,
@@ -873,7 +875,7 @@ impl MountDriver for Lx200Mount {
                 .is_some()
             {
                 let _ = ok_or_timeout(read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     SC_SECOND_TIMEOUT,
                     false,
                     &self.cancel,
@@ -907,22 +909,15 @@ fn sleep_cancellable_on(cancel: &MountCancel, dur: Duration) -> IoResult<()> {
     Ok(())
 }
 
-fn probe_gvp(stream: &mut TcpStream, cancel: &MountCancel) -> IoResult<Option<String>> {
+fn probe_gvp(io: &mut dyn ByteTransport, cancel: &MountCancel) -> IoResult<Option<String>> {
     for attempt in 0..2 {
         if cancel.is_cancelled() {
             return Err(cancelled_err());
         }
-        drain_tcp_nonblocking(stream)?;
-        send_raw(stream, b":GVP#")?;
+        io.drain_rx()?;
+        io.write_all(b":GVP#")?;
         let mut first = [0u8; 1];
-        if ok_or_timeout(read_exact_cancellable(
-            stream,
-            &mut first,
-            GVP_TIMEOUT,
-            cancel,
-        ))?
-        .is_none()
-        {
+        if ok_or_timeout(read_exact_cancellable(io, &mut first, GVP_TIMEOUT, cancel))?.is_none() {
             return Ok(None);
         }
         // OnStepX may return a bare `'0'` or garbage on the first command after connect; retry once.
@@ -933,12 +928,8 @@ fn probe_gvp(stream: &mut TcpStream, cancel: &MountCancel) -> IoResult<Option<St
             }
             return Ok(None);
         }
-        let Some(rest) = ok_or_timeout(read_until_hash_cancellable(
-            stream,
-            GVP_TIMEOUT,
-            false,
-            cancel,
-        ))?
+        let Some(rest) =
+            ok_or_timeout(read_until_hash_cancellable(io, GVP_TIMEOUT, false, cancel))?
         else {
             return Ok(None);
         };

@@ -7,6 +7,7 @@
 //! mounts with automatic V2.5 vs V3.10 dialect detection via `:GLS#` length.
 
 use std::io::{Error, ErrorKind, Result as IoResult};
+#[cfg(test)]
 use std::net::TcpStream;
 use std::str::from_utf8;
 use std::time::{Duration, Instant};
@@ -14,12 +15,12 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Timelike};
 use log::{debug, info, trace};
 
-use super::net::{read_exact_cancellable, read_until_hash_cancellable, send_raw};
+use super::net::{read_exact_cancellable, read_until_hash_cancellable};
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountRawStatus, StartTrackingOutcome,
-    SyncRejection, TcpConnector, TrackingRate, angular_separation_deg, cancelled_err,
-    close_tcp_cleanly, connect_tcp_stream, invalid_data,
+    ByteTransport, MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT,
+    MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_TIMEOUT, MountCancel, MountDriver, MountRawStatus,
+    StartTrackingOutcome, SyncRejection, TcpConnector, TcpTransport, TrackingRate,
+    angular_separation_deg, cancelled_err, connect_tcp_stream, invalid_data,
 };
 
 const J2000_NOON_UNIX_MS: i64 = 946_728_000_000;
@@ -75,9 +76,9 @@ enum ZeroSupport {
     ManualSet,
 }
 
-/// Blocking TCP client for iOptron V2.5 / V3.10 mounts.
+/// Blocking client for iOptron V2.5 / V3.10 Wi-Fi TCP and USB-serial mounts.
 pub(super) struct IoptronMount {
-    stream: TcpStream,
+    io: Box<dyn ByteTransport>,
     cancel: MountCancel,
     dialect: IoptronDialect,
     model_name: String,
@@ -86,12 +87,6 @@ pub(super) struct IoptronMount {
     tracking_rate: Option<TrackingRate>,
     manual_axes: [i8; 2],
     last_manual_speed: Option<u8>,
-}
-
-impl Drop for IoptronMount {
-    fn drop(&mut self) {
-        close_tcp_cleanly(&mut self.stream);
-    }
 }
 
 impl IoptronMount {
@@ -103,42 +98,40 @@ impl IoptronMount {
         cancel: MountCancel,
     ) -> IoResult<Self> {
         let stream = connect_tcp_stream(host, port, connector, &cancel)?;
-        Self::from_stream(stream, cancel)
+        Self::from_transport(
+            Box::new(TcpTransport::new(stream)),
+            MOUNT_IO_TIMEOUT,
+            cancel,
+        )
     }
 
-    fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
-        let init_res = (|| -> IoResult<(IoptronDialect, String)> {
-            // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
-            if cancel.is_cancelled() {
-                return Err(cancelled_err());
-            }
-            send_raw(&mut stream, b":MountInfo#")?;
-            let mut info_buf = [0u8; MOUNT_INFO_LEN];
-            read_exact_cancellable(&mut stream, &mut info_buf, MOUNT_IO_TIMEOUT, &cancel)?;
-            if !info_buf.iter().all(u8::is_ascii_digit) {
-                return Err(invalid_data("Non-numeric :MountInfo# reply"));
-            }
-            let code = from_utf8(&info_buf)
-                .map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?
-                .to_string();
+    pub(super) fn from_transport(
+        mut io: Box<dyn ByteTransport>,
+        probe_timeout: Duration,
+        cancel: MountCancel,
+    ) -> IoResult<Self> {
+        // `:MountInfo#` returns exactly 4 ASCII digits with no `#` terminator.
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        io.drain_rx()?;
+        io.write_all(b":MountInfo#")?;
+        let mut info_buf = [0u8; MOUNT_INFO_LEN];
+        read_exact_cancellable(&mut *io, &mut info_buf, probe_timeout, &cancel)?;
+        if !info_buf.iter().all(u8::is_ascii_digit) {
+            return Err(invalid_data("Non-numeric :MountInfo# reply"));
+        }
+        let code = from_utf8(&info_buf)
+            .map_err(|_| invalid_data("Non-UTF8 :MountInfo# reply"))?
+            .to_string();
 
-            // `:GLS#` returns 19 bytes + `#` (V2.5) or 23 bytes + `#` (V3.10).
-            if cancel.is_cancelled() {
-                return Err(cancelled_err());
-            }
-            send_raw(&mut stream, b":GLS#")?;
-            let gls = read_until_hash_cancellable(&mut stream, MOUNT_IO_TIMEOUT, false, &cancel)?;
-            let (dialect, _gps, _sys) = parse_gls(&gls)?;
-            Ok((dialect, code))
-        })();
-
-        let (dialect, code) = match init_res {
-            Ok(v) => v,
-            Err(e) => {
-                close_tcp_cleanly(&mut stream);
-                return Err(e);
-            }
-        };
+        // `:GLS#` returns 19 bytes + `#` (V2.5) or 23 bytes + `#` (V3.10).
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        io.write_all(b":GLS#")?;
+        let gls = read_until_hash_cancellable(&mut *io, MOUNT_IO_TIMEOUT, false, &cancel)?;
+        let (dialect, _gps, _sys) = parse_gls(&gls)?;
         let (model_name, is_alt_az, zero_support) = identify_model(dialect, &code);
 
         info!(
@@ -147,7 +140,7 @@ impl IoptronMount {
         );
 
         Ok(Self {
-            stream,
+            io,
             cancel,
             dialect,
             model_name,
@@ -160,7 +153,7 @@ impl IoptronMount {
     }
 
     fn send_action(&mut self, cmd: &str) -> IoResult<bool> {
-        send_action_on(&mut self.stream, cmd, MOUNT_IO_TIMEOUT, &self.cancel)
+        send_action_on(&mut *self.io, cmd, MOUNT_IO_TIMEOUT, &self.cancel)
     }
 
     fn require_action(&mut self, cmd: &str) -> IoResult<()> {
@@ -180,9 +173,9 @@ impl IoptronMount {
         }
         match self.dialect {
             IoptronDialect::V25 => {
-                send_raw(&mut self.stream, b":GEC#")?;
+                self.io.write_all(b":GEC#")?;
                 let payload = read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     MOUNT_IO_TIMEOUT,
                     false,
                     &self.cancel,
@@ -190,9 +183,9 @@ impl IoptronMount {
                 parse_gec_v25(&payload)
             }
             IoptronDialect::V310 => {
-                send_raw(&mut self.stream, b":GEP#")?;
+                self.io.write_all(b":GEP#")?;
                 let payload = read_until_hash_cancellable(
-                    &mut self.stream,
+                    &mut *self.io,
                     MOUNT_IO_TIMEOUT,
                     false,
                     &self.cancel,
@@ -239,10 +232,10 @@ impl IoptronMount {
         // Directional arrow commands (:me/mw/mn/ms#) produce no reply on V2.5/V3.10.
         if target > 0 {
             trace!("iOptron TX: {}", pos_cmd);
-            send_raw(&mut self.stream, pos_cmd.as_bytes())?;
+            self.io.write_all(pos_cmd.as_bytes())?;
         } else if target < 0 {
             trace!("iOptron TX: {}", neg_cmd);
-            send_raw(&mut self.stream, neg_cmd.as_bytes())?;
+            self.io.write_all(neg_cmd.as_bytes())?;
         }
         self.manual_axes[axis_idx] = target;
         Ok(())
@@ -295,9 +288,9 @@ impl MountDriver for IoptronMount {
         if self.cancel.is_cancelled() {
             return Err(cancelled_err());
         }
-        send_raw(&mut self.stream, b":GLS#")?;
+        self.io.write_all(b":GLS#")?;
         let gls =
-            read_until_hash_cancellable(&mut self.stream, MOUNT_IO_TIMEOUT, false, &self.cancel)?;
+            read_until_hash_cancellable(&mut *self.io, MOUNT_IO_TIMEOUT, false, &self.cancel)?;
         let (dialect, gps_locked, sys_status) = parse_gls(&gls)?;
         if dialect != self.dialect {
             return Err(invalid_data(format!(
@@ -387,13 +380,12 @@ impl MountDriver for IoptronMount {
                     .saturating_duration_since(Instant::now())
                     .min(MOUNT_IO_ATTEMPT_TIMEOUT)
                     .max(MIN_SOCKET_TIMEOUT);
-                let _ = self.stream.set_write_timeout(Some(step));
-                let _ = send_action_on(&mut self.stream, cmd, step, &no_cancel)?;
+                let _ = self.io.set_write_timeout(Some(step));
+                let _ = send_action_on(&mut *self.io, cmd, step, &no_cancel)?;
             }
             Ok(())
         })();
-        let _ = self.stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
-        let _ = self.stream.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
+        let _ = self.io.set_write_timeout(Some(MOUNT_IO_TIMEOUT));
         self.manual_axes = [0, 0];
         res
     }
@@ -449,7 +441,7 @@ fn invalid_input(msg: impl Into<String>) -> Error {
 }
 
 fn send_action_on(
-    stream: &mut TcpStream,
+    io: &mut dyn ByteTransport,
     cmd: &str,
     timeout: Duration,
     cancel: &MountCancel,
@@ -458,9 +450,9 @@ fn send_action_on(
         return Err(cancelled_err());
     }
     trace!("iOptron TX: {}", cmd);
-    send_raw(stream, cmd.as_bytes())?;
+    io.write_all(cmd.as_bytes())?;
     let mut reply = [0u8; 1];
-    read_exact_cancellable(stream, &mut reply, timeout, cancel)?;
+    read_exact_cancellable(io, &mut reply, timeout, cancel)?;
     trace!("iOptron RX: {:?}", reply[0] as char);
     match reply[0] {
         ACK_OK => Ok(true),

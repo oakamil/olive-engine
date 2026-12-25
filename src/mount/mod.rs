@@ -16,6 +16,7 @@ mod net;
 mod sky_model;
 mod skywatcher;
 
+use std::fmt;
 use std::io::Result as IoResult;
 
 use chrono::Utc;
@@ -27,16 +28,16 @@ use crate::telescope_server::precess_coordinates;
 
 pub use handle::{MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_SHUTDOWN_GRACE, MountHandle};
 pub use net::{
-    MAX_RESOLVE_ADDRS, MOUNT_CONNECT_TIMEOUT, MountCancel, TcpConnector, UdpConnector,
-    bind_and_connect_udp, cancelled_err, connect_socket_cancellable, connect_tcp_default,
-    connect_udp_default,
+    ByteTransport, MAX_RESOLVE_ADDRS, MOUNT_CONNECT_TIMEOUT, MountCancel, SerialConnector,
+    TcpConnector, UdpConnector, bind_and_connect_udp, cancelled_err, connect_socket_cancellable,
+    connect_tcp_default, connect_udp_default,
 };
 
 #[cfg(test)]
 use net::CancelSignal;
 use net::{
     MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS, MOUNT_IO_TIMEOUT,
-    TCP_DRAIN_BUF_SIZE, bind_udp_to_addr, close_tcp_cleanly, connect_tcp_stream, invalid_data,
+    TcpTransport, UdpTransport, bind_udp_to_addr, connect_tcp_stream, invalid_data,
 };
 use sky_model::{GimbalSkyModel, rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 
@@ -92,15 +93,39 @@ fn default_true() -> bool {
     true
 }
 
+/// Connection endpoint for a motorized mount (network host/port or USB-serial device).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MountEndpoint {
+    Network {
+        host: String,
+        port: u16,
+    },
+    /// Serial device identifier (`"vid:pid"` on Android or device path on desktop).
+    /// `baud == 0` auto-probes protocol-specific baud rates.
+    Serial {
+        device: String,
+        #[serde(default)]
+        baud: u32,
+    },
+}
+
+impl fmt::Display for MountEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MountEndpoint::Network { host, port } => write!(f, "{}:{}", host, port),
+            MountEndpoint::Serial { device, baud: 0 } => write!(f, "usb:{}", device),
+            MountEndpoint::Serial { device, baud } => write!(f, "usb:{}@{}", device, baud),
+        }
+    }
+}
+
 /// Runtime configuration for motorized mount control.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountConfig {
-    /// Wireless mount protocol dialect.
+    /// Mount protocol dialect.
     pub protocol: MountProtocol,
-    /// Mount IPv4/IPv6 address or hostname.
-    pub host: String,
-    /// Mount TCP or UDP port.
-    pub port: u16,
+    /// Network or serial connection endpoint.
+    pub endpoint: MountEndpoint,
     /// Enforces counterweight-down GEM pier-side flips and `+10°` meridian tracking halt (`true` by default).
     #[serde(default = "default_true")]
     pub gem_meridian_flip: bool,
@@ -127,18 +152,32 @@ impl MountConfig {
         Self::new(MountProtocol::Lx200, host, port)
     }
 
-    /// Constructs a mount config with GEM meridian safety enabled.
+    /// Constructs a network mount config with GEM meridian safety enabled.
     pub fn new(protocol: MountProtocol, host: impl Into<String>, port: u16) -> Self {
         Self {
             protocol,
-            host: host.into(),
-            port,
+            endpoint: MountEndpoint::Network {
+                host: host.into(),
+                port,
+            },
+            gem_meridian_flip: true,
+        }
+    }
+
+    /// Constructs a USB-serial mount config (`baud == 0` auto-probes protocol baud rates).
+    pub fn serial(protocol: MountProtocol, device: impl Into<String>, baud: u32) -> Self {
+        Self {
+            protocol,
+            endpoint: MountEndpoint::Serial {
+                device: device.into(),
+                baud,
+            },
             gem_meridian_flip: true,
         }
     }
 
     fn same_endpoint(&self, other: &Self) -> bool {
-        self.protocol == other.protocol && self.host == other.host && self.port == other.port
+        self.protocol == other.protocol && self.endpoint == other.endpoint
     }
 }
 

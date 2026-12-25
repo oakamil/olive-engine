@@ -8,8 +8,7 @@
 //! unrelated shared-bus broadcasts and using `1/1024 arcsec/sec` 24-bit rates.
 
 use std::f64::consts::{PI, TAU};
-use std::io::{Error, ErrorKind, Read, Result as IoResult, Write};
-use std::net::TcpStream;
+use std::io::{Error, ErrorKind, Result as IoResult};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -19,10 +18,11 @@ use super::kinematic::{
     AxisUnwrapper, ENCODER_24BIT_MASK, ENCODER_24BIT_MOD, MIN_RATE_RAD_PER_SEC, RawAxisMount,
     signed_delta_24bit,
 };
+use super::net::{read_exact_cancellable, read_until_hash_cancellable};
 use super::{
-    MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT,
-    MOUNT_IO_MAX_ATTEMPTS, MountCancel, TCP_DRAIN_BUF_SIZE, TcpConnector, cancelled_err,
-    close_tcp_cleanly, connect_tcp_stream, invalid_data,
+    ByteTransport, MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_IO_ATTEMPT_TIMEOUT,
+    MOUNT_IO_MAX_ATTEMPTS, MountCancel, TcpConnector, TcpTransport, cancelled_err,
+    connect_tcp_stream, invalid_data,
 };
 
 const SLOW_GOTO_THRESHOLD_RAD: f64 = PI / 180.0;
@@ -32,7 +32,8 @@ const MANUAL_DECEL_POLL_DELAY: Duration = Duration::from_millis(50);
 const MANUAL_HIGH_SPEED_SETTLE_MIN: u8 = 6;
 const MAX_SKIPPED_PACKETS: usize = 32;
 const MAX_PREAMBLE_NOISE_BYTES: usize = 128;
-const AUX_DRAIN_MAX_CHUNKS: usize = 8;
+const HC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const HC_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const AUX_MIN_PACKET_LEN: usize = 3;
 const AUX_MAX_PACKET_LEN: usize = 32;
 const AUX_FRAME_OVERHEAD: usize = 3;
@@ -60,21 +61,16 @@ const ARCSEC_PER_RAD: f64 = 206_264.806_247_096_36;
 /// Celestron AUX 24-bit rate scale: `STEPS_PER_ARCSEC * (10125/128) = 1024.0` LSB per arcsec/sec.
 const RATE_LSB_PER_ARCSEC_S: f64 = 1024.0;
 
-/// Blocking TCP client for Celestron NexStar AUX Wi-Fi mounts (Evolution, SkyPortal WiFi).
+/// Blocking client for Celestron AUX Wi-Fi TCP and NexStar/NexStar+ HC USB-serial mounts.
 pub(super) struct CelestronAuxMount {
-    stream: TcpStream,
+    io: Box<dyn ByteTransport>,
+    hc_passthrough: bool,
     cancel: MountCancel,
     model_name: String,
     unwrappers: [AxisUnwrapper; 2],
     last_rates: [Option<i32>; 2],
     manual_state: [(i8, u8); 2],
     needs_stop_settle: bool,
-}
-
-impl Drop for CelestronAuxMount {
-    fn drop(&mut self) {
-        close_tcp_cleanly(&mut self.stream);
-    }
 }
 
 impl CelestronAuxMount {
@@ -86,37 +82,66 @@ impl CelestronAuxMount {
         cancel: MountCancel,
     ) -> IoResult<Self> {
         let stream = connect_tcp_stream(host, port, connector, &cancel)?;
-        Self::from_stream(stream, cancel)
+        Self::from_transport(Box::new(TcpTransport::new(stream)), false, cancel)
     }
 
-    fn from_stream(mut stream: TcpStream, cancel: MountCancel) -> IoResult<Self> {
-        let init_res = (|| -> IoResult<(String, u32, u32)> {
-            stream.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT))?;
+    /// Connects through a NexStar / NexStar+ hand controller serial port (9600 baud `'P'` pass-through).
+    pub(super) fn from_nexstar_hc(
+        mut io: Box<dyn ByteTransport>,
+        cancel: MountCancel,
+    ) -> IoResult<Self> {
+        let _ = io.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+        io.drain_rx()?;
+        // Verify HC link via NexStar echo (`K\x55` -> `\x55#`) and stop any HC internal tracking
+        // (`T\x00` -> `#`) so it never fights Class B `KinematicMount` guiderates.
+        io.write_all(&[b'K', 0x55])?;
+        let mut echo = [0u8; 2];
+        read_exact_cancellable(&mut *io, &mut echo, HC_PROBE_TIMEOUT, &cancel)?;
+        if echo != [0x55, b'#'] {
+            return Err(invalid_data(format!(
+                "Unexpected NexStar HC echo reply: {:02X?}",
+                echo
+            )));
+        }
+        io.write_all(&[b'T', 0x00])?;
+        let mut ack = [0u8; 1];
+        read_exact_cancellable(&mut *io, &mut ack, HC_PROBE_TIMEOUT, &cancel)?;
+        if ack[0] != b'#' {
+            return Err(invalid_data(format!(
+                "Unexpected NexStar HC tracking-off reply: 0x{:02X}",
+                ack[0]
+            )));
+        }
+        Self::from_transport(io, true, cancel)
+    }
 
-            let ver = exchange_aux(&mut stream, DEV_AZM, CMD_GET_VER, &[], &cancel)?;
-            let model_name = if let &[major, minor, ..] = ver.as_slice() {
-                format!("Celestron AUX (MC v{}.{})", major, minor)
-            } else {
-                "Celestron AUX".to_string()
-            };
+    fn from_transport(
+        mut io: Box<dyn ByteTransport>,
+        hc_passthrough: bool,
+        cancel: MountCancel,
+    ) -> IoResult<Self> {
+        let _ = io.set_write_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
 
-            let raw1 = query_raw_position(&mut stream, DEV_AZM, &cancel)?;
-            let raw2 = query_raw_position(&mut stream, DEV_ALT, &cancel)?;
-            Ok((model_name, raw1, raw2))
-        })();
-
-        let (model_name, raw1, raw2) = match init_res {
-            Ok(v) => v,
-            Err(e) => {
-                close_tcp_cleanly(&mut stream);
-                return Err(e);
-            }
+        let ver = exchange_aux(&mut *io, hc_passthrough, DEV_AZM, CMD_GET_VER, &[], &cancel)?;
+        let prefix = if hc_passthrough {
+            "Celestron NexStar"
+        } else {
+            "Celestron AUX"
+        };
+        let model_name = if let &[major, minor, ..] = ver.as_slice() {
+            format!("{} (MC v{}.{})", prefix, major, minor)
+        } else {
+            prefix.to_string()
         };
 
-        info!("Celestron AUX handshake OK: {}", model_name);
+        let raw1 = query_raw_position(&mut *io, hc_passthrough, DEV_AZM, &cancel)?;
+        let raw2 = query_raw_position(&mut *io, hc_passthrough, DEV_ALT, &cancel)?;
+
+        info!("{} handshake OK: {}", prefix, model_name);
 
         Ok(Self {
-            stream,
+            io,
+            hc_passthrough,
             cancel,
             model_name,
             unwrappers: [AxisUnwrapper::new(raw1, 0), AxisUnwrapper::new(raw2, 0)],
@@ -147,7 +172,15 @@ impl CelestronAuxMount {
         let attempts = if retry { MOUNT_IO_MAX_ATTEMPTS } else { 1 };
         let no_cancel = MountCancel::never();
         let cancel = if retry { &self.cancel } else { &no_cancel };
-        exchange_aux_attempts(&mut self.stream, dev, cmd, &data, attempts, cancel)?;
+        exchange_aux_attempts(
+            &mut *self.io,
+            self.hc_passthrough,
+            dev,
+            cmd,
+            &data,
+            attempts,
+            cancel,
+        )?;
         self.last_rates[idx] = Some(rate_lsb);
         Ok(())
     }
@@ -162,7 +195,8 @@ impl CelestronAuxMount {
         let no_cancel = MountCancel::never();
         let cancel = if retry { &self.cancel } else { &no_cancel };
         exchange_aux_attempts(
-            &mut self.stream,
+            &mut *self.io,
+            self.hc_passthrough,
             axis_dev(idx),
             cmd,
             &[0x00],
@@ -173,9 +207,20 @@ impl CelestronAuxMount {
         Ok(())
     }
 
+    fn exchange(&mut self, dst: u8, cmd: u8, data: &[u8]) -> IoResult<Vec<u8>> {
+        exchange_aux(
+            &mut *self.io,
+            self.hc_passthrough,
+            dst,
+            cmd,
+            data,
+            &self.cancel,
+        )
+    }
+
     fn read_axis_steps(&mut self, idx: usize) -> IoResult<i64> {
-        let raw = query_raw_position(&mut self.stream, axis_dev(idx), &self.cancel)?;
-        Ok(self.unwrappers[idx].update(raw))
+        let data = self.exchange(axis_dev(idx), CMD_GET_POSITION, &[])?;
+        Ok(self.unwrappers[idx].update(decode_be24(&data)?))
     }
 
     fn goto_axis_rad(&mut self, idx: usize, target_rad: f64) -> IoResult<()> {
@@ -206,7 +251,7 @@ impl CelestronAuxMount {
             CMD_GOTO_FAST
         };
         let data = encode_be24(raw_target);
-        exchange_aux(&mut self.stream, axis_dev(idx), cmd, &data, &self.cancel)?;
+        self.exchange(axis_dev(idx), cmd, &data)?;
         Ok(())
     }
 
@@ -243,13 +288,7 @@ impl CelestronAuxMount {
         } else {
             CMD_MOVE_NEG
         };
-        exchange_aux(
-            &mut self.stream,
-            axis_dev(idx),
-            cmd,
-            &[target.1],
-            &self.cancel,
-        )?;
+        self.exchange(axis_dev(idx), cmd, &[target.1])?;
         self.manual_state[idx] = target;
         Ok(false)
     }
@@ -309,8 +348,8 @@ impl RawAxisMount for CelestronAuxMount {
     }
 
     fn is_slewing(&mut self) -> IoResult<bool> {
-        let d1 = exchange_aux(&mut self.stream, DEV_AZM, CMD_SLEW_DONE, &[], &self.cancel)?;
-        let d2 = exchange_aux(&mut self.stream, DEV_ALT, CMD_SLEW_DONE, &[], &self.cancel)?;
+        let d1 = self.exchange(DEV_AZM, CMD_SLEW_DONE, &[])?;
+        let d2 = self.exchange(DEV_ALT, CMD_SLEW_DONE, &[])?;
         let Some(&b1) = d1.first() else {
             return Err(invalid_data("Empty AZM MC_SLEW_DONE reply"));
         };
@@ -444,14 +483,24 @@ fn build_aux_packet(src: u8, dst: u8, cmd: u8, data: &[u8]) -> Vec<u8> {
 
 /// Reads one `0x3B`-framed AUX packet before `deadline`. Returns `InvalidData` on checksum/length
 /// corruption so `exchange_aux` can resync on the next preamble before timing out.
-fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, u8, u8, Vec<u8>)> {
+fn read_aux_packet(
+    io: &mut dyn ByteTransport,
+    deadline: Instant,
+    cancel: &MountCancel,
+) -> IoResult<(u8, u8, u8, Vec<u8>)> {
     let mut b = [0u8; 1];
     let mut noise = 0usize;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "AUX preamble timeout"));
+    let rem_or_err = |msg: &'static str| -> IoResult<Duration> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            Err(Error::new(ErrorKind::TimedOut, msg))
+        } else {
+            Ok(rem)
         }
-        reader.read_exact(&mut b)?;
+    };
+    loop {
+        let rem = rem_or_err("AUX preamble timeout")?;
+        read_exact_cancellable(io, &mut b, rem, cancel)?;
         if b[0] == PREAMBLE {
             break;
         }
@@ -461,10 +510,8 @@ fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, 
         }
     }
     let len = loop {
-        if Instant::now() >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "AUX length timeout"));
-        }
-        reader.read_exact(&mut b)?;
+        let rem = rem_or_err("AUX length timeout")?;
+        read_exact_cancellable(io, &mut b, rem, cancel)?;
         if b[0] == PREAMBLE {
             // Consecutive 0x3B bytes: treat the second byte as the start of a fresh packet.
             noise += 1;
@@ -481,7 +528,8 @@ fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, 
 
     let mut frame = [0u8; AUX_MAX_PACKET_LEN + 2];
     frame[0] = len as u8;
-    reader.read_exact(&mut frame[1..=len + 1])?;
+    let rem = rem_or_err("AUX body timeout")?;
+    read_exact_cancellable(io, &mut frame[1..=len + 1], rem, cancel)?;
 
     let expected = aux_checksum(&frame[..=len]);
     let got = frame[len + 1];
@@ -497,114 +545,141 @@ fn read_aux_packet<R: Read>(reader: &mut R, deadline: Instant) -> IoResult<(u8, 
     Ok((src, dst, cmd, data))
 }
 
-fn drain_pending_bytes(stream: &mut TcpStream) -> IoResult<()> {
-    stream.set_nonblocking(true)?;
-    let res = (|| -> IoResult<()> {
-        let mut discard = [0u8; TCP_DRAIN_BUF_SIZE];
-        for _ in 0..AUX_DRAIN_MAX_CHUNKS {
-            match stream.read(&mut discard) {
-                Ok(0) => {
-                    return Err(Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "Celestron AUX peer closed connection",
-                    ));
-                }
-                Ok(_) => continue,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    })();
-    let restore = stream.set_nonblocking(false);
-    res.and(restore)
+fn hc_resp_len(cmd: u8) -> usize {
+    match cmd {
+        CMD_GET_POSITION => AUX_POS_BYTES,
+        CMD_GET_VER => 2,
+        CMD_SLEW_DONE => 1,
+        _ => 0,
+    }
 }
 
-fn exchange_aux(
-    stream: &mut TcpStream,
+fn exchange_hc_once(
+    io: &mut dyn ByteTransport,
     dst: u8,
     cmd: u8,
     data: &[u8],
     cancel: &MountCancel,
 ) -> IoResult<Vec<u8>> {
-    exchange_aux_attempts(stream, dst, cmd, data, MOUNT_IO_MAX_ATTEMPTS, cancel)
+    let resp_len = hc_resp_len(cmd);
+    let mut pkt = [
+        b'P',
+        (1 + data.len()) as u8,
+        dst,
+        cmd,
+        0,
+        0,
+        0,
+        resp_len as u8,
+    ];
+    pkt[4..4 + data.len()].copy_from_slice(data);
+    io.drain_rx()?;
+    trace!("NexStar HC TX: {:02X?}", pkt);
+    io.write_all(&pkt)?;
+    let mut rx = [0u8; 4];
+    read_exact_cancellable(io, &mut rx[..=resp_len], MOUNT_IO_ATTEMPT_TIMEOUT, cancel)?;
+    if rx[resp_len] != b'#' {
+        // HC injects an extra error byte before '#' when a motor controller fails to reply.
+        let _ = read_until_hash_cancellable(io, HC_ERROR_DRAIN_TIMEOUT, false, cancel);
+        return Err(invalid_data(format!(
+            "NexStar HC pass-through error for 0x{:02X} cmd 0x{:02X}",
+            dst, cmd
+        )));
+    }
+    Ok(rx[..resp_len].to_vec())
+}
+
+fn exchange_aux(
+    io: &mut dyn ByteTransport,
+    hc_passthrough: bool,
+    dst: u8,
+    cmd: u8,
+    data: &[u8],
+    cancel: &MountCancel,
+) -> IoResult<Vec<u8>> {
+    exchange_aux_attempts(
+        io,
+        hc_passthrough,
+        dst,
+        cmd,
+        data,
+        MOUNT_IO_MAX_ATTEMPTS,
+        cancel,
+    )
 }
 
 fn exchange_aux_attempts(
-    stream: &mut TcpStream,
+    io: &mut dyn ByteTransport,
+    hc_passthrough: bool,
     dst: u8,
     cmd: u8,
     data: &[u8],
     max_attempts: usize,
     cancel: &MountCancel,
 ) -> IoResult<Vec<u8>> {
-    let pkt = build_aux_packet(DEV_APP, dst, cmd, data);
     let attempts = max_attempts.max(1);
-
     let mut attempt = 0usize;
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled_err());
         }
-        drain_pending_bytes(stream)?;
-        trace!("AUX TX (attempt {}): {:02X?}", attempt + 1, pkt);
-        stream.write_all(&pkt)?;
-        stream.flush()?;
+        let attempt_res = if hc_passthrough {
+            exchange_hc_once(io, dst, cmd, data, cancel)
+        } else {
+            let pkt = build_aux_packet(DEV_APP, dst, cmd, data);
+            io.drain_rx()?;
+            trace!("AUX TX (attempt {}): {:02X?}", attempt + 1, pkt);
+            io.write_all(&pkt)?;
 
-        let deadline = Instant::now() + MOUNT_IO_ATTEMPT_TIMEOUT;
-        let attempt_res = (|| -> IoResult<Vec<u8>> {
-            for _ in 0..MAX_SKIPPED_PACKETS {
-                if cancel.is_cancelled() {
-                    return Err(cancelled_err());
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(Error::new(ErrorKind::TimedOut, "AUX reply deadline"));
-                }
-                // Never pass Duration::ZERO to SO_RCVTIMEO (POSIX treats 0 as infinite block).
-                stream.set_read_timeout(Some(rem.max(MIN_SOCKET_TIMEOUT)))?;
-                match read_aux_packet(stream, deadline) {
-                    Ok((src, rx_dst, rx_cmd, rx_data)) => {
-                        trace!(
-                            "AUX RX: src=0x{:02X} dst=0x{:02X} cmd=0x{:02X} data={:02X?}",
-                            src, rx_dst, rx_cmd, rx_data
-                        );
-                        if rx_dst == DEV_APP && src == dst && rx_cmd == cmd {
-                            return Ok(rx_data);
+            let deadline = Instant::now() + MOUNT_IO_ATTEMPT_TIMEOUT;
+            (|| -> IoResult<Vec<u8>> {
+                for _ in 0..MAX_SKIPPED_PACKETS {
+                    if cancel.is_cancelled() {
+                        return Err(cancelled_err());
+                    }
+                    match read_aux_packet(io, deadline, cancel) {
+                        Ok((src, rx_dst, rx_cmd, rx_data)) => {
+                            trace!(
+                                "AUX RX: src=0x{:02X} dst=0x{:02X} cmd=0x{:02X} data={:02X?}",
+                                src, rx_dst, rx_cmd, rx_data
+                            );
+                            if rx_dst == DEV_APP && src == dst && rx_cmd == cmd {
+                                return Ok(rx_data);
+                            }
                         }
+                        // Shared-bus collision or stray 0x3B byte: resync on next preamble until deadline.
+                        Err(e) if e.kind() == ErrorKind::InvalidData => {
+                            trace!("AUX RX frame/checksum resync: {}", e);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    // Shared-bus collision or stray 0x3B byte: resync on next preamble until deadline.
-                    Err(e) if e.kind() == ErrorKind::InvalidData => {
-                        trace!("AUX RX frame/checksum resync: {}", e);
-                        continue;
-                    }
-                    Err(e) => return Err(e),
                 }
-            }
-            Err(Error::new(
-                ErrorKind::TimedOut,
-                format!(
-                    "No matching AUX reply from 0x{:02X} for cmd 0x{:02X}",
-                    dst, cmd
-                ),
-            ))
-        })();
-        let _ = stream.set_read_timeout(Some(MOUNT_IO_ATTEMPT_TIMEOUT));
+                Err(Error::new(
+                    ErrorKind::TimedOut,
+                    format!(
+                        "No matching AUX reply from 0x{:02X} for cmd 0x{:02X}",
+                        dst, cmd
+                    ),
+                ))
+            })()
+        };
 
         match attempt_res {
             Ok(rx_data) => return Ok(rx_data),
             Err(e)
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                if (matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    || (hc_passthrough && e.kind() == ErrorKind::InvalidData))
                     && attempt + 1 < attempts
                     && !cancel.is_cancelled() =>
             {
                 debug!(
-                    "AUX cmd 0x{:02X} to 0x{:02X} timed out on attempt {}/{}; retrying",
+                    "AUX cmd 0x{:02X} to 0x{:02X} failed on attempt {}/{}: {}; retrying",
                     cmd,
                     dst,
                     attempt + 1,
-                    attempts
+                    attempts,
+                    e
                 );
                 attempt += 1;
             }
@@ -613,8 +688,13 @@ fn exchange_aux_attempts(
     }
 }
 
-fn query_raw_position(stream: &mut TcpStream, dev: u8, cancel: &MountCancel) -> IoResult<u32> {
-    let data = exchange_aux(stream, dev, CMD_GET_POSITION, &[], cancel)?;
+fn query_raw_position(
+    io: &mut dyn ByteTransport,
+    hc_passthrough: bool,
+    dev: u8,
+    cancel: &MountCancel,
+) -> IoResult<u32> {
+    let data = exchange_aux(io, hc_passthrough, dev, CMD_GET_POSITION, &[], cancel)?;
     decode_be24(&data)
 }
 
@@ -645,20 +725,22 @@ mod tests {
         let log_c = log.clone();
 
         spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            let (sock, _) = listener.accept().unwrap();
+            let mut io = TcpTransport::new(sock);
             let mut pos = [0xFF_FF00_u32, 0x10_0000_u32];
             let mut slewing = [false, false];
             let deadline = Instant::now() + Duration::from_secs(5);
+            let cancel = MountCancel::never();
 
-            while let Ok((src, dst, cmd, data)) = read_aux_packet(&mut sock, deadline) {
+            while let Ok((src, dst, cmd, data)) = read_aux_packet(&mut io, deadline, &cancel) {
                 log_c.lock().unwrap().push((dst, cmd, data.clone()));
                 // Inject stray bytes, bad-checksum packet, unrelated HC broadcast, and a stray 0x3B
                 // right before the valid reply to verify resync across consecutive preambles.
-                sock.write_all(&[0xAA, 0x55, 0x3B, 0x03, 0x04, 0x10, 0x01, 0x00])
+                io.write_all(&[0xAA, 0x55, 0x3B, 0x03, 0x04, 0x10, 0x01, 0x00])
                     .unwrap();
                 let noise = build_aux_packet(0x04, 0x10, 0x01, &[]);
-                sock.write_all(&noise).unwrap();
-                sock.write_all(&[PREAMBLE]).unwrap();
+                io.write_all(&noise).unwrap();
+                io.write_all(&[PREAMBLE]).unwrap();
 
                 let idx = usize::from(dst == DEV_ALT);
                 let reply_data = match cmd {
@@ -677,7 +759,7 @@ mod tests {
                     _ => vec![],
                 };
                 let reply = build_aux_packet(dst, src, cmd, &reply_data);
-                sock.write_all(&reply).unwrap();
+                io.write_all(&reply).unwrap();
             }
         });
 
@@ -754,17 +836,19 @@ mod tests {
         let log_c = log.clone();
 
         spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            let (sock, _) = listener.accept().unwrap();
+            let mut io = TcpTransport::new(sock);
             let pos = [0x10_0000_u32, 0x20_0000_u32];
             let mut dropped_once = false;
             let deadline = Instant::now() + Duration::from_secs(5);
-            while let Ok((src, dst, cmd, _data)) = read_aux_packet(&mut sock, deadline) {
+            let cancel = MountCancel::never();
+            while let Ok((src, dst, cmd, _data)) = read_aux_packet(&mut io, deadline, &cancel) {
                 log_c.lock().unwrap().push((dst, cmd));
                 if cmd == CMD_SLEW_DONE && !dropped_once {
                     dropped_once = true;
                     // Simulate half-duplex collision: drop reply and emit unrelated broadcast.
                     let noise = build_aux_packet(0x04, 0x10, 0x01, &[]);
-                    let _ = sock.write_all(&noise);
+                    let _ = io.write_all(&noise);
                     continue;
                 }
                 let idx = usize::from(dst == DEV_ALT);
@@ -774,7 +858,7 @@ mod tests {
                     CMD_SLEW_DONE => vec![0xFF],
                     _ => vec![],
                 };
-                let _ = sock.write_all(&build_aux_packet(dst, src, cmd, &reply_data));
+                let _ = io.write_all(&build_aux_packet(dst, src, cmd, &reply_data));
             }
         });
 
@@ -842,16 +926,18 @@ mod tests {
         let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = dead_listener.local_addr().unwrap().port();
         let _server = spawn(move || {
-            let (mut sock, _) = dead_listener.accept().unwrap();
+            let (sock, _) = dead_listener.accept().unwrap();
+            let mut io = TcpTransport::new(sock);
             let deadline = Instant::now() + Duration::from_secs(5);
+            let cancel = MountCancel::never();
             for _ in 0..3 {
-                if let Ok((src, dst, cmd, _)) = read_aux_packet(&mut sock, deadline) {
+                if let Ok((src, dst, cmd, _)) = read_aux_packet(&mut io, deadline, &cancel) {
                     let reply_data = match cmd {
                         CMD_GET_VER => vec![7, 19],
                         CMD_GET_POSITION => encode_be24(0x10_0000).to_vec(),
                         _ => vec![],
                     };
-                    let _ = sock.write_all(&build_aux_packet(dst, src, cmd, &reply_data));
+                    let _ = io.write_all(&build_aux_packet(dst, src, cmd, &reply_data));
                 }
             }
             // Go silent to simulate dead Wi-Fi during abort().
@@ -866,5 +952,98 @@ mod tests {
             "abort() exceeded bounded dead-Wi-Fi latency: {:?}",
             t_abort.elapsed()
         );
+    }
+
+    #[test]
+    fn test_nexstar_hc_passthrough_handshake_goto_rates_and_error_retry() {
+        use std::collections::VecDeque;
+
+        struct MockHc {
+            rx: VecDeque<u8>,
+            pos: [u32; 2],
+            inject_err_once: bool,
+        }
+
+        impl ByteTransport for MockHc {
+            fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+                match buf {
+                    [b'K', ch] => self.rx.extend([*ch, b'#']),
+                    [b'T', 0x00] => self.rx.push_back(b'#'),
+                    [b'P', msg_len, dst, cmd, d0, d1, d2, resp_len] => {
+                        let idx = usize::from(*dst == DEV_ALT);
+                        if *cmd == CMD_SLEW_DONE && self.inject_err_once {
+                            self.inject_err_once = false;
+                            // NexStar HC injects an extra error byte before '#' on motor timeout.
+                            self.rx.extend([0x01, 0xFF, b'#']);
+                            return Ok(());
+                        }
+                        match *cmd {
+                            CMD_GET_VER => {
+                                assert_eq!((*msg_len, *resp_len), (1, 2));
+                                self.rx.extend([7, 21, b'#']);
+                            }
+                            CMD_GET_POSITION => {
+                                assert_eq!((*msg_len, *resp_len), (1, 3));
+                                self.rx.extend(encode_be24(self.pos[idx]));
+                                self.rx.push_back(b'#');
+                            }
+                            CMD_GOTO_FAST | CMD_GOTO_SLOW => {
+                                assert_eq!((*msg_len, *resp_len), (4, 0));
+                                self.pos[idx] = decode_be24(&[*d0, *d1, *d2]).unwrap();
+                                self.rx.push_back(b'#');
+                            }
+                            CMD_SLEW_DONE => {
+                                assert_eq!((*msg_len, *resp_len), (1, 1));
+                                self.rx.extend([AUX_SLEW_DONE_BYTE, b'#']);
+                            }
+                            CMD_SET_POS_GUIDERATE | CMD_SET_NEG_GUIDERATE => {
+                                assert_eq!((*msg_len, *resp_len), (4, 0));
+                                self.rx.push_back(b'#');
+                            }
+                            CMD_MOVE_POS | CMD_MOVE_NEG => {
+                                assert_eq!((*msg_len, *resp_len), (2, 0));
+                                self.rx.push_back(b'#');
+                            }
+                            other => panic!("Unexpected HC pass-through cmd 0x{:02X}", other),
+                        }
+                    }
+                    other => panic!("Unexpected HC write {:02X?}", other),
+                }
+                Ok(())
+            }
+
+            fn read_timeout(&mut self, buf: &mut [u8], _timeout: Duration) -> IoResult<usize> {
+                let n = buf.len().min(self.rx.len());
+                if n == 0 {
+                    return Err(Error::new(ErrorKind::TimedOut, "empty mock HC"));
+                }
+                for slot in &mut buf[..n] {
+                    *slot = self.rx.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+
+            fn drain_rx(&mut self) -> IoResult<()> {
+                self.rx.clear();
+                Ok(())
+            }
+        }
+
+        let hc = Box::new(MockHc {
+            rx: VecDeque::new(),
+            pos: [0x10_0000, 0x20_0000],
+            inject_err_once: true,
+        });
+        let mut m = CelestronAuxMount::from_nexstar_hc(hc, MountCancel::never()).unwrap();
+        assert_eq!(m.model_name(), "Celestron NexStar (MC v7.21)");
+        assert!(!m.is_slewing().unwrap()); // Retries after injected HC error byte
+
+        let (a1, a2) = m.read_axes_rad().unwrap();
+        m.goto_axes_rad(a1 + 0.5_f64.to_radians(), a2 + 2.0_f64.to_radians())
+            .unwrap();
+        m.set_rates_rad_per_sec(15.0 / ARCSEC_PER_RAD, -5.0 / ARCSEC_PER_RAD)
+            .unwrap();
+        m.manual_slew(1, 0, 5).unwrap();
+        m.abort().unwrap();
     }
 }

@@ -9,7 +9,7 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
-use std::io::{Error, Result as IoResult};
+use std::io::{Error, ErrorKind, Result as IoResult};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -26,14 +26,14 @@ use super::celestron_aux::CelestronAuxMount;
 use super::handle::MountHandle;
 use super::handle::{ManualSlewGoal, MountCmd, MountShared, ZeroAction};
 use super::ioptron::IoptronMount;
-use super::kinematic::KinematicMount;
-use super::lx200::Lx200Mount;
-use super::net::{MountCancel, TcpConnector, UdpConnector};
+use super::kinematic::{KinematicMount, RawAxisMount};
+use super::lx200::{Lx200Mount, PROBE_TIMEOUT as LX200_PROBE_TIMEOUT};
+use super::net::{MountCancel, SerialConnector, TcpConnector, UdpConnector};
 use super::sky_model::GimbalSkyModel;
 use super::skywatcher::SkyWatcherMount;
 use super::{
-    MountConfig, MountDriver, MountNotice, MountProtocol, MountRawStatus, MountUiState,
-    SafetyEvent, TrackingRate, j2000_to_jnow,
+    ByteTransport, MountConfig, MountDriver, MountEndpoint, MountNotice, MountProtocol,
+    MountRawStatus, MountUiState, SafetyEvent, TrackingRate, j2000_to_jnow,
 };
 use calibration::{CalPostAction, CalStep};
 use solve::{MAX_CENTERING_PASSES, TARGET_LOCK_MIN_RECENTER_INTERVAL};
@@ -146,54 +146,160 @@ impl Default for ControllerTimings {
     }
 }
 
+const SERIAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SERIAL_SKYWATCHER_PROBE_ATTEMPTS: usize = 2;
+
 pub(super) type DriverFactory = Box<
     dyn Fn(
             &MountConfig,
             Option<&TcpConnector>,
             Option<&UdpConnector>,
+            Option<&SerialConnector>,
             &Arc<Timescale>,
             &MountCancel,
         ) -> IoResult<Box<dyn MountDriver>>
         + Send,
 >;
 
+fn box_kinematic<G: RawAxisMount + 'static>(
+    raw: G,
+    timescale: &Arc<Timescale>,
+    gem_meridian_flip: bool,
+) -> Box<dyn MountDriver> {
+    Box::new(KinematicMount::new(
+        raw,
+        timescale.clone(),
+        gem_meridian_flip,
+    ))
+}
+
+fn probe_serial_baud<T>(
+    device: &str,
+    explicit_baud: u32,
+    candidates: &[u32],
+    serial_connector: Option<&SerialConnector>,
+    cancel: &MountCancel,
+    mut handshake: impl FnMut(Box<dyn ByteTransport>, MountCancel) -> IoResult<T>,
+) -> IoResult<T> {
+    let Some(open) = serial_connector else {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "Serial mount connector is not configured",
+        ));
+    };
+    let single = [explicit_baud];
+    let bauds = if explicit_baud != 0 {
+        &single[..]
+    } else {
+        candidates
+    };
+    for (idx, &baud) in bauds.iter().enumerate() {
+        let io = open(device, baud, cancel)?;
+        match handshake(io, cancel.clone()) {
+            Ok(driver) => return Ok(driver),
+            Err(e) => {
+                let retry_next = idx + 1 < bauds.len()
+                    && !cancel.is_cancelled()
+                    && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::InvalidData);
+                if !retry_next {
+                    return Err(e);
+                }
+                debug!(
+                    "Serial handshake at {} baud failed ({}); trying next baud rate",
+                    baud, e
+                );
+            }
+        }
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        "No serial baud rate configured",
+    ))
+}
+
 pub(super) fn default_driver_factory(
     cfg: &MountConfig,
     tcp_connector: Option<&TcpConnector>,
     udp_connector: Option<&UdpConnector>,
+    serial_connector: Option<&SerialConnector>,
     timescale: &Arc<Timescale>,
     cancel: &MountCancel,
 ) -> IoResult<Box<dyn MountDriver>> {
-    match cfg.protocol {
-        MountProtocol::Ioptron => Ok(Box::new(IoptronMount::connect(
-            &cfg.host,
-            cfg.port,
-            tcp_connector,
-            cancel.clone(),
-        )?)),
-        MountProtocol::SkyWatcher => {
-            let raw = SkyWatcherMount::connect(&cfg.host, cfg.port, udp_connector, cancel.clone())?;
-            Ok(Box::new(KinematicMount::new(
-                raw,
-                timescale.clone(),
+    match &cfg.endpoint {
+        MountEndpoint::Network { host, port } => match cfg.protocol {
+            MountProtocol::Ioptron => Ok(Box::new(IoptronMount::connect(
+                host,
+                *port,
+                tcp_connector,
+                cancel.clone(),
+            )?)),
+            MountProtocol::SkyWatcher => Ok(box_kinematic(
+                SkyWatcherMount::connect(host, *port, udp_connector, cancel.clone())?,
+                timescale,
                 cfg.gem_meridian_flip,
-            )))
-        }
-        MountProtocol::CelestronAux => {
-            let raw =
-                CelestronAuxMount::connect(&cfg.host, cfg.port, tcp_connector, cancel.clone())?;
-            Ok(Box::new(KinematicMount::new(
-                raw,
-                timescale.clone(),
+            )),
+            MountProtocol::CelestronAux => Ok(box_kinematic(
+                CelestronAuxMount::connect(host, *port, tcp_connector, cancel.clone())?,
+                timescale,
                 cfg.gem_meridian_flip,
-            )))
-        }
-        MountProtocol::Lx200 => Ok(Box::new(Lx200Mount::connect(
-            &cfg.host,
-            cfg.port,
-            tcp_connector,
-            cancel.clone(),
-        )?)),
+            )),
+            MountProtocol::Lx200 => Ok(Box::new(Lx200Mount::connect(
+                host,
+                *port,
+                tcp_connector,
+                cancel.clone(),
+            )?)),
+        },
+        MountEndpoint::Serial { device, baud } => match cfg.protocol {
+            MountProtocol::Ioptron => Ok(Box::new(probe_serial_baud(
+                device,
+                *baud,
+                &[115_200, 9_600],
+                serial_connector,
+                cancel,
+                |io, c| IoptronMount::from_transport(io, SERIAL_PROBE_TIMEOUT, c),
+            )?)),
+            MountProtocol::SkyWatcher => Ok(box_kinematic(
+                probe_serial_baud(
+                    device,
+                    *baud,
+                    &[9_600, 115_200],
+                    serial_connector,
+                    cancel,
+                    |io, c| {
+                        SkyWatcherMount::from_transport(
+                            io,
+                            1,
+                            SERIAL_SKYWATCHER_PROBE_ATTEMPTS,
+                            SERIAL_PROBE_TIMEOUT / SERIAL_SKYWATCHER_PROBE_ATTEMPTS as u32,
+                            c,
+                        )
+                    },
+                )?,
+                timescale,
+                cfg.gem_meridian_flip,
+            )),
+            MountProtocol::CelestronAux => Ok(box_kinematic(
+                probe_serial_baud(
+                    device,
+                    *baud,
+                    &[9_600],
+                    serial_connector,
+                    cancel,
+                    CelestronAuxMount::from_nexstar_hc,
+                )?,
+                timescale,
+                cfg.gem_meridian_flip,
+            )),
+            MountProtocol::Lx200 => Ok(Box::new(probe_serial_baud(
+                device,
+                *baud,
+                &[9_600, 115_200],
+                serial_connector,
+                cancel,
+                |io, c| Lx200Mount::from_transport(io, LX200_PROBE_TIMEOUT, c),
+            )?)),
+        },
     }
 }
 
@@ -225,6 +331,7 @@ pub(super) struct MountController {
     next_poll_at: Instant,
     next_reconnect_at: Option<Instant>,
     reconnect_failures: u32,
+    urgent_reconnect: bool,
     suspended: bool,
     last_connect_err: Option<String>,
 }
@@ -263,6 +370,7 @@ impl MountController {
             next_poll_at: Instant::now(),
             next_reconnect_at: None,
             reconnect_failures: 0,
+            urgent_reconnect: false,
             suspended,
             last_connect_err: None,
         }
@@ -540,6 +648,13 @@ impl MountController {
                     .set_state_and_notice(MountUiState::Reconnecting, None);
             } else if let Some(driver) = self.driver.as_mut() {
                 driver.set_gem_meridian_flip(gem_flip);
+                if matches!(
+                    self.config.as_ref().map(|c| &c.endpoint),
+                    Some(MountEndpoint::Serial { .. })
+                ) {
+                    self.urgent_reconnect = true;
+                    self.next_poll_at = Instant::now();
+                }
             } else {
                 self.next_reconnect_at = Some(Instant::now());
                 self.try_connect();
@@ -554,8 +669,8 @@ impl MountController {
         self.config = new_cfg;
         if let Some(ref cfg) = self.config {
             info!(
-                "Mount control configured: {:?} {}:{} (gem_flip={})",
-                cfg.protocol, cfg.host, cfg.port, cfg.gem_meridian_flip
+                "Mount control configured: {:?} {} (gem_flip={})",
+                cfg.protocol, cfg.endpoint, cfg.gem_meridian_flip
             );
             self.handle.clear_connected_model();
             if paused {
@@ -623,7 +738,10 @@ impl MountController {
         }
 
         let raw = match poll_res {
-            Ok(s) => s,
+            Ok(s) => {
+                self.urgent_reconnect = false;
+                s
+            }
             Err(e) => {
                 self.log_io_error("Mount poll error", &e);
                 self.disconnect_on_io_error();
@@ -849,6 +967,7 @@ impl MountController {
     }
 
     fn try_connect(&mut self) {
+        self.urgent_reconnect = false;
         if self.suspended || self.handle.is_suspend_desired() || self.handle.is_shutdown_requested()
         {
             return;
@@ -856,12 +975,13 @@ impl MountController {
         let Some(ref cfg) = self.config else {
             return;
         };
-        let (connector, udp_connector) = self.handle.connectors();
+        let (connector, udp_connector, serial_connector) = self.handle.connectors();
         let cancel = self.handle.cancel_token();
         let connect_res = (self.factory)(
             cfg,
             connector.as_ref(),
             udp_connector.as_ref(),
+            serial_connector.as_ref(),
             &self.timescale,
             &cancel,
         );
@@ -973,7 +1093,7 @@ impl MountController {
                 let Some(ref cfg) = self.config else {
                     return;
                 };
-                let log_msg = format!("Mount connect to {}:{} failed: {}", cfg.host, cfg.port, e);
+                let log_msg = format!("Mount connect to {} failed: {}", cfg.endpoint, e);
                 self.log_connect_error(log_msg);
                 self.schedule_reconnect(Some(MountNotice::ConnectionError));
             }
@@ -1115,6 +1235,9 @@ impl MountController {
         self.handle.set_goto_active(false);
         self.handle.clear_slewing_and_estimate(was_slewing);
 
+        if mode != DisconnectMode::Reconnect {
+            self.urgent_reconnect = false;
+        }
         match mode {
             DisconnectMode::Reconnect if self.config.is_some() => {
                 self.schedule_reconnect(None);
@@ -1137,12 +1260,18 @@ impl MountController {
     }
 
     fn schedule_reconnect(&mut self, notice: Option<MountNotice>) {
-        let base = self.timings.reconnect_backoff;
-        let shift = self.reconnect_failures.min(RECONNECT_BACKOFF_MAX_SHIFT);
-        let delay = base
-            .saturating_mul(1u32 << shift)
-            .min(RECONNECT_BACKOFF_MAX.max(base));
-        self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+        let delay = if std::mem::take(&mut self.urgent_reconnect) {
+            self.reconnect_failures = 0;
+            Duration::ZERO
+        } else {
+            let base = self.timings.reconnect_backoff;
+            let shift = self.reconnect_failures.min(RECONNECT_BACKOFF_MAX_SHIFT);
+            let d = base
+                .saturating_mul(1u32 << shift)
+                .min(RECONNECT_BACKOFF_MAX.max(base));
+            self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+            d
+        };
         self.next_reconnect_at = Some(Instant::now() + delay);
         self.handle.clear_connected_model();
         self.handle
