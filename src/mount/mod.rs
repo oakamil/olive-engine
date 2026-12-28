@@ -19,14 +19,14 @@ mod skywatcher;
 use std::fmt;
 use std::io::Result as IoResult;
 
-use chrono::Utc;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use starfield::time::Timescale;
 
-use crate::telescope_server::precess_coordinates;
+use crate::telescope_server::{J2000_EPOCH, current_julian_epoch, precess_coordinates};
 
 pub use handle::{MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_SHUTDOWN_GRACE, MountHandle};
+pub(crate) use lx200::{fmt_site_lat_dm, fmt_site_lon_dm};
 pub use net::{
     ByteTransport, MAX_RESOLVE_ADDRS, MOUNT_CONNECT_TIMEOUT, MountCancel, SerialConnector,
     TcpConnector, UdpConnector, bind_and_connect_udp, cancelled_err, connect_socket_cancellable,
@@ -45,9 +45,6 @@ const IOPTRON_DEFAULT_PORT: u16 = 8899;
 const SKYWATCHER_DEFAULT_PORT: u16 = 11880;
 const CELESTRON_AUX_DEFAULT_PORT: u16 = 2000;
 const LX200_DEFAULT_PORT: u16 = 4030;
-const J2000_EPOCH: f64 = 2000.0;
-const J2000_JULIAN_DATE: f64 = 2_451_545.0;
-const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
 
 /// Supported wireless mount protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
@@ -431,11 +428,6 @@ pub(crate) fn transport_sky_coord(
     let u_to = sph_to_unit_vec(to_ra_deg.to_radians(), to_dec_deg.to_radians());
     let u_pt = sph_to_unit_vec(pt_ra_deg.to_radians(), pt_dec_deg.to_radians());
     unit_vec_to_sph_deg(rotation_between_unit_vecs(u_from, u_to) * u_pt)
-}
-
-fn current_julian_epoch(ts: &Timescale) -> f64 {
-    let t = ts.from_datetime(Utc::now());
-    J2000_EPOCH + (t.tdb() - J2000_JULIAN_DATE) / DAYS_PER_JULIAN_YEAR
 }
 
 fn j2000_to_jnow(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {

@@ -2203,7 +2203,6 @@ dependencies = [
  "libc",
  "libcamera",
  "log",
- "memchr",
  "nalgebra 0.32.6",
  "ndarray 0.17.2",
  "olive-imu",

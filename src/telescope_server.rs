@@ -15,15 +15,23 @@ use std::sync::{
 use std::{error::Error, f64::consts::TAU, sync::Arc};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, FixedOffset, Local, Utc};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use log::{debug, info, warn};
-use memchr::memchr;
 use nalgebra::Vector3;
 use starfield::{precessionlib::compute_precession, time::Timescale};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
 };
+
+pub(crate) const J2000_EPOCH: f64 = 2000.0;
+const J2000_JULIAN_DATE: f64 = 2_451_545.0;
+const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
+
+pub(crate) fn current_julian_epoch(ts: &Timescale) -> f64 {
+    let t = ts.from_datetime(Utc::now());
+    J2000_EPOCH + (t.tdb() - J2000_JULIAN_DATE) / DAYS_PER_JULIAN_YEAR
+}
 
 pub(crate) fn precess_coordinates(
     ra: f64,
@@ -233,10 +241,7 @@ pub struct Lx200WifiTelescope {
 impl Lx200Telescope for Lx200WifiTelescope {
     async fn serve_requests(&mut self) -> Result<(), Box<dyn Error + 'static>> {
         let listener = TcpListener::bind("0.0.0.0:4030").await?;
-        info!(
-            "Running LX200 server on: {}",
-            listener.local_addr().unwrap()
-        );
+        info!("Running LX200 server on: {:?}", listener.local_addr().ok());
 
         loop {
             match listener.accept().await {
@@ -255,6 +260,17 @@ impl Lx200Telescope for Lx200WifiTelescope {
 impl Lx200WifiTelescope {
     fn spawn_connection_handler(&self, stream: tokio::net::TcpStream) {
         let _ = stream.set_nodelay(true);
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(std::time::Duration::from_secs(15))
+            .with_interval(std::time::Duration::from_secs(5));
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos"
+        ))]
+        let keepalive = keepalive.with_retries(3);
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
         let (reader, writer) = stream.into_split();
         let controller = self.controller.clone();
         let is_running = self.is_running.clone();
@@ -288,90 +304,129 @@ impl Lx200WifiTelescope {
 /// Protocol state machine and command parser for Meade LX200 communication.
 #[derive(Debug)]
 pub struct Lx200Controller {
-    pub client_buffer: Vec<u8>,
+    client_buffer: Vec<u8>,
     shared_position: Arc<SharedPosition>,
     timescale: Arc<Timescale>,
 
-    // Pending target coordinates (in jnow_epoch) for sync/slew
+    // Pending target coordinates (in current JNow epoch) for sync/slew
     target_ra: Option<f64>,
     target_dec: Option<f64>,
 
     // Pending time
-    // Timezone format is sHH:MM as the offset from GMT
+    // Timezone format is sHHMM as the offset from GMT
     timezone: Option<String>,
     // Time format is HH:MM:SS
     time: Option<String>,
 
-    // Local time, possibly provided by the client
-    datetime: DateTime<FixedOffset>,
+    // Site strings explicitly set by an LX200 client via :St/:Sg (echoed back verbatim).
+    // When `None`, :Gt#/:Gg# format `shared_position.site_latitude/longitude` as `sDD*MM#` / `DDD*MM#`.
+    latitude: Option<String>,
+    longitude: Option<String>,
 
-    // Current site set by the client. These values are stored here in the same
-    // format provided by the client, for possible retrieval by the client.
-    // Latitude format: sDD:MM where s is +/-
-    latitude: String,
-    // Longitude format: DDD:MM where DDD is defined as degrees west of the
-    //                   Prime Meridian, from 0-359
-    longitude: String,
-
-    // Current epoch to the closest tenth of a year
-    jnow_epoch: f64,
+    #[cfg(test)]
+    jnow_epoch_override: Option<f64>,
 
     // Stellarium seems to use J2000 epoch. If Stellarium is connected do not
     // precess.
-    pub is_stellarium: bool,
+    is_stellarium: bool,
+    active_connections: usize,
+    last_activity: Option<std::time::Instant>,
 }
 
 impl Lx200Controller {
     pub fn new(shared_position: Arc<SharedPosition>, timescale: Arc<Timescale>) -> Self {
-        let dt = Local::now();
-        let jnow = ((dt.year() as f64 + dt.ordinal0() as f64 / 365.0) * 10.0).round() / 10.0;
-        debug!("Using now epoch: {}", jnow);
         Lx200Controller {
             shared_position,
             timescale,
-            datetime: dt.with_timezone(dt.offset()),
-            latitude: "+00:00".to_string(),
-            longitude: "000:00".to_string(),
-            jnow_epoch: jnow,
+            latitude: None,
+            longitude: None,
+            #[cfg(test)]
+            jnow_epoch_override: None,
             target_ra: None,
             target_dec: None,
             timezone: None,
             time: None,
             is_stellarium: false,
+            active_connections: 0,
+            last_activity: None,
             client_buffer: Vec::new(),
         }
     }
 
-    pub fn process_client_data(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut response = Vec::new();
-        for &byte in data {
-            self.client_buffer.push(byte);
+    /// Resets per-connection framing buffer and, if idle for > 5 s with no active
+    /// connections, clears session dialect and staged command state.
+    pub fn on_new_connection(&mut self) {
+        self.client_buffer.clear();
+        if self.active_connections == 0
+            && self
+                .last_activity
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(5))
+        {
+            self.is_stellarium = false;
+            self.latitude = None;
+            self.longitude = None;
+            self.target_ra = None;
+            self.target_dec = None;
+            self.timezone = None;
+            self.time = None;
+        }
+    }
 
-            if self.client_buffer.len() == 1 && self.client_buffer[0] == 0x06 {
+    fn process_bytes(&mut self, buf: &mut Vec<u8>, data: &[u8]) -> (Vec<u8>, bool) {
+        let mut response = Vec::new();
+        for &raw_byte in data {
+            // Normalize classic Meade/ISO-8859-1 (0xDF / 0xB0) and UTF-8 (0xC2 0xB0)
+            // degree symbols to '*' so strict ASCII validation accepts standard delimiters.
+            if raw_byte == 0xB0 && buf.last() == Some(&0xC2) {
+                buf.pop();
+            }
+            let byte = if matches!(raw_byte, 0xDF | 0xB0) {
+                b'*'
+            } else {
+                raw_byte
+            };
+            buf.push(byte);
+
+            if buf.len() == 1 && buf[0] == 0x06 {
+                debug!("Received ack command");
                 self.is_stellarium = true;
                 response.extend_from_slice(b"A");
-                self.client_buffer.clear();
+                buf.clear();
                 continue;
             }
-            if self.client_buffer == b"$$$" {
-                self.client_buffer.clear();
+            if buf == b"$$$" {
+                debug!("Received $$$");
+                self.is_stellarium = false;
+                buf.clear();
                 continue;
             }
-            if self.client_buffer.len() > 1024 {
-                self.client_buffer.clear();
-                continue;
+            if buf.len() > 1024 {
+                warn!("Command buffer exceeded maximum size");
+                buf.clear();
+                return (response, true);
             }
             if byte == b'#' {
-                if self.client_buffer.len() > 1 {
-                    let cmd_buffer = self.client_buffer.clone();
-                    if let Some(res) = self.process_input(&cmd_buffer) {
+                if buf.len() > 1 {
+                    if let Some(res) = self.process_input(buf) {
                         response.extend_from_slice(res.as_bytes());
                     }
                 }
-                self.client_buffer.clear();
+                buf.clear();
             }
         }
-        response
+        if !data.is_empty() {
+            self.last_activity = Some(std::time::Instant::now());
+        }
+        (response, false)
+    }
+
+    /// Processes a chunk of bytes from an externally managed connection (Android JNI).
+    /// Returns `None` if the command buffer overflowed (> 1024 bytes without `#`).
+    pub fn process_client_data(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let mut buf = std::mem::take(&mut self.client_buffer);
+        let (response, overflowed) = self.process_bytes(&mut buf, data);
+        self.client_buffer = buf;
+        if overflowed { None } else { Some(response) }
     }
 
     // Returns the command portion of the input string
@@ -400,23 +455,39 @@ impl Lx200Controller {
         "1".to_string()
     }
 
+    fn current_epoch(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(ep) = self.jnow_epoch_override {
+            return ep;
+        }
+        current_julian_epoch(&self.timescale)
+    }
+
     fn convert_to_j2000(&self, ra: f64, dec: f64) -> (f64, f64) {
         if self.is_stellarium {
             return (ra, dec);
         }
-        precess_coordinates(ra, dec, self.jnow_epoch, 2000.0, &self.timescale)
+        precess_coordinates(ra, dec, self.current_epoch(), J2000_EPOCH, &self.timescale)
     }
 
     fn convert_to_jnow(&self, ra: f64, dec: f64) -> (f64, f64) {
         if self.is_stellarium {
             return (ra, dec);
         }
-        precess_coordinates(ra, dec, 2000.0, self.jnow_epoch, &self.timescale)
+        precess_coordinates(ra, dec, J2000_EPOCH, self.current_epoch(), &self.timescale)
     }
 
     fn get_ra(&self) -> String {
-        let pos = *self.shared_position.telescope_position.read().unwrap();
-        *self.shared_position.snapshot_position.write().unwrap() = Some(pos);
+        let pos = *self
+            .shared_position
+            .telescope_position
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        *self
+            .shared_position
+            .snapshot_position
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(pos);
         let (ra, _) = self.convert_to_jnow(pos.0, pos.1);
         let (h, m, s) = Self::to_hms(ra / 15.0);
         format!("{h:02}:{m:02}:{s:02}#")
@@ -427,9 +498,15 @@ impl Lx200Controller {
             .shared_position
             .snapshot_position
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take();
-        let pos = snap.unwrap_or_else(|| *self.shared_position.telescope_position.read().unwrap());
+        let pos = snap.unwrap_or_else(|| {
+            *self
+                .shared_position
+                .telescope_position
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         let dec = {
             let (_, dec) = self.convert_to_jnow(pos.0, pos.1);
             dec
@@ -518,63 +595,84 @@ impl Lx200Controller {
         debug!("Stopping slew");
     }
 
-    fn set_latitude(&mut self, cmd: &str) -> String {
-        if cmd.len() < 9 {
-            warn!("Unexpected lat length, cmd: {}", cmd);
-            return Self::get_failure();
+    fn parse_site_dm(cmd: &str) -> Option<(f64, String)> {
+        let body = cmd.get(3..)?.trim_end_matches('#');
+        let (deg_s, rest) = body.split_once(['*', ':'])?;
+        let min_s = rest.split(['*', ':', '\'']).next()?;
+        if deg_s.is_empty() || min_s.len() < 2 {
+            return None;
         }
-        let location = Self::parse_location(&cmd[3..6], &cmd[7..9]);
-        match location {
-            Some(n) => {
+        let val = Self::parse_location(deg_s, &min_s[..2])?;
+        let sep = if body.contains(':') && !body.contains('*') {
+            ':'
+        } else {
+            '*'
+        };
+        Some((val, format!("{deg_s}{sep}{}", &min_s[..2])))
+    }
+
+    fn set_latitude(&mut self, cmd: &str) -> String {
+        match Self::parse_site_dm(cmd).filter(|(n, _)| (-90.0..=90.0).contains(n)) {
+            Some((n, echoed)) => {
                 info!("Set observer latitude");
-                self.latitude = cmd[3..9].to_string();
+                self.latitude = Some(echoed);
                 self.shared_position
                     .site_latitude
                     .store(Some(n), Ordering::Relaxed);
                 Self::get_success()
             }
-            None => Self::get_failure(),
+            None => {
+                warn!("Invalid latitude cmd: {}", cmd);
+                Self::get_failure()
+            }
         }
     }
 
     fn set_longitude(&mut self, cmd: &str) -> String {
-        if cmd.len() < 9 {
-            warn!("Unexpected lon length, cmd: {}", cmd);
-            return Self::get_failure();
-        }
-        let location = Self::parse_location(&cmd[3..6], &cmd[7..9]);
-        match location {
-            Some(n) => {
-                self.longitude = cmd[3..9].to_string();
-                let longitude = if n > 180.0 { 360.0 - n } else { -n };
+        match Self::parse_site_dm(cmd).filter(|(n, _)| (-360.0..=360.0).contains(n)) {
+            Some((n, echoed)) => {
+                self.longitude = Some(echoed);
+                let west = n.rem_euclid(360.0);
+                let longitude = if west > 180.0 { 360.0 - west } else { -west };
                 info!("Set observer longitude");
                 self.shared_position
                     .site_longitude
                     .store(Some(longitude), Ordering::Relaxed);
                 Self::get_success()
             }
-            None => Self::get_failure(),
+            None => {
+                warn!("Invalid longitude cmd: {}", cmd);
+                Self::get_failure()
+            }
         }
     }
 
     fn set_hours_to_utc(&mut self, cmd: &str) -> String {
-        if cmd.len() < 8 {
-            warn!("Unexpected tz length, cmd: {}", cmd);
-            return Self::get_failure();
-        }
-        let sign = if &cmd[3..4] == "-" { "+" } else { "-" };
-        let mut timezone = format!("{}{}", sign, &cmd[4..6]);
-        match &cmd[6..8] {
-            ".0" => timezone.push_str("00"),
-            ".2" => timezone.push_str("15"),
-            ".5" => timezone.push_str("30"),
-            ".8" => timezone.push_str("45"),
+        let body = cmd.get(3..).unwrap_or("").trim_end_matches('#');
+        let (sign, rest) = match body.as_bytes().first() {
+            Some(b'-') => ("+", &body[1..]),
+            Some(b'+') => ("-", &body[1..]),
             _ => {
-                warn!("Error parsing timezone: {}", &cmd[3..8]);
+                warn!("Unexpected tz cmd: {}", cmd);
                 return Self::get_failure();
             }
-        }
-        self.timezone = Some(timezone);
+        };
+        let (hours_s, frac) = rest.split_once('.').unwrap_or((rest, ""));
+        let mins = match frac {
+            "" | "0" | "00" => "00",
+            "2" | "3" | "25" => "15",
+            "5" | "50" => "30",
+            "8" | "75" => "45",
+            _ => {
+                warn!("Error parsing timezone: {}", body);
+                return Self::get_failure();
+            }
+        };
+        let Some(hours) = hours_s.parse::<u8>().ok().filter(|&h| h <= 23) else {
+            warn!("Error parsing timezone: {}", body);
+            return Self::get_failure();
+        };
+        self.timezone = Some(format!("{sign}{hours:02}{mins}"));
         Self::get_success()
     }
 
@@ -594,14 +692,10 @@ impl Lx200Controller {
         }
         if let (Some(timezone), Some(time)) = (self.timezone.take(), self.time.take()) {
             const FMT: &str = "%z%H:%M:%S%D";
-            let dtstr = timezone.clone() + &time + &cmd[3..11];
-            let datetime: Result<DateTime<FixedOffset>, _> = DateTime::parse_from_str(&dtstr, FMT);
-            match datetime {
+            let dtstr = timezone + &time + &cmd[3..11];
+            match DateTime::<FixedOffset>::parse_from_str(&dtstr, FMT) {
                 Ok(dt) => {
                     info!("Set date/time to {}", dt);
-                    self.datetime = dt;
-                    self.jnow_epoch =
-                        ((dt.year() as f64 + dt.ordinal0() as f64 / 365.0) * 10.0).round() / 10.0;
                     self.shared_position.site_date_ms.store(
                         Some(dt.with_timezone(&Utc).timestamp_millis()),
                         Ordering::Relaxed,
@@ -617,8 +711,12 @@ impl Lx200Controller {
     }
 
     fn get_hours_to_utc(&self) -> String {
-        let timezone = self.datetime.format("%z").to_string();
-        let sign = if &timezone[0..1] == "-" { "+" } else { "-" };
+        let timezone = Local::now().format("%z").to_string();
+        let sign = if timezone.starts_with('-') || timezone == "+0000" {
+            "+"
+        } else {
+            "-"
+        };
         let hours = &timezone[1..3];
         let partial = match &timezone[3..] {
             "15" => ".2",
@@ -630,19 +728,35 @@ impl Lx200Controller {
     }
 
     fn get_time(&self) -> String {
-        self.datetime.format("%H:%M:%S#").to_string()
+        Local::now().format("%H:%M:%S#").to_string()
     }
 
     fn get_date(&self) -> String {
-        self.datetime.format("%D#").to_string()
+        Local::now().format("%D#").to_string()
     }
 
     fn get_latitude(&self) -> String {
-        format!("{0}#", self.latitude)
+        if let Some(ref lat) = self.latitude {
+            return format!("{lat}#");
+        }
+        let formatted = self
+            .shared_position
+            .site_latitude
+            .load(Ordering::Relaxed)
+            .and_then(|lat| crate::mount::fmt_site_lat_dm(lat).ok());
+        format!("{}#", formatted.as_deref().unwrap_or("+00*00"))
     }
 
     fn get_longitude(&self) -> String {
-        format!("{0}#", self.longitude)
+        if let Some(ref lon) = self.longitude {
+            return format!("{lon}#");
+        }
+        let formatted = self
+            .shared_position
+            .site_longitude
+            .load(Ordering::Relaxed)
+            .and_then(|lon| crate::mount::fmt_site_lon_dm(lon).ok());
+        format!("{}#", formatted.as_deref().unwrap_or("000*00"))
     }
 
     fn get_distance_bars(&self) -> String {
@@ -690,33 +804,12 @@ impl Lx200Controller {
     }
 
     fn parse_coordinates(d: &str, m: &str, s: &str) -> Option<f64> {
-        let degrees: Result<i32, _> = d.parse();
-        let is_negative = match degrees {
-            Err(e) => {
-                warn!("Error parsing degrees: {:?}", e);
-                return None;
-            }
-            Ok(deg) => deg < 0 || d.trim_start().starts_with('-'),
-        };
-        let minutes: Result<i32, _> = m.parse();
-        match minutes {
-            Err(e) => {
-                warn!("Error parsing minutes: {:?}", e);
-                return None;
-            }
-            Ok(_) => {}
-        }
-        let seconds: Result<i32, _> = s.parse();
-        match seconds {
-            Err(e) => {
-                warn!("Error parsing seconds: {:?}", e);
-                return None;
-            }
-            Ok(_) => {}
-        }
-        let deg = degrees.unwrap().abs() as f64
-            + minutes.unwrap() as f64 / 60.0
-            + seconds.unwrap() as f64 / 3600.00;
+        let d = d.trim_start();
+        let degrees: i32 = d.parse().ok()?;
+        let minutes: u32 = m.parse().ok().filter(|&v| v < 60)?;
+        let seconds: u32 = s.parse().ok().filter(|&v| v < 60)?;
+        let is_negative = degrees < 0 || d.starts_with('-');
+        let deg = degrees.unsigned_abs() as f64 + minutes as f64 / 60.0 + seconds as f64 / 3600.0;
         Some(if is_negative { -deg } else { deg })
     }
 
@@ -733,135 +826,83 @@ impl Lx200Controller {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut buf_reader = BufReader::new(reader);
-        let mut buffer = Vec::new();
-
-        const ACK_CMD: [u8; 1] = [0x06];
-        const SKY_SAFARI_INIT: [u8; 3] = [b'$', b'$', b'$'];
-        const HASH: u8 = b'#';
-
-        loop {
-            if !is_running.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+        struct DisconnectGuard(Arc<std::sync::RwLock<Lx200Controller>>);
+        impl Drop for DisconnectGuard {
+            fn drop(&mut self) {
+                let mut ctrl = self.0.write().unwrap_or_else(|e| e.into_inner());
+                ctrl.active_connections = ctrl.active_connections.saturating_sub(1);
             }
-            buffer.clear();
+        }
 
-            loop {
-                let chunk = match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    buf_reader.fill_buf(),
-                )
-                .await
-                {
-                    Ok(Ok(c)) => c,
-                    Ok(Err(e)) => {
-                        match e.kind() {
-                            ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::ConnectionAborted => {
-                                debug!("Client disconnected: {:?}", e);
-                            }
-                            _ => {
-                                warn!("Error reading from stream: {:?}", e);
-                            }
-                        }
-                        return;
-                    }
-                    Err(_) => {
-                        debug!("Connection timed out waiting for data");
-                        return;
-                    }
-                };
+        {
+            let mut ctrl = controller.write().unwrap_or_else(|e| e.into_inner());
+            ctrl.on_new_connection();
+            ctrl.active_connections += 1;
+        }
+        let _disconnect_guard = DisconnectGuard(controller.clone());
 
-                if chunk.is_empty() {
+        let mut reader = reader;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+
+        while is_running.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                reader.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(0)) => {
                     debug!("Client closed connection");
                     return;
                 }
-
-                if buffer.is_empty() {
-                    if chunk[0] == ACK_CMD[0] {
-                        buf_reader.consume(1);
-                        debug!("Received ack command");
-                        controller.write().unwrap().is_stellarium = true;
-                        if let Err(e) = Self::process_output(&mut writer, "A".to_string()).await {
-                            warn!("Failed to send ack response: {:?}", e);
-                            return;
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    match e.kind() {
+                        ErrorKind::ConnectionReset
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::TimedOut => {
+                            debug!("Client disconnected: {:?}", e);
                         }
-                        continue;
+                        _ => {
+                            warn!("Error reading from stream: {:?}", e);
+                        }
                     }
-                    if chunk.len() >= 3 && &chunk[0..3] == SKY_SAFARI_INIT {
-                        buf_reader.consume(3);
-                        debug!("Received $$$");
-                        continue;
-                    }
-                }
-
-                let (found, consumed) = match memchr(HASH, chunk) {
-                    Some(i) => {
-                        buffer.extend_from_slice(&chunk[..=i]);
-                        (true, i + 1)
-                    }
-                    None => {
-                        buffer.extend_from_slice(chunk);
-                        (false, chunk.len())
-                    }
-                };
-
-                buf_reader.consume(consumed);
-
-                if buffer.len() > 1024 {
-                    warn!("Command buffer exceeded maximum size, disconnecting client");
                     return;
                 }
+                // Wake periodically only to re-check `is_running`; keep idle clients connected.
+                Err(_) => continue,
+            };
 
-                if found {
-                    break;
+            let (response, overflowed) = controller
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_bytes(&mut buffer, &chunk[..n]);
+
+            if !response.is_empty() {
+                if let Err(e) = writer.write_all(&response).await {
+                    warn!("Failed to send data to client: {:?}", e);
+                    return;
                 }
-
-                if buffer == ACK_CMD {
-                    debug!("Received ack command");
-                    buffer.clear();
-                    controller.write().unwrap().is_stellarium = true;
-                    if let Err(e) = Self::process_output(&mut writer, "A".to_string()).await {
-                        warn!("Failed to send ack response: {:?}", e);
-                        return;
-                    }
-                } else if buffer == SKY_SAFARI_INIT {
-                    debug!("Received $$$");
-                    buffer.clear();
+                if let Err(e) = writer.flush().await {
+                    warn!("Failed to flush data to client: {:?}", e);
+                    return;
                 }
             }
 
-            if buffer.len() == 1 {
-                continue;
-            }
-            let result = controller.write().unwrap().process_input(&buffer);
-            match result {
-                Some(res) => {
-                    debug!("Writing to client: {}", res);
-
-                    if let Err(e) = Self::process_output(&mut writer, res).await {
-                        warn!("Failed to send data to client: {:?}", e);
-                        return;
-                    }
-                }
-                None => {}
+            if overflowed {
+                return;
             }
         }
     }
 
-    async fn process_output<W>(writer: &mut W, output: String) -> std::io::Result<()>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        writer.write_all(output.as_bytes()).await?;
-        writer.flush().await?;
-        Ok(())
-    }
-
     fn process_input(&mut self, buffer: &[u8]) -> Option<String> {
-        let input = String::from_utf8_lossy(&buffer);
-        let in_data = input.as_ref();
+        if !buffer.is_ascii() {
+            warn!("Malformed non-ASCII input");
+            return None;
+        }
+        let in_data = std::str::from_utf8(buffer).ok()?;
         if let Some(command) = Self::extract_command(in_data) {
             match command {
                 "CM" => {
@@ -1089,6 +1130,8 @@ mod tests {
         assert_eq!(Lx200Controller::parse_coordinates("xx", "30", "00"), None);
         assert_eq!(Lx200Controller::parse_coordinates("01", "xx", "00"), None);
         assert_eq!(Lx200Controller::parse_coordinates("01", "30", "xx"), None);
+        assert_eq!(Lx200Controller::parse_coordinates("01", "60", "00"), None);
+        assert_eq!(Lx200Controller::parse_coordinates("01", "30", "-5"), None);
     }
 
     #[test]
@@ -1108,7 +1151,7 @@ mod tests {
     async fn test_get_ra_and_dec() {
         let (mut controller, position_arc) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
 
         let ra_j2000 = 1.5 * 15.0f64;
         let dec_j2000 = 30.5f64;
@@ -1129,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_dec_24_degrees() {
         let (mut controller, position_arc) = setup_controller().await;
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
 
         // Verify that +24° and -24° declination are not wrapped to 0
         {
@@ -1189,7 +1232,7 @@ mod tests {
     async fn test_set_ra_dec_slew_abort() {
         let (mut controller, position_arc) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
 
         let set_ra = controller.process_input(b":Sr10:30:00#");
         assert_eq!(set_ra.as_deref(), Some("1"));
@@ -1246,7 +1289,7 @@ mod tests {
     async fn test_set_ra_dec_sync() {
         let (mut controller, position_arc) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
 
         // Even with no target we should still return canned result
         let mut sync = controller.process_input(b":CM#");
@@ -1284,9 +1327,33 @@ mod tests {
     async fn test_set_get_location() {
         let (mut controller, position_arc) = setup_controller().await;
 
+        // Defaults use Meade '*' delimiter and reflect shared_position site coordinates when set.
+        assert_eq!(
+            controller.process_input(b":Gt#").as_deref(),
+            Some("+00*00#")
+        );
+        assert_eq!(
+            controller.process_input(b":Gg#").as_deref(),
+            Some("000*00#")
+        );
+        position_arc
+            .site_latitude
+            .store(Some(37.7667), Ordering::Relaxed);
+        position_arc
+            .site_longitude
+            .store(Some(-122.4167), Ordering::Relaxed);
+        assert_eq!(
+            controller.process_input(b":Gt#").as_deref(),
+            Some("+37*46#")
+        );
+        assert_eq!(
+            controller.process_input(b":Gg#").as_deref(),
+            Some("122*25#")
+        );
+
         let set_lat_n = controller.process_input(b":St+37:46#");
         assert_eq!(set_lat_n.as_deref(), Some("1"));
-        assert_eq!(controller.latitude, "+37:46");
+        assert_eq!(controller.latitude.as_deref(), Some("+37:46"));
         let lat_n = position_arc
             .site_latitude
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1295,7 +1362,7 @@ mod tests {
 
         let set_lat_s = controller.process_input(b":St-37:46#");
         assert_eq!(set_lat_s.as_deref(), Some("1"));
-        assert_eq!(controller.latitude, "-37:46");
+        assert_eq!(controller.latitude.as_deref(), Some("-37:46"));
         let lat_s = position_arc
             .site_latitude
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1305,7 +1372,7 @@ mod tests {
         // Less than 180 is West for longitude
         let set_lon_w = controller.process_input(b":Sg122:25#");
         assert_eq!(set_lon_w.as_deref(), Some("1"));
-        assert_eq!(controller.longitude, "122:25");
+        assert_eq!(controller.longitude.as_deref(), Some("122:25"));
         let lon_w = position_arc
             .site_longitude
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1315,7 +1382,7 @@ mod tests {
         // Longitude values are > 180 for East
         let set_lon_e = controller.process_input(b":Sg300:00#");
         assert_eq!(set_lon_e.as_deref(), Some("1"));
-        assert_eq!(controller.longitude, "300:00");
+        assert_eq!(controller.longitude.as_deref(), Some("300:00"));
         let lon_e = position_arc
             .site_longitude
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1333,50 +1400,48 @@ mod tests {
     async fn test_set_get_date_time_timezone() {
         let (mut controller, position_arc) = setup_controller().await;
 
-        // Since LX200 protocol involves passing hours to UTC, flip the sign
-        let set_time_to_utc = controller.process_input(b":SG+08.0#");
-        assert_eq!(set_time_to_utc.as_deref(), Some("1"));
-        assert_eq!(controller.timezone, Some("-0800".to_string()));
+        assert_eq!(controller.process_input(b":SG+08#").as_deref(), Some("1"));
+        assert_eq!(controller.timezone.as_deref(), Some("-0800"));
+        assert_eq!(
+            controller.process_input(b":SL10:30:00#").as_deref(),
+            Some("1")
+        );
 
-        let set_time = controller.process_input(b":SL10:30:00#");
-        assert_eq!(set_time.as_deref(), Some("1"));
-        assert_eq!(controller.time, Some("10:30:00".to_string()));
+        let epoch_before = controller.current_epoch();
+        assert_eq!(
+            controller.process_input(b":SC11/15/95#").as_deref(),
+            Some("1Updating Planetary Data# #")
+        );
+        assert!((controller.current_epoch() - epoch_before).abs() < 1e-6);
 
-        let set_date = controller.process_input(b":SC11/15/25#");
-        assert_eq!(set_date.as_deref(), Some("1Updating Planetary Data# #"));
-
-        // Pending time and timezone should be consumed
+        assert_eq!(controller.process_input(b":SG+08.0#").as_deref(), Some("1"));
+        assert_eq!(
+            controller.process_input(b":SL10:30:00#").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            controller.process_input(b":SC11/15/25#").as_deref(),
+            Some("1Updating Planetary Data# #")
+        );
         assert!(controller.timezone.is_none());
         assert!(controller.time.is_none());
 
-        // Check the controllers time
         let expected_dt = FixedOffset::west_opt(8 * 3600)
             .unwrap()
             .with_ymd_and_hms(2025, 11, 15, 10, 30, 0)
             .unwrap();
-        assert_eq!(controller.datetime, expected_dt);
-
-        // Check the SharedPositions time
-        {
-            let locked_position = &position_arc;
-            assert_eq!(
-                locked_position
-                    .site_date_ms
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                Some(expected_dt.timestamp_millis())
-            );
-        }
-
         assert_eq!(
-            controller.process_input(b":GL#").as_deref(),
-            Some("10:30:00#")
+            position_arc.site_date_ms.load(Ordering::Relaxed),
+            Some(expected_dt.timestamp_millis())
         );
-        assert_eq!(
-            controller.process_input(b":GC#").as_deref(),
-            Some("11/15/25#")
-        );
-        // Sign flip here as well to match the LX200 protocol
-        assert_eq!(controller.process_input(b":GG#").as_deref(), Some("+08.0#"));
+
+        // :GL#/:GC#/:GG# report live local clock rather than echoing frozen :SC.
+        let gl = controller.process_input(b":GL#").unwrap();
+        let gc = controller.process_input(b":GC#").unwrap();
+        let gg = controller.process_input(b":GG#").unwrap();
+        assert!(gl.len() == 9 && gl.ends_with('#'));
+        assert!(gc.len() == 9 && gc.ends_with('#') && gc != "11/15/25#");
+        assert!(gg.len() == 6 && gg.ends_with('#'));
     }
 
     // --- Tests for Remaining Get Commands ---
@@ -1466,7 +1531,7 @@ mod tests {
 
         let (mut controller, _) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
         let controller_arc = Arc::new(RwLock::new(controller));
 
         let (client, server) = tokio::io::duplex(1024);
@@ -1500,7 +1565,7 @@ mod tests {
 
         let (mut controller, _) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
         let controller_arc = Arc::new(RwLock::new(controller));
 
         let (client, server) = tokio::io::duplex(1024);
@@ -1554,7 +1619,7 @@ mod tests {
 
         let (mut controller, position_arc) = setup_controller().await;
         // Set epoch to J2000 for no change
-        controller.jnow_epoch = 2000.0;
+        controller.jnow_epoch_override = Some(2000.0);
         let controller_arc = Arc::new(RwLock::new(controller));
 
         // Set position in a block to release the lock at the end
@@ -1596,7 +1661,7 @@ mod tests {
     #[tokio::test]
     async fn test_stellarium_mode_no_precess() {
         let (mut controller, position_arc) = setup_controller().await;
-        controller.jnow_epoch = 2026.0;
+        controller.jnow_epoch_override = Some(2026.0);
         // Toggle is_stellarium directly as the ack command is tested separately
         controller.is_stellarium = true;
 
@@ -1648,5 +1713,108 @@ mod tests {
                 -30.0,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_stellarium_mode_reset_on_idle_or_skysafari_init() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (controller, _) = setup_controller().await;
+        let controller_arc = Arc::new(RwLock::new(controller));
+        let is_running = Arc::new(AtomicBool::new(true));
+
+        let run_once = |payload: &'static [u8]| {
+            let ctrl = controller_arc.clone();
+            let running = is_running.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(256);
+                let (sr, sw) = tokio::io::split(server);
+                let handle =
+                    tokio::spawn(Lx200Controller::handle_connection(ctrl, sr, sw, running));
+                client.write_all(payload).await.unwrap();
+                let mut buf = [0u8; 32];
+                let _ = client.read(&mut buf).await.unwrap();
+                client.shutdown().await.unwrap();
+                handle.await.unwrap();
+            }
+        };
+
+        // 0x06 sets is_stellarium and a rapid reconnect (< 5 s) without 0x06 preserves it.
+        run_once(b"\x06").await;
+        assert!(controller_arc.read().unwrap().is_stellarium);
+        run_once(b":GVP#").await;
+        assert!(controller_arc.read().unwrap().is_stellarium);
+
+        // Reconnecting > 5 s after last activity resets is_stellarium.
+        if let Some(past) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(6))
+        {
+            controller_arc.write().unwrap().last_activity = Some(past);
+            run_once(b":GVP#").await;
+            assert!(!controller_arc.read().unwrap().is_stellarium);
+        }
+
+        // SkySafari $$$ clears is_stellarium immediately even within 5 s (including fragmented $$$ + command).
+        run_once(b"\x06").await;
+        assert!(controller_arc.read().unwrap().is_stellarium);
+        {
+            let (mut client, server) = tokio::io::duplex(256);
+            let (sr, sw) = tokio::io::split(server);
+            let handle = tokio::spawn(Lx200Controller::handle_connection(
+                controller_arc.clone(),
+                sr,
+                sw,
+                is_running.clone(),
+            ));
+            client.write_all(b"$").await.unwrap();
+            tokio::task::yield_now().await;
+            client.write_all(b"$$:GVP#").await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = client.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"Lx200Server#");
+            client.shutdown().await.unwrap();
+            handle.await.unwrap();
+        }
+        assert!(!controller_arc.read().unwrap().is_stellarium);
+
+        // An active connection prevents idle reset even when last_activity is older than 5 s.
+        if let Some(past) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10))
+        {
+            let (mut client1, server1) = tokio::io::duplex(256);
+            let (sr1, sw1) = tokio::io::split(server1);
+            let h1 = tokio::spawn(Lx200Controller::handle_connection(
+                controller_arc.clone(),
+                sr1,
+                sw1,
+                is_running.clone(),
+            ));
+            client1.write_all(b"\x06").await.unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(client1.read(&mut buf).await.unwrap(), 1);
+            controller_arc.write().unwrap().last_activity = Some(past);
+            run_once(b":GVP#").await;
+            assert!(controller_arc.read().unwrap().is_stellarium);
+            client1.shutdown().await.unwrap();
+            h1.await.unwrap();
+        }
+
+        let mut ctrl = controller_arc.write().unwrap();
+        assert_eq!(
+            ctrl.process_client_data(b"\x06").as_deref(),
+            Some(&b"A"[..])
+        );
+        assert!(ctrl.is_stellarium);
+        assert_eq!(ctrl.process_client_data(b"$$$").as_deref(), Some(&b""[..]));
+        assert!(!ctrl.is_stellarium);
+        assert_eq!(
+            ctrl.process_client_data(b":Sd+45\xdf30:00#").as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            ctrl.process_client_data(":St+37°46#".as_bytes()).as_deref(),
+            Some(&b"1"[..])
+        );
+        assert!(ctrl.process_input(b":Sr\xff\xff:00:00#").is_none());
+        assert!(ctrl.process_client_data(&[b'x'; 1025]).is_none());
     }
 }

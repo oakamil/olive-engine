@@ -22,8 +22,10 @@ use crate::alpaca_server::AlpacaServer;
 use crate::mount::{
     MountHandle, MountNotice, MountTelemetry, MountUiState, TrackingRate, transport_sky_coord,
 };
+#[cfg(not(target_os = "android"))]
+use crate::telescope_server::Lx200Telescope;
 use crate::telescope_server::{
-    Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
+    J2000_EPOCH, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
 use crate::{CameraConfig, CameraTrait, CameraType};
 use olive_imu::MotionState;
@@ -44,7 +46,6 @@ const MAX_VIRTUAL_EXPOSURE_US: u32 = 3_000_000;
 const GAIN_ADJUST_THROTTLE_MS: u64 = 10_000;
 const COINCIDENT_COORD_EPS_DEG: f64 = 1e-9;
 const POLLING_INTERVAL: Duration = Duration::from_millis(33);
-const J2000_EPOCH: f64 = 2000.0;
 const EPOCH_PRECESSION_EPS: f64 = 1e-3;
 const MAX_SYNC_FAILED_ATTEMPTS: u8 = 3;
 const ZOOM_CHANGE_EPS: f32 = 0.05;
@@ -573,6 +574,14 @@ impl Engine {
         );
         let config_fov = config.initial_fov.map(|f| f as f64);
         let shared_position = Arc::new(SharedPosition::default());
+        if let Ok(state) = engine_state.read() {
+            shared_position
+                .site_latitude
+                .store(state.client_latitude, Ordering::Relaxed);
+            shared_position
+                .site_longitude
+                .store(state.client_longitude, Ordering::Relaxed);
+        }
         let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
         let timescale = Arc::new(
@@ -581,6 +590,7 @@ impl Engine {
                 .expect("Failed to initialize Timescale"),
         );
 
+        #[allow(unused_mut)]
         let mut server = Lx200WifiTelescope::new(
             shared_position.clone(),
             is_running.clone(),
@@ -594,30 +604,35 @@ impl Engine {
             is_running.clone(),
             alpaca_fd_receiver,
         );
-        let (telescope_server_handle, alpaca_server_handle) = if let Some(ref h) = rt_handle {
-            let t_handle = h.spawn(async move {
+        #[cfg(not(target_os = "android"))]
+        let telescope_server_handle = if let Some(ref h) = rt_handle {
+            Some(h.spawn(async move {
                 if let Err(e) = server.serve_requests().await {
                     error!("Telescope server error: {}", e);
                 }
-            });
-            let a_handle = h.spawn(async move {
-                if let Err(e) = alpaca_server.serve_requests().await {
-                    error!("Alpaca server error: {}", e);
-                }
-            });
-            (t_handle, a_handle)
+            }))
         } else {
-            let t_handle = tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 if let Err(e) = server.serve_requests().await {
                     error!("Telescope server error: {}", e);
                 }
-            });
-            let a_handle = tokio::spawn(async move {
+            }))
+        };
+        #[cfg(target_os = "android")]
+        let telescope_server_handle = None;
+
+        let alpaca_server_handle = if let Some(ref h) = rt_handle {
+            h.spawn(async move {
                 if let Err(e) = alpaca_server.serve_requests().await {
                     error!("Alpaca server error: {}", e);
                 }
-            });
-            (t_handle, a_handle)
+            })
+        } else {
+            tokio::spawn(async move {
+                if let Err(e) = alpaca_server.serve_requests().await {
+                    error!("Alpaca server error: {}", e);
+                }
+            })
         };
 
         let clear_stacker = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -891,7 +906,7 @@ impl Engine {
             shared_result: Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())),
             is_running,
             clear_stacker,
-            telescope_server_handle: Some(telescope_server_handle),
+            telescope_server_handle,
             alpaca_server_handle: Some(alpaca_server_handle),
             rt_handle,
             lx200_controller,

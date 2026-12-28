@@ -1132,7 +1132,7 @@ fn fmt_dec_dms(dec_deg: f64) -> IoResult<String> {
     ))
 }
 
-fn fmt_site_lat_dm(lat_deg: f64) -> IoResult<String> {
+pub(crate) fn fmt_site_lat_dm(lat_deg: f64) -> IoResult<String> {
     if !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
         return Err(Error::new(ErrorKind::InvalidInput, "Invalid latitude"));
     }
@@ -1150,7 +1150,7 @@ fn fmt_site_lat_dm(lat_deg: f64) -> IoResult<String> {
     ))
 }
 
-fn fmt_site_lon_dm(lon_deg: f64) -> IoResult<String> {
+pub(crate) fn fmt_site_lon_dm(lon_deg: f64) -> IoResult<String> {
     if !lon_deg.is_finite() {
         return Err(Error::new(ErrorKind::InvalidInput, "Invalid longitude"));
     }

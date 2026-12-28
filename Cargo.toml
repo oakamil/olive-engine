@@ -23,7 +23,6 @@ ndarray = "0.17"
 
 async-trait = "0.1"
 chrono = "0.4"
-memchr = "2.7"
 serde = { version = "1.0.228", features = ["derive"] }
 hyper = "1"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
