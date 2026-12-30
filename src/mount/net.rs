@@ -23,11 +23,13 @@ pub const MOUNT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MOUNT_CONNECT_POLL_SLICE: Duration = Duration::from_millis(150);
 /// Unified 3.0 s total I/O budget across all mount protocols (matches SkySafari's default).
 pub(super) const MOUNT_IO_TIMEOUT: Duration = Duration::from_secs(3);
-/// Per-attempt timeout for retryable half-duplex AUX exchanges (`6 × 500 ms = 3.0 s`),
-/// cancel-check read slice for TCP/UDP waits, and single-attempt bounded `abort()` (`<= 1.0 s`).
+/// Per-attempt timeout for retryable half-duplex AUX exchanges (`6 × 500 ms = 3.0 s`)
+/// and single-attempt bounded `abort()` (`<= 1.0 s`).
 pub(super) const MOUNT_IO_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) const MOUNT_IO_MAX_ATTEMPTS: usize =
     (MOUNT_IO_TIMEOUT.as_millis() / MOUNT_IO_ATTEMPT_TIMEOUT.as_millis()) as usize;
+/// Cancel-check read slice for TCP/UDP waits (`<= 100 ms` teardown latency).
+const CANCEL_READ_SLICE: Duration = Duration::from_millis(100);
 /// Minimum non-zero socket timeout passed to `SO_RCVTIMEO` (POSIX treats `0` as infinite block).
 pub(super) const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 const TCP_DRAIN_MAX_CHUNKS: usize = 16;
@@ -37,7 +39,7 @@ const INITIAL_HASH_BUF_CAP: usize = 32;
 const MAX_HASH_REPLY_LEN: usize = 128;
 
 #[derive(Default)]
-pub(super) struct CancelSignal {
+pub(crate) struct CancelSignal {
     shutdown_requested: AtomicBool,
     suspend_desired: AtomicBool,
     config_gen: AtomicU64,
@@ -49,7 +51,7 @@ impl CancelSignal {
     }
 
     /// Marks shutdown requested, returning `true` if shutdown had already been requested.
-    pub(super) fn request_shutdown(&self) -> bool {
+    pub(crate) fn request_shutdown(&self) -> bool {
         self.shutdown_requested.swap(true, Ordering::AcqRel)
     }
 
@@ -76,7 +78,7 @@ impl MountCancel {
         Self(None)
     }
 
-    pub(super) fn from_signal(signal: &Arc<CancelSignal>) -> Self {
+    pub(crate) fn from_signal(signal: &Arc<CancelSignal>) -> Self {
         let expected_gen = signal.config_gen.load(Ordering::Acquire);
         Self(Some((signal.clone(), expected_gen)))
     }
@@ -115,13 +117,13 @@ pub type UdpConnector = Arc<dyn Fn(&str, u16) -> IoResult<UdpSocket> + Send + Sy
 pub type SerialConnector =
     Arc<dyn Fn(&str, u32, &MountCancel) -> IoResult<Box<dyn ByteTransport>> + Send + Sync>;
 
-pub(super) struct TcpTransport {
+pub(crate) struct TcpTransport {
     stream: TcpStream,
     last_read_timeout: Option<Duration>,
 }
 
 impl TcpTransport {
-    pub(super) fn new(stream: TcpStream) -> Self {
+    pub(crate) fn new(stream: TcpStream) -> Self {
         Self {
             stream,
             last_read_timeout: None,
@@ -255,7 +257,7 @@ fn poll_read_cancellable(
         if rem.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut, timeout_msg));
         }
-        let slice = rem.min(MOUNT_IO_ATTEMPT_TIMEOUT).max(MIN_SOCKET_TIMEOUT);
+        let slice = rem.min(CANCEL_READ_SLICE).max(MIN_SOCKET_TIMEOUT);
         match io.read_timeout(dst, slice) {
             Ok(0) => {
                 return Err(Error::new(
@@ -274,7 +276,7 @@ fn poll_read_cancellable(
     }
 }
 
-pub(super) fn read_exact_cancellable(
+pub(crate) fn read_exact_cancellable(
     io: &mut dyn ByteTransport,
     buf: &mut [u8],
     total_timeout: Duration,
@@ -295,7 +297,7 @@ pub(super) fn read_exact_cancellable(
     Ok(())
 }
 
-pub(super) fn read_until_hash_cancellable(
+pub(crate) fn read_until_hash_cancellable(
     io: &mut dyn ByteTransport,
     total_timeout: Duration,
     skip_leading_hash: bool,
@@ -323,7 +325,7 @@ pub(super) fn read_until_hash_cancellable(
 
 /// Non-blockingly drains unread RX bytes and shuts down a TCP stream so BSD/Darwin/Linux
 /// emits a clean TCP `FIN` rather than a `RST` when the socket is dropped.
-pub(super) fn close_tcp_cleanly(stream: &mut TcpStream) {
+pub(crate) fn close_tcp_cleanly(stream: &mut TcpStream) {
     let _ = drain_tcp_stream(stream, false);
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -427,8 +429,13 @@ pub fn connect_socket_cancellable(
     Ok(())
 }
 
-/// Default cancellable TCP connector used by `olive-engine` and mobile fallbacks.
-pub fn connect_tcp_default(host: &str, port: u16, cancel: &MountCancel) -> IoResult<TcpStream> {
+/// Default cancellable TCP connector with a caller-specified connect timeout.
+pub fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: &MountCancel,
+) -> IoResult<TcpStream> {
     if cancel.is_cancelled() {
         return Err(cancelled_err());
     }
@@ -439,7 +446,7 @@ pub fn connect_tcp_default(host: &str, port: u16, cancel: &MountCancel) -> IoRes
         }
         let attempt = (|| -> IoResult<TcpStream> {
             let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-            connect_socket_cancellable(&sock, addr, MOUNT_CONNECT_TIMEOUT, cancel)?;
+            connect_socket_cancellable(&sock, addr, timeout, cancel)?;
             Ok(TcpStream::from(sock))
         })();
         match attempt {
@@ -454,6 +461,11 @@ pub fn connect_tcp_default(host: &str, port: u16, cancel: &MountCancel) -> IoRes
     }
     Err(last_err
         .unwrap_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "No socket address resolved")))
+}
+
+/// Default cancellable TCP connector used by `olive-engine` and mobile fallbacks.
+pub fn connect_tcp_default(host: &str, port: u16, cancel: &MountCancel) -> IoResult<TcpStream> {
+    connect_tcp_with_timeout(host, port, MOUNT_CONNECT_TIMEOUT, cancel)
 }
 
 /// Binds a `socket2::Socket` to an ephemeral local port matching `remote`'s family and `connect`s it.

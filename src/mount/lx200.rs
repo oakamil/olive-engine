@@ -100,10 +100,10 @@ impl Lx200Mount {
     ) -> IoResult<Self> {
         let product = probe_gvp(&mut *io, &cancel)?;
         if let Some(ref p) = product
-            && p.eq_ignore_ascii_case("lx200server")
+            && p.eq_ignore_ascii_case(crate::telescope_server::LX200_PRODUCT_NAME)
         {
             return Err(Error::other(
-                "Refusing to connect to Olive's own Lx200Server",
+                "Refusing to connect to Olive's own LX200 server",
             ));
         }
 
@@ -886,7 +886,7 @@ impl MountDriver for Lx200Mount {
     }
 }
 
-fn ok_or_timeout<T>(res: IoResult<T>) -> IoResult<Option<T>> {
+pub(crate) fn ok_or_timeout<T>(res: IoResult<T>) -> IoResult<Option<T>> {
     match res {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == ErrorKind::TimedOut => Ok(None),
@@ -894,7 +894,7 @@ fn ok_or_timeout<T>(res: IoResult<T>) -> IoResult<Option<T>> {
     }
 }
 
-fn sleep_cancellable_on(cancel: &MountCancel, dur: Duration) -> IoResult<()> {
+pub(crate) fn sleep_cancellable_on(cancel: &MountCancel, dur: Duration) -> IoResult<()> {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
@@ -909,7 +909,10 @@ fn sleep_cancellable_on(cancel: &MountCancel, dur: Duration) -> IoResult<()> {
     Ok(())
 }
 
-fn probe_gvp(io: &mut dyn ByteTransport, cancel: &MountCancel) -> IoResult<Option<String>> {
+pub(crate) fn probe_gvp(
+    io: &mut dyn ByteTransport,
+    cancel: &MountCancel,
+) -> IoResult<Option<String>> {
     for attempt in 0..2 {
         if cancel.is_cancelled() {
             return Err(cancelled_err());
@@ -1082,7 +1085,7 @@ fn parse_sexagesimal(raw: &[u8]) -> IoResult<(bool, f64)> {
     Ok((neg, val))
 }
 
-fn parse_ra_deg(raw: &[u8]) -> IoResult<f64> {
+pub(crate) fn parse_ra_deg(raw: &[u8]) -> IoResult<f64> {
     let (neg, hours) = parse_sexagesimal(raw)?;
     if neg || !(0.0..=24.0).contains(&hours) {
         return Err(invalid_data("LX200 RA out of range"));
@@ -1090,7 +1093,7 @@ fn parse_ra_deg(raw: &[u8]) -> IoResult<f64> {
     Ok((hours * 15.0).rem_euclid(360.0))
 }
 
-fn parse_dec_deg(raw: &[u8]) -> IoResult<f64> {
+pub(crate) fn parse_dec_deg(raw: &[u8]) -> IoResult<f64> {
     let (neg, mag) = parse_sexagesimal(raw)?;
     if mag > 90.0 + 1e-6 {
         return Err(invalid_data("LX200 Dec out of range"));
@@ -1099,7 +1102,7 @@ fn parse_dec_deg(raw: &[u8]) -> IoResult<f64> {
     Ok(dec.clamp(-90.0, 90.0))
 }
 
-fn fmt_ra_hms(ra_deg: f64) -> IoResult<String> {
+pub(crate) fn fmt_ra_hms(ra_deg: f64) -> IoResult<String> {
     if !ra_deg.is_finite() {
         return Err(Error::new(ErrorKind::InvalidInput, "Non-finite RA"));
     }
@@ -1112,7 +1115,7 @@ fn fmt_ra_hms(ra_deg: f64) -> IoResult<String> {
     ))
 }
 
-fn fmt_dec_dms(dec_deg: f64) -> IoResult<String> {
+pub(crate) fn fmt_dec_dms(dec_deg: f64) -> IoResult<String> {
     if !dec_deg.is_finite() {
         return Err(Error::new(ErrorKind::InvalidInput, "Non-finite Dec"));
     }
@@ -1514,10 +1517,10 @@ mod tests {
                 .any(|c| c == ":AP#" || c == ":AA#")
         );
 
-        // Self-connect to Olive's own `Lx200Server` is rejected.
+        // Self-connect to Olive's own LX200 server is rejected.
         let (self_port, _) = spawn_mock_lx200(Arc::new(|cmd, s| {
             if cmd == b":GVP#" {
-                s.write_all(b"Lx200Server#").unwrap();
+                s.write_all(b"Olive#").unwrap();
             }
         }));
         assert!(Lx200Mount::connect("127.0.0.1", self_port, None, MountCancel::never()).is_err());

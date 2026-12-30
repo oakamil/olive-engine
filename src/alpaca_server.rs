@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::io::Error as IoError;
 use std::net::{Ipv6Addr, SocketAddr, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
-use std::os::unix::io::FromRawFd;
+use std::os::fd::OwnedFd;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -32,6 +32,7 @@ use starfield::time::Timescale;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{Mutex, mpsc::Receiver},
+    task::JoinSet,
     time::timeout,
 };
 use tower::ServiceExt;
@@ -77,7 +78,7 @@ pub struct AlpacaServer {
     connected: Arc<AtomicBool>,
     target_ra: Arc<AtomicOptionF64>,
     target_dec: Arc<AtomicOptionF64>,
-    fd_receiver: Arc<Mutex<Option<Receiver<i32>>>>,
+    fd_receiver: Arc<Mutex<Option<Receiver<OwnedFd>>>>,
 }
 
 impl AlpacaServer {
@@ -87,7 +88,7 @@ impl AlpacaServer {
         engine_state: Arc<RwLock<EngineStateData>>,
         timescale: Arc<Timescale>,
         is_running: Arc<AtomicBool>,
-        fd_receiver: Option<Receiver<i32>>,
+        fd_receiver: Option<Receiver<OwnedFd>>,
     ) -> Self {
         Self {
             shared_position,
@@ -123,10 +124,30 @@ impl AlpacaServer {
             .with_state(self.clone())
     }
 
-    /// Spawns the UDP discovery listener and HTTP REST server.
+    fn spawn_http_connection(tasks: &mut JoinSet<()>, app: &Router, stream: TcpStream) {
+        while tasks.try_join_next().is_some() {}
+        let io = TokioIo::new(stream);
+        let app_clone = app.clone();
+        tasks.spawn(async move {
+            let hyper_service = service_fn(move |req: HyperRequest<Incoming>| {
+                debug!("Alpaca HTTP Request: {} {}", req.method(), req.uri());
+                let req = req.map(Body::new);
+                app_clone.clone().oneshot(req)
+            });
+            if let Err(err) = http1::Builder::new()
+                .serve_connection(io, hyper_service)
+                .await
+            {
+                error!("Alpaca serve_connection error: {}", err);
+            }
+        });
+    }
+
+    /// Spawns the UDP discovery listener and HTTP REST server (aborted together on drop).
     pub async fn serve_requests(&self) -> Result<(), Box<dyn Error + 'static>> {
+        let mut tasks = JoinSet::new();
         let discovery_running = self.is_running.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             if let Err(e) = run_discovery_server(discovery_running).await {
                 error!("Alpaca discovery server error: {}", e);
             }
@@ -138,37 +159,28 @@ impl AlpacaServer {
         if let Some(mut rx) = fd_receiver_opt {
             debug!("Running Alpaca REST API via Kotlin FDs");
             while let Some(fd) = rx.recv().await {
-                debug!("Alpaca received FD {} from Kotlin", fd);
-                let std_stream = unsafe { StdTcpStream::from_raw_fd(fd) };
+                let std_stream = StdTcpStream::from(fd);
                 if let Err(e) = std_stream.set_nonblocking(true) {
                     error!("Failed to set FD nonblocking: {}", e);
                     continue;
                 }
                 if let Ok(stream) = TcpStream::from_std(std_stream) {
-                    let io = TokioIo::new(stream);
-                    let app_clone = app.clone();
-                    tokio::spawn(async move {
-                        let hyper_service = service_fn(move |req: HyperRequest<Incoming>| {
-                            debug!("Alpaca HTTP Request: {} {}", req.method(), req.uri());
-                            let req = req.map(Body::new);
-                            app_clone.clone().oneshot(req)
-                        });
-                        if let Err(err) = http1::Builder::new()
-                            .serve_connection(io, hyper_service)
-                            .await
-                        {
-                            error!("Alpaca serve_connection error: {}", err);
-                        }
-                    });
+                    Self::spawn_http_connection(&mut tasks, &app, stream);
                 }
             }
+            while tasks.join_next().await.is_some() {}
         } else {
             let listener = bind_dual_stack_tcp(ALPACA_PORT)?;
             info!(
                 "Running Alpaca REST API on: {:?}",
                 listener.local_addr().ok()
             );
-            axum::serve(listener, app).await?;
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => Self::spawn_http_connection(&mut tasks, &app, stream),
+                    Err(e) => error!("Alpaca accept error: {}", e),
+                }
+            }
         }
 
         Ok(())

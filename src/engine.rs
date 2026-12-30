@@ -3,6 +3,7 @@
 
 use std::f64::consts::TAU;
 use std::mem::replace;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
 use std::{
     sync::{Arc, RwLock},
@@ -22,10 +23,8 @@ use crate::alpaca_server::AlpacaServer;
 use crate::mount::{
     MountHandle, MountNotice, MountTelemetry, MountUiState, TrackingRate, transport_sky_coord,
 };
-#[cfg(not(target_os = "android"))]
-use crate::telescope_server::Lx200Telescope;
 use crate::telescope_server::{
-    J2000_EPOCH, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
+    J2000_EPOCH, Lx200Telescope, Lx200WifiTelescope, SharedPosition, TargetOp, precess_coordinates,
 };
 use crate::{CameraConfig, CameraTrait, CameraType};
 use olive_imu::MotionState;
@@ -322,6 +321,8 @@ pub struct EngineStateData {
     pub sync_failure_seq: u32,
     /// Reason for the most recent target sync (`Align`) failure.
     pub sync_failure_reason: Option<SyncFailureReason>,
+    /// Display label for an active External LX200 E-Finder (`:GVP#` name or `"host:port"`).
+    pub external_finder_label: Option<String>,
 }
 
 impl Default for EngineStateData {
@@ -380,6 +381,7 @@ impl Default for EngineStateData {
             mount_clear_dispatched: false,
             sync_failure_seq: 0,
             sync_failure_reason: None,
+            external_finder_label: None,
         }
     }
 }
@@ -421,6 +423,11 @@ impl EngineStateData {
         self.offset_alt = None;
         self.offset_az = None;
         self.offset_angle = None;
+    }
+
+    pub(crate) fn record_sync_failure(&mut self, reason: SyncFailureReason) {
+        self.sync_failure_seq = self.sync_failure_seq.saturating_add(1);
+        self.sync_failure_reason = Some(reason);
     }
 }
 
@@ -476,10 +483,8 @@ pub struct Engine {
 
     shared_position: Arc<SharedPosition>,
     pub telescope_server_handle: Option<tokio::task::JoinHandle<()>>,
-    pub lx200_controller:
-        std::sync::Arc<std::sync::RwLock<crate::telescope_server::Lx200Controller>>,
     pub alpaca_server_handle: Option<tokio::task::JoinHandle<()>>,
-    pub rt_handle: Option<tokio::runtime::Handle>,
+    polling_task_handle: Option<tokio::task::JoinHandle<()>>,
     target_pixel: Option<(f64, f64)>,
     target_pixel_key: String,
     storage: Option<Arc<dyn olive_imu::storage::PersistentStorage>>,
@@ -496,9 +501,598 @@ pub struct Engine {
     mount_handle: Arc<MountHandle>,
 }
 
-fn angle_diff_deg(a: f64, b: f64) -> f64 {
+pub(crate) fn angle_diff_deg(a: f64, b: f64) -> f64 {
     let diff = (a - b).rem_euclid(360.0);
     if diff > 180.0 { diff - 360.0 } else { diff }
+}
+
+pub(crate) enum PointingSource {
+    Fused {
+        solver: Arc<olive_solve::FusedSolver>,
+        clear_stacker: Arc<std::sync::atomic::AtomicBool>,
+    },
+    ExternalFinder {
+        shared: Arc<crate::efinder::EfinderShared>,
+        cmd_tx: std::sync::mpsc::Sender<crate::efinder::EfinderWireCmd>,
+    },
+}
+
+/// Detached TCP client socket channels handed off from Android's `OliveService`.
+pub struct ServerFdReceivers {
+    pub lx200: Receiver<OwnedFd>,
+    pub alpaca: Receiver<OwnedFd>,
+}
+
+pub(crate) struct RuntimeServices {
+    pub shared_position: Arc<SharedPosition>,
+    pub timescale: Arc<Timescale>,
+    pub is_running: Arc<std::sync::atomic::AtomicBool>,
+    pub telescope_server_handle: tokio::task::JoinHandle<()>,
+    pub alpaca_server_handle: tokio::task::JoinHandle<()>,
+    pub polling_task_handle: tokio::task::JoinHandle<()>,
+    pub mount_handle: Arc<MountHandle>,
+}
+
+fn clear_pending_sync_in(shared_position: &SharedPosition) -> bool {
+    shared_position
+        .target_op
+        .compare_exchange(
+            Some(TargetOp::Sync),
+            None,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Drains UI target/clear requests and external LX200/Alpaca `TargetOp::{Abort, Slew}` (and in
+/// External E-Finder mode, UI/external `Sync` requests). Returns `true` when any UI target/clear
+/// request invalidated an in-progress camera sync.
+fn drain_target_commands(
+    engine_state: &RwLock<EngineStateData>,
+    shared_pos: &SharedPosition,
+    mount_handle: &MountHandle,
+    timescale: &Timescale,
+    efinder: Option<(
+        bool,
+        &std::sync::mpsc::Sender<crate::efinder::EfinderWireCmd>,
+    )>,
+) -> bool {
+    let mut reset_active_sync = false;
+
+    if let Ok(mut st) = engine_state.write() {
+        if st.requested_target_clear {
+            st.set_target(None);
+            st.requested_target_clear = false;
+            let already_dispatched = replace(&mut st.mount_clear_dispatched, false);
+            reset_active_sync = true;
+            clear_pending_sync_in(shared_pos);
+            if mount_handle.is_enabled() {
+                if !already_dispatched {
+                    mount_handle.clear_target();
+                }
+                let slewing = mount_handle.is_goto_active() || mount_handle.is_physically_slewing();
+                shared_pos.is_slewing.store(slewing, Ordering::Release);
+            } else if let Some((true, cmd_tx)) = efinder {
+                let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Abort);
+            }
+        }
+
+        if let (Some(ra), Some(dec)) = (st.requested_target_ra, st.requested_target_dec) {
+            let epoch = st.requested_target_epoch.unwrap_or(J2000_EPOCH);
+            let rate = if st.requested_target_lunar {
+                TrackingRate::Lunar
+            } else {
+                TrackingRate::Sidereal
+            };
+            let (ra_j2000, dec_j2000) = if (epoch - J2000_EPOCH).abs() > EPOCH_PRECESSION_EPS {
+                precess_coordinates(ra, dec, epoch, J2000_EPOCH, timescale)
+            } else {
+                (ra, dec)
+            };
+            st.set_target(Some((ra_j2000, dec_j2000)));
+            st.requested_target_ra = None;
+            st.requested_target_dec = None;
+            st.requested_target_epoch = None;
+            st.requested_target_lunar = false;
+            st.mount_clear_dispatched = false;
+            reset_active_sync = true;
+            clear_pending_sync_in(shared_pos);
+            if mount_handle.is_enabled() {
+                mount_handle.goto_with_rate(ra_j2000, dec_j2000, rate);
+                shared_pos.is_slewing.store(true, Ordering::Release);
+            } else if let Some((true, cmd_tx)) = efinder {
+                let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Slew(ra_j2000, dec_j2000));
+            }
+            info!(
+                "Engine received UI target request: RA={}, Dec={}, rate={:?}",
+                ra, dec, rate
+            );
+        }
+
+        if let Some((connected, cmd_tx)) = efinder
+            && st.requested_sync
+        {
+            st.requested_sync = false;
+            let coords = st
+                .requested_sync_coords
+                .take()
+                .or(st.target_ra.zip(st.target_dec));
+            if let Some((s_ra, s_dec)) = coords {
+                if connected {
+                    let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Sync(s_ra, s_dec));
+                } else {
+                    st.record_sync_failure(SyncFailureReason::SolveFailed);
+                }
+            }
+        }
+    }
+
+    let target_op = shared_pos.target_op.load(Ordering::Acquire);
+    let target_ra = shared_pos.target_ra.load(Ordering::Relaxed);
+    let target_dec = shared_pos.target_dec.load(Ordering::Relaxed);
+
+    if target_op == Some(TargetOp::Abort) {
+        if let Ok(mut st) = engine_state.write() {
+            st.set_target(None);
+        }
+        if mount_handle.is_enabled() {
+            mount_handle.abort_if_active();
+            mount_handle.clear_target();
+        } else if let Some((true, cmd_tx)) = efinder {
+            let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Abort);
+        }
+        let _ = shared_pos.target_op.compare_exchange(
+            Some(TargetOp::Abort),
+            None,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        shared_pos.is_slewing.store(false, Ordering::Release);
+    } else if target_op == Some(TargetOp::Slew)
+        && let (Some(t_ra), Some(t_dec)) = (target_ra, target_dec)
+    {
+        if let Ok(mut st) = engine_state.write() {
+            st.set_target(Some((t_ra, t_dec)));
+            st.requested_target_clear = false;
+            st.mount_clear_dispatched = false;
+            if mount_handle.is_enabled() {
+                mount_handle.goto(t_ra, t_dec);
+            } else if let Some((true, cmd_tx)) = efinder {
+                let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Slew(t_ra, t_dec));
+            }
+        }
+        if shared_pos
+            .target_op
+            .compare_exchange(
+                Some(TargetOp::Slew),
+                None,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            shared_pos.target_ra.store(None, Ordering::Relaxed);
+            shared_pos.target_dec.store(None, Ordering::Relaxed);
+            if mount_handle.is_enabled() {
+                shared_pos.is_slewing.store(true, Ordering::Release);
+            }
+        }
+    } else if let Some((connected, cmd_tx)) = efinder
+        && target_op == Some(TargetOp::Sync)
+        && let (Some(s_ra), Some(s_dec)) = (target_ra, target_dec)
+        && clear_pending_sync_in(shared_pos)
+    {
+        if connected {
+            let _ = cmd_tx.send(crate::efinder::EfinderWireCmd::Sync(s_ra, s_dec));
+        } else if let Ok(mut st) = engine_state.write() {
+            st.record_sync_failure(SyncFailureReason::SolveFailed);
+        }
+    }
+
+    reset_active_sync
+}
+
+pub(crate) async fn spawn_runtime_services(
+    engine_state: Arc<RwLock<EngineStateData>>,
+    rt_handle: Option<tokio::runtime::Handle>,
+    fd_receivers: Option<ServerFdReceivers>,
+    pointing_source: PointingSource,
+) -> RuntimeServices {
+    let shared_position = Arc::new(SharedPosition::default());
+    if let Ok(state) = engine_state.read() {
+        shared_position
+            .site_latitude
+            .store(state.client_latitude, Ordering::Relaxed);
+        shared_position
+            .site_longitude
+            .store(state.client_longitude, Ordering::Relaxed);
+    }
+    let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let timescale = Arc::new(
+        spawn_blocking(Timescale::default)
+            .await
+            .expect("Failed to initialize Timescale"),
+    );
+
+    let (lx200_fd_rx, alpaca_fd_rx) = match fd_receivers {
+        Some(r) => (Some(r.lx200), Some(r.alpaca)),
+        None => (None, None),
+    };
+
+    let mut server = Lx200WifiTelescope::new(
+        shared_position.clone(),
+        is_running.clone(),
+        timescale.clone(),
+        lx200_fd_rx,
+    );
+    let alpaca_server = AlpacaServer::new(
+        shared_position.clone(),
+        engine_state.clone(),
+        timescale.clone(),
+        is_running.clone(),
+        alpaca_fd_rx,
+    );
+    let telescope_server_handle = if let Some(ref h) = rt_handle {
+        h.spawn(async move {
+            if let Err(e) = server.serve_requests().await {
+                error!("Telescope server error: {}", e);
+            }
+        })
+    } else {
+        tokio::spawn(async move {
+            if let Err(e) = server.serve_requests().await {
+                error!("Telescope server error: {}", e);
+            }
+        })
+    };
+
+    let alpaca_server_handle = if let Some(ref h) = rt_handle {
+        h.spawn(async move {
+            if let Err(e) = alpaca_server.serve_requests().await {
+                error!("Alpaca server error: {}", e);
+            }
+        })
+    } else {
+        tokio::spawn(async move {
+            if let Err(e) = alpaca_server.serve_requests().await {
+                error!("Alpaca server error: {}", e);
+            }
+        })
+    };
+
+    let lx200_abort = telescope_server_handle.abort_handle();
+    let alpaca_abort = alpaca_server_handle.abort_handle();
+    let mount_handle = MountHandle::start(timescale.clone(), None);
+
+    let engine_state_clone = engine_state.clone();
+    let shared_pos_clone = shared_position.clone();
+    let is_running_clone = is_running.clone();
+    let timescale_clone = timescale.clone();
+    let mount_handle_poll = mount_handle.clone();
+
+    struct DisplayPointing {
+        ra: f64,
+        dec: f64,
+        center_ra: f64,
+        center_dec: f64,
+        roll: Option<f64>,
+        is_mirrored: Option<bool>,
+        is_estimate: bool,
+    }
+
+    let polling_task = async move {
+        let mut ticker = interval(POLLING_INTERVAL);
+        let mut last_poll_tick = Instant::now();
+        let mut last_mount_seq = u64::MAX;
+        let mut mount_was_enabled = false;
+        while is_running_clone.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            let now = Instant::now();
+            let tick_gap = now.saturating_duration_since(last_poll_tick);
+            last_poll_tick = now;
+            let mut just_disabled_mount = false;
+
+            let efinder_snap = match pointing_source {
+                PointingSource::ExternalFinder {
+                    ref shared,
+                    ref cmd_tx,
+                } => {
+                    let mut snap = if tick_gap > Duration::from_millis(500) {
+                        shared.extend_deadline(tick_gap)
+                    } else {
+                        shared.snapshot()
+                    };
+                    if !snap.timed_out && now >= snap.deadline {
+                        snap = shared.mark_timed_out();
+                    }
+                    if snap.timed_out {
+                        let status = if snap.ever_connected {
+                            crate::efinder::EFINDER_STATUS_CONNECTION_LOST
+                        } else {
+                            crate::efinder::EFINDER_STATUS_CONNECT_FAILED
+                        };
+                        if let Ok(mut state) = engine_state_clone.write() {
+                            state.solved_crop = Some(SolvedCrop::Failed);
+                            state.status = status.to_string();
+                            state.external_finder_label = Some(snap.label);
+                        }
+                        mount_handle_poll.shutdown();
+                        lx200_abort.abort();
+                        alpaca_abort.abort();
+                        is_running_clone.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    drain_target_commands(
+                        &engine_state_clone,
+                        &shared_pos_clone,
+                        &mount_handle_poll,
+                        &timescale_clone,
+                        Some((snap.connected, cmd_tx)),
+                    );
+                    Some(snap)
+                }
+                PointingSource::Fused { .. } => None,
+            };
+
+            if mount_handle_poll.is_enabled() {
+                if !mount_was_enabled {
+                    mount_was_enabled = true;
+                    if let PointingSource::Fused { ref solver, .. } = pointing_source {
+                        solver.set_imu_paused(true);
+                    }
+                }
+                // Poll abort here too so aborts fire within ~33ms even while t2 is blocked solving.
+                let op = shared_pos_clone.target_op.load(Ordering::Acquire);
+                if op == Some(TargetOp::Abort) {
+                    mount_handle_poll.abort_if_active();
+                    if mount_handle_poll.active_target_j2000().is_some() {
+                        mount_handle_poll.clear_target();
+                    }
+                }
+
+                let (lat, lon, has_pending_ui_goto) = if let Ok(state) = engine_state_clone.read() {
+                    let (lat, lon) = resolve_site_location(&state, &shared_pos_clone);
+                    (
+                        lat,
+                        lon,
+                        state.requested_target_ra.is_some() && state.requested_target_dec.is_some(),
+                    )
+                } else {
+                    (None, None, false)
+                };
+                mount_handle_poll.set_site_location(lat, lon);
+
+                // Keep is_slewing=true across the handoff window until t2 calls mount_handle.goto().
+                let has_pending_ext_slew = op == Some(TargetOp::Slew)
+                    && shared_pos_clone.target_ra.load(Ordering::Relaxed).is_some()
+                    && shared_pos_clone
+                        .target_dec
+                        .load(Ordering::Relaxed)
+                        .is_some();
+                if has_pending_ext_slew || has_pending_ui_goto {
+                    shared_pos_clone.is_slewing.store(true, Ordering::Release);
+                } else {
+                    let slewing = mount_handle_poll.is_goto_active()
+                        || mount_handle_poll.is_physically_slewing();
+                    shared_pos_clone
+                        .is_slewing
+                        .store(slewing, Ordering::Release);
+                }
+
+                let mount_target = mount_handle_poll.active_target_j2000();
+                if !has_pending_ext_slew
+                    && let Ok(mut state) = engine_state_clone.write()
+                    && state.requested_target_ra.is_none()
+                    && state.requested_target_dec.is_none()
+                    && shared_pos_clone.target_op.load(Ordering::Acquire) != Some(TargetOp::Slew)
+                {
+                    state.set_target(mount_target);
+                }
+
+                let (mt, seq) = mount_handle_poll.telemetry_with_seq();
+                if seq != last_mount_seq {
+                    last_mount_seq = seq;
+                    if let Ok(mut state) = engine_state_clone.write() {
+                        state.apply_mount_telemetry(mt);
+                    }
+                }
+            } else if mount_was_enabled {
+                mount_was_enabled = false;
+                just_disabled_mount = true;
+                if let PointingSource::Fused { ref solver, .. } = pointing_source {
+                    solver.set_imu_paused(false);
+                }
+                last_mount_seq = u64::MAX;
+                shared_pos_clone.is_slewing.store(false, Ordering::Release);
+                if let Ok(mut state) = engine_state_clone.write() {
+                    state.apply_mount_telemetry(MountTelemetry::default());
+                    if state.requested_target_ra.is_none() && state.requested_target_dec.is_none() {
+                        state.set_target(None);
+                    }
+                }
+            }
+
+            let display_pos = match pointing_source {
+                PointingSource::Fused {
+                    ref solver,
+                    ref clear_stacker,
+                } => {
+                    if solver.get_motion_state() == Some(MotionState::Moving) {
+                        clear_stacker.store(true, Ordering::Relaxed);
+                    }
+                    let solver_pos = solver.get_latest_position();
+                    if let Some((m_ra, m_dec)) = mount_handle_poll.active_estimate_j2000() {
+                        let (center_ra, center_dec) = match solver_pos {
+                            Some(ref pos)
+                                if (pos.ra - pos.center_ra).abs() >= COINCIDENT_COORD_EPS_DEG
+                                    || (pos.dec - pos.center_dec).abs()
+                                        >= COINCIDENT_COORD_EPS_DEG =>
+                            {
+                                transport_sky_coord(
+                                    pos.ra,
+                                    pos.dec,
+                                    m_ra,
+                                    m_dec,
+                                    pos.center_ra,
+                                    pos.center_dec,
+                                )
+                            }
+                            _ => (m_ra, m_dec),
+                        };
+                        Some(DisplayPointing {
+                            ra: m_ra,
+                            dec: m_dec,
+                            center_ra,
+                            center_dec,
+                            roll: solver_pos.as_ref().map(|p| p.roll),
+                            is_mirrored: solver_pos.as_ref().map(|p| p.is_mirrored),
+                            is_estimate: true,
+                        })
+                    } else {
+                        solver_pos.map(|pos| DisplayPointing {
+                            ra: pos.ra,
+                            dec: pos.dec,
+                            center_ra: pos.center_ra,
+                            center_dec: pos.center_dec,
+                            roll: Some(pos.roll),
+                            is_mirrored: Some(pos.is_mirrored),
+                            is_estimate: pos.source == PositionSource::Imu,
+                        })
+                    }
+                }
+                PointingSource::ExternalFinder { .. } => {
+                    let snap = efinder_snap.expect("efinder snapshot populated above");
+                    let next_crop = if snap.is_fresh {
+                        SolvedCrop::Full
+                    } else {
+                        SolvedCrop::Failed
+                    };
+                    let next_status = if snap.is_fresh {
+                        "Solving"
+                    } else if snap.connected {
+                        "Waiting"
+                    } else {
+                        "Connecting"
+                    };
+                    if let Ok(mut state) = engine_state_clone.write() {
+                        if state.solved_crop.as_ref() != Some(&next_crop) {
+                            state.solved_crop = Some(next_crop);
+                        }
+                        if state.status != next_status {
+                            state.status = next_status.to_string();
+                        }
+                        if state.external_finder_label.as_deref() != Some(snap.label.as_str()) {
+                            state.external_finder_label = Some(snap.label);
+                        }
+                    }
+                    if let Some((m_ra, m_dec)) = mount_handle_poll.active_estimate_j2000() {
+                        Some(DisplayPointing {
+                            ra: m_ra,
+                            dec: m_dec,
+                            center_ra: m_ra,
+                            center_dec: m_dec,
+                            roll: None,
+                            is_mirrored: None,
+                            is_estimate: true,
+                        })
+                    } else {
+                        snap.last_valid.map(|(ra, dec)| DisplayPointing {
+                            ra,
+                            dec,
+                            center_ra: ra,
+                            center_dec: dec,
+                            roll: None,
+                            is_mirrored: None,
+                            is_estimate: false,
+                        })
+                    }
+                }
+            };
+
+            if let Some(dp) = display_pos {
+                *shared_pos_clone.telescope_position.write().unwrap() = (dp.ra, dp.dec);
+
+                let (target_ra_opt, target_dec_opt, lat_opt_state, lon_opt_state) =
+                    if let Ok(state) = engine_state_clone.read() {
+                        let (lat, lon) = resolve_site_location(&state, &shared_pos_clone);
+                        (state.target_ra, state.target_dec, lat, lon)
+                    } else {
+                        (None, None, None, None)
+                    };
+
+                let mut offset_ra = None;
+                let mut offset_dec = None;
+                let mut offset_alt = None;
+                let mut offset_az = None;
+                let mut offset_angle = None;
+
+                if let (Some(t_ra), Some(t_dec)) = (target_ra_opt, target_dec_opt) {
+                    let d_ra = angle_diff_deg(t_ra, dp.ra);
+                    let d_dec = t_dec - dp.dec;
+                    offset_ra = Some(d_ra);
+                    offset_dec = Some(d_dec);
+
+                    if let (Some(lat), Some(lon)) = (lat_opt_state, lon_opt_state) {
+                        let time = Utc::now();
+                        let (cur_alt, cur_az) =
+                            calculate_alt_az(dp.ra, dp.dec, lat, lon, &time, &timescale_clone);
+                        let (t_alt, t_az) =
+                            calculate_alt_az(t_ra, t_dec, lat, lon, &time, &timescale_clone);
+
+                        let d_alt = t_alt - cur_alt;
+                        let d_az = angle_diff_deg(t_az, cur_az);
+
+                        offset_alt = Some(d_alt);
+                        offset_az = Some(d_az);
+
+                        let x = -d_az * cur_alt.to_radians().cos();
+                        let y = d_alt;
+                        offset_angle = Some(x.atan2(y).to_degrees());
+                    }
+                }
+
+                if let Ok(mut state) = engine_state_clone.write() {
+                    state.ra = Some(dp.ra);
+                    state.dec = Some(dp.dec);
+                    state.center_ra = Some(dp.center_ra);
+                    state.center_dec = Some(dp.center_dec);
+                    if let Some(eq_roll) = dp.roll {
+                        state.roll = Some(eq_roll);
+                    }
+                    if let Some(mirrored) = dp.is_mirrored {
+                        state.is_mirrored = Some(mirrored);
+                    }
+                    state.is_imu_estimate = dp.is_estimate;
+
+                    state.offset_ra = offset_ra;
+                    state.offset_dec = offset_dec;
+                    state.offset_alt = offset_alt;
+                    state.offset_az = offset_az;
+                    state.offset_angle = offset_angle;
+                }
+            } else if just_disabled_mount && let Ok(mut state) = engine_state_clone.write() {
+                state.clear_pointing();
+            }
+        }
+    };
+
+    let polling_task_handle = if let Some(ref h) = rt_handle {
+        h.spawn(polling_task)
+    } else {
+        tokio::spawn(polling_task)
+    };
+
+    RuntimeServices {
+        shared_position,
+        timescale,
+        is_running,
+        telescope_server_handle,
+        alpaca_server_handle,
+        polling_task_handle,
+        mount_handle,
+    }
 }
 
 pub(crate) fn resolve_site_location(
@@ -561,7 +1155,7 @@ impl Engine {
         imu_type: Option<olive_solve::ImuType>,
         rt_handle: Option<tokio::runtime::Handle>,
         storage: Option<Arc<dyn olive_imu::storage::PersistentStorage>>,
-        alpaca_fd_receiver: Option<Receiver<i32>>,
+        fd_receivers: Option<ServerFdReceivers>,
     ) -> Self {
         let fused_solver = Arc::new(
             olive_solve::FusedSolver::new(
@@ -573,298 +1167,26 @@ impl Engine {
             .expect("Failed to initialize FusedSolver"),
         );
         let config_fov = config.initial_fov.map(|f| f as f64);
-        let shared_position = Arc::new(SharedPosition::default());
-        if let Ok(state) = engine_state.read() {
-            shared_position
-                .site_latitude
-                .store(state.client_latitude, Ordering::Relaxed);
-            shared_position
-                .site_longitude
-                .store(state.client_longitude, Ordering::Relaxed);
-        }
-        let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-
-        let timescale = Arc::new(
-            spawn_blocking(Timescale::default)
-                .await
-                .expect("Failed to initialize Timescale"),
-        );
-
-        #[allow(unused_mut)]
-        let mut server = Lx200WifiTelescope::new(
-            shared_position.clone(),
-            is_running.clone(),
-            timescale.clone(),
-        );
-        let lx200_controller = server.get_controller();
-        let alpaca_server = AlpacaServer::new(
-            shared_position.clone(),
-            engine_state.clone(),
-            timescale.clone(),
-            is_running.clone(),
-            alpaca_fd_receiver,
-        );
-        #[cfg(not(target_os = "android"))]
-        let telescope_server_handle = if let Some(ref h) = rt_handle {
-            Some(h.spawn(async move {
-                if let Err(e) = server.serve_requests().await {
-                    error!("Telescope server error: {}", e);
-                }
-            }))
-        } else {
-            Some(tokio::spawn(async move {
-                if let Err(e) = server.serve_requests().await {
-                    error!("Telescope server error: {}", e);
-                }
-            }))
-        };
-        #[cfg(target_os = "android")]
-        let telescope_server_handle = None;
-
-        let alpaca_server_handle = if let Some(ref h) = rt_handle {
-            h.spawn(async move {
-                if let Err(e) = alpaca_server.serve_requests().await {
-                    error!("Alpaca server error: {}", e);
-                }
-            })
-        } else {
-            tokio::spawn(async move {
-                if let Err(e) = alpaca_server.serve_requests().await {
-                    error!("Alpaca server error: {}", e);
-                }
-            })
-        };
-
         let clear_stacker = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mount_handle = MountHandle::start(timescale.clone(), None);
-
-        let engine_state_clone = engine_state.clone();
-        let shared_pos_clone = shared_position.clone();
-        let fused_solver_clone = fused_solver.clone();
-        let is_running_clone = is_running.clone();
-        let timescale_clone = timescale.clone();
-        let clear_stacker_clone = clear_stacker.clone();
-        let mount_handle_poll = mount_handle.clone();
-
-        struct DisplayPointing {
-            ra: f64,
-            dec: f64,
-            center_ra: f64,
-            center_dec: f64,
-            roll: Option<f64>,
-            is_mirrored: Option<bool>,
-            is_estimate: bool,
-        }
-
-        let polling_task = async move {
-            let mut ticker = interval(POLLING_INTERVAL);
-            let mut last_mount_seq = u64::MAX;
-            let mut mount_was_enabled = false;
-            while is_running_clone.load(Ordering::Relaxed) {
-                ticker.tick().await;
-                let mut just_disabled_mount = false;
-
-                if mount_handle_poll.is_enabled() {
-                    if !mount_was_enabled {
-                        mount_was_enabled = true;
-                        fused_solver_clone.set_imu_paused(true);
-                    }
-                    // Poll abort here too so aborts fire within ~33ms even while t2 is blocked solving.
-                    let op = shared_pos_clone.target_op.load(Ordering::Acquire);
-                    if op == Some(TargetOp::Abort) {
-                        mount_handle_poll.abort_if_active();
-                        if mount_handle_poll.active_target_j2000().is_some() {
-                            mount_handle_poll.clear_target();
-                        }
-                    }
-
-                    let (lat, lon, has_pending_ui_goto) =
-                        if let Ok(state) = engine_state_clone.read() {
-                            let (lat, lon) = resolve_site_location(&state, &shared_pos_clone);
-                            (
-                                lat,
-                                lon,
-                                state.requested_target_ra.is_some()
-                                    && state.requested_target_dec.is_some(),
-                            )
-                        } else {
-                            (None, None, false)
-                        };
-                    mount_handle_poll.set_site_location(lat, lon);
-
-                    // Keep is_slewing=true across the handoff window until t2 calls mount_handle.goto().
-                    let has_pending_ext_slew = op == Some(TargetOp::Slew)
-                        && shared_pos_clone.target_ra.load(Ordering::Relaxed).is_some()
-                        && shared_pos_clone
-                            .target_dec
-                            .load(Ordering::Relaxed)
-                            .is_some();
-                    if has_pending_ext_slew || has_pending_ui_goto {
-                        shared_pos_clone.is_slewing.store(true, Ordering::Release);
-                    } else {
-                        let slewing = mount_handle_poll.is_goto_active()
-                            || mount_handle_poll.is_physically_slewing();
-                        shared_pos_clone
-                            .is_slewing
-                            .store(slewing, Ordering::Release);
-                    }
-
-                    let mount_target = mount_handle_poll.active_target_j2000();
-                    if !has_pending_ext_slew
-                        && let Ok(mut state) = engine_state_clone.write()
-                        && state.requested_target_ra.is_none()
-                        && state.requested_target_dec.is_none()
-                        && shared_pos_clone.target_op.load(Ordering::Acquire)
-                            != Some(TargetOp::Slew)
-                    {
-                        state.set_target(mount_target);
-                    }
-
-                    let (mt, seq) = mount_handle_poll.telemetry_with_seq();
-                    if seq != last_mount_seq {
-                        last_mount_seq = seq;
-                        if let Ok(mut state) = engine_state_clone.write() {
-                            state.apply_mount_telemetry(mt);
-                        }
-                    }
-                } else if mount_was_enabled {
-                    mount_was_enabled = false;
-                    just_disabled_mount = true;
-                    fused_solver_clone.set_imu_paused(false);
-                    last_mount_seq = u64::MAX;
-                    shared_pos_clone.is_slewing.store(false, Ordering::Release);
-                    if let Ok(mut state) = engine_state_clone.write() {
-                        state.apply_mount_telemetry(MountTelemetry::default());
-                        if state.requested_target_ra.is_none()
-                            && state.requested_target_dec.is_none()
-                        {
-                            state.set_target(None);
-                        }
-                    }
-                }
-
-                // High-cadence IMU motion distribution
-                if fused_solver_clone.get_motion_state() == Some(MotionState::Moving) {
-                    clear_stacker_clone.store(true, Ordering::Relaxed);
-                }
-
-                let solver_pos = fused_solver_clone.get_latest_position();
-                let display_pos = if let Some((m_ra, m_dec)) =
-                    mount_handle_poll.active_estimate_j2000()
-                {
-                    let (center_ra, center_dec) = match solver_pos {
-                        Some(ref pos)
-                            if (pos.ra - pos.center_ra).abs() >= COINCIDENT_COORD_EPS_DEG
-                                || (pos.dec - pos.center_dec).abs() >= COINCIDENT_COORD_EPS_DEG =>
-                        {
-                            transport_sky_coord(
-                                pos.ra,
-                                pos.dec,
-                                m_ra,
-                                m_dec,
-                                pos.center_ra,
-                                pos.center_dec,
-                            )
-                        }
-                        _ => (m_ra, m_dec),
-                    };
-                    Some(DisplayPointing {
-                        ra: m_ra,
-                        dec: m_dec,
-                        center_ra,
-                        center_dec,
-                        roll: solver_pos.as_ref().map(|p| p.roll),
-                        is_mirrored: solver_pos.as_ref().map(|p| p.is_mirrored),
-                        is_estimate: true,
-                    })
-                } else {
-                    solver_pos.map(|pos| DisplayPointing {
-                        ra: pos.ra,
-                        dec: pos.dec,
-                        center_ra: pos.center_ra,
-                        center_dec: pos.center_dec,
-                        roll: Some(pos.roll),
-                        is_mirrored: Some(pos.is_mirrored),
-                        is_estimate: pos.source == PositionSource::Imu,
-                    })
-                };
-
-                if let Some(dp) = display_pos {
-                    *shared_pos_clone.telescope_position.write().unwrap() = (dp.ra, dp.dec);
-
-                    let mut target_ra_opt = None;
-                    let mut target_dec_opt = None;
-                    let mut lat_opt_state = None;
-                    let mut lon_opt_state = None;
-
-                    if let Ok(state) = engine_state_clone.read() {
-                        target_ra_opt = state.target_ra;
-                        target_dec_opt = state.target_dec;
-                        lat_opt_state = state.client_latitude;
-                        lon_opt_state = state.client_longitude;
-                    }
-
-                    let mut offset_ra = None;
-                    let mut offset_dec = None;
-                    let mut offset_alt = None;
-                    let mut offset_az = None;
-                    let mut offset_angle = None;
-
-                    if let (Some(t_ra), Some(t_dec)) = (target_ra_opt, target_dec_opt) {
-                        let d_ra = angle_diff_deg(t_ra, dp.ra);
-                        let d_dec = t_dec - dp.dec;
-                        offset_ra = Some(d_ra);
-                        offset_dec = Some(d_dec);
-
-                        if let (Some(lat), Some(lon)) = (lat_opt_state, lon_opt_state) {
-                            let time = Utc::now();
-                            let (cur_alt, cur_az) =
-                                calculate_alt_az(dp.ra, dp.dec, lat, lon, &time, &timescale_clone);
-                            let (t_alt, t_az) =
-                                calculate_alt_az(t_ra, t_dec, lat, lon, &time, &timescale_clone);
-
-                            let d_alt = t_alt - cur_alt;
-                            let d_az = angle_diff_deg(t_az, cur_az);
-
-                            offset_alt = Some(d_alt);
-                            offset_az = Some(d_az);
-
-                            let x = -d_az * cur_alt.to_radians().cos();
-                            let y = d_alt;
-                            offset_angle = Some(x.atan2(y).to_degrees());
-                        }
-                    }
-
-                    if let Ok(mut state) = engine_state_clone.write() {
-                        state.ra = Some(dp.ra);
-                        state.dec = Some(dp.dec);
-                        state.center_ra = Some(dp.center_ra);
-                        state.center_dec = Some(dp.center_dec);
-                        if let Some(eq_roll) = dp.roll {
-                            state.roll = Some(eq_roll);
-                        }
-                        if let Some(mirrored) = dp.is_mirrored {
-                            state.is_mirrored = Some(mirrored);
-                        }
-                        state.is_imu_estimate = dp.is_estimate;
-
-                        state.offset_ra = offset_ra;
-                        state.offset_dec = offset_dec;
-                        state.offset_alt = offset_alt;
-                        state.offset_az = offset_az;
-                        state.offset_angle = offset_angle;
-                    }
-                } else if just_disabled_mount && let Ok(mut state) = engine_state_clone.write() {
-                    state.clear_pointing();
-                }
-            }
-        };
-
-        if let Some(ref h) = rt_handle {
-            h.spawn(polling_task);
-        } else {
-            tokio::spawn(polling_task);
-        }
+        let services = spawn_runtime_services(
+            engine_state.clone(),
+            rt_handle,
+            fd_receivers,
+            PointingSource::Fused {
+                solver: fused_solver.clone(),
+                clear_stacker: clear_stacker.clone(),
+            },
+        )
+        .await;
+        let RuntimeServices {
+            shared_position,
+            timescale,
+            is_running,
+            telescope_server_handle,
+            alpaca_server_handle,
+            polling_task_handle,
+            mount_handle,
+        } = services;
 
         let start_zoom = camera.get_zoom().unwrap_or(1.0).max(1.0);
         let cam_cfg = camera.get_config();
@@ -906,10 +1228,9 @@ impl Engine {
             shared_result: Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())),
             is_running,
             clear_stacker,
-            telescope_server_handle,
+            telescope_server_handle: Some(telescope_server_handle),
             alpaca_server_handle: Some(alpaca_server_handle),
-            rt_handle,
-            lx200_controller,
+            polling_task_handle: Some(polling_task_handle),
             timescale,
             mount_handle,
         }
@@ -1032,23 +1353,14 @@ impl Engine {
     }
 
     fn clear_pending_sync_op(&self) -> bool {
-        self.shared_position
-            .target_op
-            .compare_exchange(
-                Some(TargetOp::Sync),
-                None,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        clear_pending_sync_in(&self.shared_position)
     }
 
     fn fail_pending_sync(&self, reason: SyncFailureReason) {
         if self.clear_pending_sync_op() {
             warn!("Pending sync failed ({:?}); clearing sync request.", reason);
             if let Ok(mut state) = self.engine_state.write() {
-                state.sync_failure_seq = state.sync_failure_seq.saturating_add(1);
-                state.sync_failure_reason = Some(reason);
+                state.record_sync_failure(reason);
             }
         }
     }
@@ -1666,59 +1978,19 @@ impl Engine {
                 return;
             }
 
-            // 1. Process Local UI Requests (GoTo, Abort, Pixel Align & Sync)
+            // 1. Process UI & External Target/Abort Requests (shared with External E-Finder mode)
+            if drain_target_commands(
+                &self.engine_state,
+                &self.shared_position,
+                &self.mount_handle,
+                &self.timescale,
+                None,
+            ) {
+                active_sync = None;
+            }
+
+            // 2. Process Camera-Only UI Requests (Pixel Align & UI Sync)
             if let Ok(mut st) = self.engine_state.write() {
-                if st.requested_target_clear {
-                    st.set_target(None);
-                    st.requested_target_clear = false;
-                    let already_dispatched = replace(&mut st.mount_clear_dispatched, false);
-                    active_sync = None;
-                    self.clear_pending_sync_op();
-                    if self.mount_handle.is_enabled() {
-                        if !already_dispatched {
-                            self.mount_handle.clear_target();
-                        }
-                        let slewing = self.mount_handle.is_goto_active()
-                            || self.mount_handle.is_physically_slewing();
-                        self.shared_position
-                            .is_slewing
-                            .store(slewing, Ordering::Release);
-                    }
-                }
-
-                if let (Some(ra), Some(dec)) = (st.requested_target_ra, st.requested_target_dec) {
-                    let epoch = st.requested_target_epoch.unwrap_or(J2000_EPOCH);
-                    let rate = if st.requested_target_lunar {
-                        TrackingRate::Lunar
-                    } else {
-                        TrackingRate::Sidereal
-                    };
-                    let (ra_j2000, dec_j2000) =
-                        if (epoch - J2000_EPOCH).abs() > EPOCH_PRECESSION_EPS {
-                            precess_coordinates(ra, dec, epoch, J2000_EPOCH, &self.timescale)
-                        } else {
-                            (ra, dec)
-                        };
-                    st.set_target(Some((ra_j2000, dec_j2000)));
-                    st.requested_target_ra = None;
-                    st.requested_target_dec = None;
-                    st.requested_target_epoch = None;
-                    st.requested_target_lunar = false;
-                    st.mount_clear_dispatched = false;
-                    active_sync = None;
-                    self.clear_pending_sync_op();
-
-                    if self.mount_handle.is_enabled() {
-                        self.mount_handle.goto_with_rate(ra_j2000, dec_j2000, rate);
-                        self.shared_position
-                            .is_slewing
-                            .store(true, Ordering::Release);
-                    }
-                    info!(
-                        "Engine received UI target request: RA={}, Dec={}, rate={:?}",
-                        ra, dec, rate
-                    );
-                }
                 if let Some(cmd) = st.pending_target_pixel_cmd.take() {
                     active_sync = None;
                     self.clear_pending_sync_op();
@@ -1783,63 +2055,6 @@ impl Engine {
                         );
                     } else {
                         warn!("Engine received UI sync request but no target is set!");
-                    }
-                }
-            }
-
-            // 2. Process External Client & State Flags (Alpaca/LX200)
-            let target_op = self.shared_position.target_op.load(Ordering::Acquire);
-            let target_ra = self.shared_position.target_ra.load(Ordering::Relaxed);
-            let target_dec = self.shared_position.target_dec.load(Ordering::Relaxed);
-
-            if target_op == Some(TargetOp::Abort) {
-                if let Ok(mut st) = self.engine_state.write() {
-                    st.set_target(None);
-                }
-                self.mount_handle.abort_if_active();
-                self.mount_handle.clear_target();
-                let _ = self.shared_position.target_op.compare_exchange(
-                    Some(TargetOp::Abort),
-                    None,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                self.shared_position
-                    .is_slewing
-                    .store(false, Ordering::Release);
-            } else if target_op == Some(TargetOp::Slew)
-                && let (Some(t_ra), Some(t_dec)) = (target_ra, target_dec)
-            {
-                if let Ok(mut st) = self.engine_state.write() {
-                    st.set_target(Some((t_ra, t_dec)));
-                    st.requested_target_clear = false;
-                    st.mount_clear_dispatched = false;
-                    if self.mount_handle.is_enabled() {
-                        self.mount_handle.goto(t_ra, t_dec);
-                    }
-                }
-                // CAS avoids clobbering a concurrent Abort or newer Slew posted by LX200/Alpaca.
-                if self
-                    .shared_position
-                    .target_op
-                    .compare_exchange(
-                        Some(TargetOp::Slew),
-                        None,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    self.shared_position
-                        .target_ra
-                        .store(None, Ordering::Relaxed);
-                    self.shared_position
-                        .target_dec
-                        .store(None, Ordering::Relaxed);
-                    if self.mount_handle.is_enabled() {
-                        self.shared_position
-                            .is_slewing
-                            .store(true, Ordering::Release);
                     }
                 }
             }
@@ -2610,12 +2825,6 @@ mod tests {
         let engine_state = Arc::new(RwLock::new(EngineStateData::default()));
         let shared_position = Arc::new(SharedPosition::default());
         let timescale = Arc::new(Timescale::default());
-        let server = Lx200WifiTelescope::new(
-            shared_position.clone(),
-            Arc::new(AtomicBool::new(true)),
-            timescale.clone(),
-        );
-        let lx200_controller = server.get_controller();
         let fused_solver = Arc::new(
             FusedSolver::new(
                 Path::new("../olive-solve/tetra3/tests/fixtures/default_database.npz"),
@@ -2647,8 +2856,7 @@ mod tests {
             clear_stacker: Arc::new(AtomicBool::new(false)),
             telescope_server_handle: None,
             alpaca_server_handle: None,
-            rt_handle: None,
-            lx200_controller,
+            polling_task_handle: None,
             mount_handle,
             timescale,
         };
@@ -3065,6 +3273,9 @@ impl Drop for Engine {
             handle.abort();
         }
         if let Some(handle) = self.alpaca_server_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.polling_task_handle.take() {
             handle.abort();
         }
     }

@@ -26,18 +26,23 @@ use starfield::time::Timescale;
 use crate::telescope_server::{J2000_EPOCH, current_julian_epoch, precess_coordinates};
 
 pub use handle::{MANUAL_SLEW_MAX_SPEED, MANUAL_SLEW_MIN_SPEED, MOUNT_SHUTDOWN_GRACE, MountHandle};
-pub(crate) use lx200::{fmt_site_lat_dm, fmt_site_lon_dm};
+pub(crate) use lx200::{
+    fmt_dec_dms, fmt_ra_hms, fmt_site_lat_dm, fmt_site_lon_dm, ok_or_timeout, parse_dec_deg,
+    parse_ra_deg, probe_gvp, sleep_cancellable_on,
+};
 pub use net::{
     ByteTransport, MAX_RESOLVE_ADDRS, MOUNT_CONNECT_TIMEOUT, MountCancel, SerialConnector,
     TcpConnector, UdpConnector, bind_and_connect_udp, cancelled_err, connect_socket_cancellable,
-    connect_tcp_default, connect_udp_default,
+    connect_tcp_default, connect_tcp_with_timeout, connect_udp_default,
+};
+pub(crate) use net::{
+    CancelSignal, TcpTransport, close_tcp_cleanly, read_exact_cancellable,
+    read_until_hash_cancellable,
 };
 
-#[cfg(test)]
-use net::CancelSignal;
 use net::{
     MIN_SOCKET_TIMEOUT, MOUNT_IO_ATTEMPT_TIMEOUT, MOUNT_IO_MAX_ATTEMPTS, MOUNT_IO_TIMEOUT,
-    TcpTransport, UdpTransport, bind_udp_to_addr, connect_tcp_stream, invalid_data,
+    UdpTransport, bind_udp_to_addr, connect_tcp_stream, invalid_data,
 };
 use sky_model::{GimbalSkyModel, rotation_between_unit_vecs, sph_to_unit_vec, unit_vec_to_sph_deg};
 
@@ -406,7 +411,12 @@ trait MountDriver: Send {
 }
 
 /// Exact 3D great-circle angular separation in degrees (immune to 0h/24h wrap & poles).
-fn angular_separation_deg(ra1_deg: f64, dec1_deg: f64, ra2_deg: f64, dec2_deg: f64) -> f64 {
+pub(crate) fn angular_separation_deg(
+    ra1_deg: f64,
+    dec1_deg: f64,
+    ra2_deg: f64,
+    dec2_deg: f64,
+) -> f64 {
     let v1 = sph_to_unit_vec(ra1_deg.to_radians(), dec1_deg.to_radians());
     let v2 = sph_to_unit_vec(ra2_deg.to_radians(), dec2_deg.to_radians());
     v1.cross(&v2)
@@ -430,11 +440,11 @@ pub(crate) fn transport_sky_coord(
     unit_vec_to_sph_deg(rotation_between_unit_vecs(u_from, u_to) * u_pt)
 }
 
-fn j2000_to_jnow(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
+pub(crate) fn j2000_to_jnow(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
     precess_coordinates(ra_deg, dec_deg, J2000_EPOCH, current_julian_epoch(ts), ts)
 }
 
-fn jnow_to_j2000(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
+pub(crate) fn jnow_to_j2000(ra_deg: f64, dec_deg: f64, ts: &Timescale) -> (f64, f64) {
     precess_coordinates(ra_deg, dec_deg, current_julian_epoch(ts), J2000_EPOCH, ts)
 }
 

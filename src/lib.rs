@@ -20,6 +20,7 @@ pub mod autofocus;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod camera;
 pub mod control_server;
+pub mod efinder;
 pub mod engine;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod python;

@@ -8,6 +8,8 @@
 //
 
 use std::io::ErrorKind;
+use std::net::TcpStream as StdTcpStream;
+use std::os::fd::OwnedFd;
 use std::sync::{
     RwLock,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
@@ -22,8 +24,11 @@ use starfield::{precessionlib::compute_precession, time::Timescale};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
+    sync::mpsc::Receiver,
+    task::JoinSet,
 };
 
+pub(crate) const LX200_PRODUCT_NAME: &str = "Olive";
 pub(crate) const J2000_EPOCH: f64 = 2000.0;
 const J2000_JULIAN_DATE: f64 = 2_451_545.0;
 const DAYS_PER_JULIAN_YEAR: f64 = 365.25;
@@ -235,11 +240,29 @@ pub trait Lx200Telescope {
 pub struct Lx200WifiTelescope {
     controller: Arc<RwLock<Lx200Controller>>,
     is_running: Arc<AtomicBool>,
+    fd_receiver: Option<Receiver<OwnedFd>>,
+    tasks: JoinSet<()>,
 }
 
 #[async_trait]
 impl Lx200Telescope for Lx200WifiTelescope {
     async fn serve_requests(&mut self) -> Result<(), Box<dyn Error + 'static>> {
+        if let Some(mut rx) = self.fd_receiver.take() {
+            debug!("Running LX200 server via Kotlin FDs");
+            while let Some(fd) = rx.recv().await {
+                let std_stream = StdTcpStream::from(fd);
+                if let Err(e) = std_stream.set_nonblocking(true) {
+                    warn!("Failed to set LX200 FD nonblocking: {}", e);
+                    continue;
+                }
+                if let Ok(stream) = tokio::net::TcpStream::from_std(std_stream) {
+                    self.spawn_connection_handler(stream);
+                }
+            }
+            while self.tasks.join_next().await.is_some() {}
+            return Ok(());
+        }
+
         let listener = TcpListener::bind("0.0.0.0:4030").await?;
         info!("Running LX200 server on: {:?}", listener.local_addr().ok());
 
@@ -258,7 +281,8 @@ impl Lx200Telescope for Lx200WifiTelescope {
 }
 
 impl Lx200WifiTelescope {
-    fn spawn_connection_handler(&self, stream: tokio::net::TcpStream) {
+    fn spawn_connection_handler(&mut self, stream: tokio::net::TcpStream) {
+        while self.tasks.try_join_next().is_some() {}
         let _ = stream.set_nodelay(true);
         let keepalive = socket2::TcpKeepalive::new()
             .with_time(std::time::Duration::from_secs(15))
@@ -274,15 +298,10 @@ impl Lx200WifiTelescope {
         let (reader, writer) = stream.into_split();
         let controller = self.controller.clone();
         let is_running = self.is_running.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             Lx200Controller::handle_connection(controller, reader, writer, is_running).await;
             debug!("WiFi LX200 connection closed");
         });
-    }
-
-    /// Returns a reference to the shared LX200 controller.
-    pub fn get_controller(&self) -> Arc<RwLock<Lx200Controller>> {
-        self.controller.clone()
     }
 
     /// Creates a new LX200 server instance.
@@ -290,6 +309,7 @@ impl Lx200WifiTelescope {
         shared_position: Arc<SharedPosition>,
         is_running: Arc<AtomicBool>,
         timescale: Arc<Timescale>,
+        fd_receiver: Option<Receiver<OwnedFd>>,
     ) -> Self {
         Lx200WifiTelescope {
             controller: Arc::new(RwLock::new(Lx200Controller::new(
@@ -297,26 +317,28 @@ impl Lx200WifiTelescope {
                 timescale,
             ))),
             is_running,
+            fd_receiver,
+            tasks: JoinSet::new(),
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct Lx200ConnState {
+    buf: Vec<u8>,
+    target_ra: Option<f64>,
+    target_dec: Option<f64>,
+    timezone: Option<String>,
+    time: Option<String>,
+    snapshot_position: Option<(f64, f64)>,
+    is_stellarium: bool,
 }
 
 /// Protocol state machine and command parser for Meade LX200 communication.
 #[derive(Debug)]
 pub struct Lx200Controller {
-    client_buffer: Vec<u8>,
     shared_position: Arc<SharedPosition>,
     timescale: Arc<Timescale>,
-
-    // Pending target coordinates (in current JNow epoch) for sync/slew
-    target_ra: Option<f64>,
-    target_dec: Option<f64>,
-
-    // Pending time
-    // Timezone format is sHHMM as the offset from GMT
-    timezone: Option<String>,
-    // Time format is HH:MM:SS
-    time: Option<String>,
 
     // Site strings explicitly set by an LX200 client via :St/:Sg (echoed back verbatim).
     // When `None`, :Gt#/:Gg# format `shared_position.site_latitude/longitude` as `sDD*MM#` / `DDD*MM#`.
@@ -325,9 +347,10 @@ pub struct Lx200Controller {
 
     #[cfg(test)]
     jnow_epoch_override: Option<f64>,
+    #[cfg(test)]
+    test_conn: Lx200ConnState,
 
-    // Stellarium seems to use J2000 epoch. If Stellarium is connected do not
-    // precess.
+    // Sequential single-client Stellarium J2000 session sticky flag (< 5 s reconnects without 0x06).
     is_stellarium: bool,
     active_connections: usize,
     last_activity: Option<std::time::Instant>,
@@ -342,21 +365,16 @@ impl Lx200Controller {
             longitude: None,
             #[cfg(test)]
             jnow_epoch_override: None,
-            target_ra: None,
-            target_dec: None,
-            timezone: None,
-            time: None,
+            #[cfg(test)]
+            test_conn: Lx200ConnState::default(),
             is_stellarium: false,
             active_connections: 0,
             last_activity: None,
-            client_buffer: Vec::new(),
         }
     }
 
-    /// Resets per-connection framing buffer and, if idle for > 5 s with no active
-    /// connections, clears session dialect and staged command state.
-    pub fn on_new_connection(&mut self) {
-        self.client_buffer.clear();
+    /// If idle for > 5 s with no active connections, clears sequential session dialect and site echo state.
+    fn on_new_connection(&mut self) {
         if self.active_connections == 0
             && self
                 .last_activity
@@ -365,68 +383,61 @@ impl Lx200Controller {
             self.is_stellarium = false;
             self.latitude = None;
             self.longitude = None;
-            self.target_ra = None;
-            self.target_dec = None;
-            self.timezone = None;
-            self.time = None;
         }
     }
 
-    fn process_bytes(&mut self, buf: &mut Vec<u8>, data: &[u8]) -> (Vec<u8>, bool) {
+    fn process_bytes(&mut self, conn: &mut Lx200ConnState, data: &[u8]) -> (Vec<u8>, bool) {
         let mut response = Vec::new();
         for &raw_byte in data {
             // Normalize classic Meade/ISO-8859-1 (0xDF / 0xB0) and UTF-8 (0xC2 0xB0)
             // degree symbols to '*' so strict ASCII validation accepts standard delimiters.
-            if raw_byte == 0xB0 && buf.last() == Some(&0xC2) {
-                buf.pop();
+            if raw_byte == 0xB0 && conn.buf.last() == Some(&0xC2) {
+                conn.buf.pop();
             }
             let byte = if matches!(raw_byte, 0xDF | 0xB0) {
                 b'*'
             } else {
                 raw_byte
             };
-            buf.push(byte);
+            conn.buf.push(byte);
 
-            if buf.len() == 1 && buf[0] == 0x06 {
+            if conn.buf.len() == 1 && conn.buf[0] == 0x06 {
                 debug!("Received ack command");
+                conn.is_stellarium = true;
                 self.is_stellarium = true;
                 response.extend_from_slice(b"A");
-                buf.clear();
+                conn.buf.clear();
                 continue;
             }
-            if buf == b"$$$" {
+            if conn.buf == b"$$$" {
                 debug!("Received $$$");
-                self.is_stellarium = false;
-                buf.clear();
+                conn.is_stellarium = false;
+                if self.active_connections <= 1 {
+                    self.is_stellarium = false;
+                }
+                conn.buf.clear();
                 continue;
             }
-            if buf.len() > 1024 {
+            if conn.buf.len() > 1024 {
                 warn!("Command buffer exceeded maximum size");
-                buf.clear();
+                conn.buf.clear();
                 return (response, true);
             }
             if byte == b'#' {
-                if buf.len() > 1 {
-                    if let Some(res) = self.process_input(buf) {
+                if conn.buf.len() > 1 {
+                    let cmd = std::mem::take(&mut conn.buf);
+                    if let Some(res) = self.process_input_for(conn, &cmd) {
                         response.extend_from_slice(res.as_bytes());
                     }
+                } else {
+                    conn.buf.clear();
                 }
-                buf.clear();
             }
         }
         if !data.is_empty() {
             self.last_activity = Some(std::time::Instant::now());
         }
         (response, false)
-    }
-
-    /// Processes a chunk of bytes from an externally managed connection (Android JNI).
-    /// Returns `None` if the command buffer overflowed (> 1024 bytes without `#`).
-    pub fn process_client_data(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        let mut buf = std::mem::take(&mut self.client_buffer);
-        let (response, overflowed) = self.process_bytes(&mut buf, data);
-        self.client_buffer = buf;
-        if overflowed { None } else { Some(response) }
     }
 
     // Returns the command portion of the input string
@@ -463,54 +474,41 @@ impl Lx200Controller {
         current_julian_epoch(&self.timescale)
     }
 
-    fn convert_to_j2000(&self, ra: f64, dec: f64) -> (f64, f64) {
-        if self.is_stellarium {
+    fn convert_to_j2000(&self, is_stellarium: bool, ra: f64, dec: f64) -> (f64, f64) {
+        if is_stellarium {
             return (ra, dec);
         }
         precess_coordinates(ra, dec, self.current_epoch(), J2000_EPOCH, &self.timescale)
     }
 
-    fn convert_to_jnow(&self, ra: f64, dec: f64) -> (f64, f64) {
-        if self.is_stellarium {
+    fn convert_to_jnow(&self, is_stellarium: bool, ra: f64, dec: f64) -> (f64, f64) {
+        if is_stellarium {
             return (ra, dec);
         }
         precess_coordinates(ra, dec, J2000_EPOCH, self.current_epoch(), &self.timescale)
     }
 
-    fn get_ra(&self) -> String {
+    fn get_ra(&self, conn: &mut Lx200ConnState) -> String {
         let pos = *self
             .shared_position
             .telescope_position
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        *self
-            .shared_position
-            .snapshot_position
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(pos);
-        let (ra, _) = self.convert_to_jnow(pos.0, pos.1);
+        conn.snapshot_position = Some(pos);
+        let (ra, _) = self.convert_to_jnow(conn.is_stellarium, pos.0, pos.1);
         let (h, m, s) = Self::to_hms(ra / 15.0);
         format!("{h:02}:{m:02}:{s:02}#")
     }
 
-    fn get_dec(&self) -> String {
-        let snap = self
-            .shared_position
-            .snapshot_position
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let pos = snap.unwrap_or_else(|| {
+    fn get_dec(&self, conn: &mut Lx200ConnState) -> String {
+        let pos = conn.snapshot_position.take().unwrap_or_else(|| {
             *self
                 .shared_position
                 .telescope_position
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
         });
-        let dec = {
-            let (_, dec) = self.convert_to_jnow(pos.0, pos.1);
-            dec
-        };
+        let (_, dec) = self.convert_to_jnow(conn.is_stellarium, pos.0, pos.1);
 
         let (d, m, s) = Self::to_dms(dec);
         let sign = if dec < 0.0 && (d != 0 || m != 0 || s != 0) {
@@ -522,7 +520,7 @@ impl Lx200Controller {
         format!("{sign}{:02}*{m:02}'{s:02}#", d.abs())
     }
 
-    fn set_target_ra(&mut self, cmd: &str) -> String {
+    fn set_target_ra(conn: &mut Lx200ConnState, cmd: &str) -> String {
         if cmd.len() < 11 {
             warn!("Unexpected ra length, cmd: {}", cmd);
             return Self::get_failure();
@@ -530,14 +528,14 @@ impl Lx200Controller {
         let hours = Self::parse_coordinates(&cmd[3..5], &cmd[6..8], &cmd[9..11]);
         match hours {
             Some(n) => {
-                self.target_ra = Some(n * 15.0);
+                conn.target_ra = Some(n * 15.0);
                 Self::get_success()
             }
             None => Self::get_failure(),
         }
     }
 
-    fn set_target_dec(&mut self, cmd: &str) -> String {
+    fn set_target_dec(conn: &mut Lx200ConnState, cmd: &str) -> String {
         if cmd.len() < 12 {
             warn!("Unexpected dec length, cmd: {}", cmd);
             return Self::get_failure();
@@ -545,16 +543,16 @@ impl Lx200Controller {
         let degrees = Self::parse_coordinates(&cmd[3..6], &cmd[7..9], &cmd[10..12]);
         match degrees {
             Some(n) => {
-                self.target_dec = Some(n);
+                conn.target_dec = Some(n);
                 Self::get_success()
             }
             None => Self::get_failure(),
         }
     }
 
-    fn slew(&mut self) -> String {
-        if let (Some(ra), Some(dec)) = (self.target_ra.take(), self.target_dec.take()) {
-            let (j2000_ra, j2000_dec) = self.convert_to_j2000(ra, dec);
+    fn slew(&self, conn: &mut Lx200ConnState) -> String {
+        if let (Some(ra), Some(dec)) = (conn.target_ra.take(), conn.target_dec.take()) {
+            let (j2000_ra, j2000_dec) = self.convert_to_j2000(conn.is_stellarium, ra, dec);
             debug!("Slewing to {}, {}", j2000_ra, j2000_dec);
             self.shared_position
                 .target_ra
@@ -571,9 +569,9 @@ impl Lx200Controller {
         }
     }
 
-    fn sync(&mut self) -> String {
-        if let (Some(ra), Some(dec)) = (self.target_ra.take(), self.target_dec.take()) {
-            let (j2000_ra, j2000_dec) = self.convert_to_j2000(ra, dec);
+    fn sync(&self, conn: &mut Lx200ConnState) -> String {
+        if let (Some(ra), Some(dec)) = (conn.target_ra.take(), conn.target_dec.take()) {
+            let (j2000_ra, j2000_dec) = self.convert_to_j2000(conn.is_stellarium, ra, dec);
             debug!("Syncing to {}, {}", j2000_ra, j2000_dec);
             self.shared_position
                 .target_ra
@@ -647,7 +645,7 @@ impl Lx200Controller {
         }
     }
 
-    fn set_hours_to_utc(&mut self, cmd: &str) -> String {
+    fn set_hours_to_utc(conn: &mut Lx200ConnState, cmd: &str) -> String {
         let body = cmd.get(3..).unwrap_or("").trim_end_matches('#');
         let (sign, rest) = match body.as_bytes().first() {
             Some(b'-') => ("+", &body[1..]),
@@ -672,25 +670,25 @@ impl Lx200Controller {
             warn!("Error parsing timezone: {}", body);
             return Self::get_failure();
         };
-        self.timezone = Some(format!("{sign}{hours:02}{mins}"));
+        conn.timezone = Some(format!("{sign}{hours:02}{mins}"));
         Self::get_success()
     }
 
-    fn set_time(&mut self, cmd: &str) -> String {
+    fn set_time(conn: &mut Lx200ConnState, cmd: &str) -> String {
         if cmd.len() < 11 {
             warn!("Unexpected time length, cmd: {}", cmd);
             return Self::get_failure();
         }
-        self.time = Some(cmd[3..11].to_string());
+        conn.time = Some(cmd[3..11].to_string());
         Self::get_success()
     }
 
-    fn set_date(&mut self, cmd: &str) -> String {
+    fn set_date(&self, conn: &mut Lx200ConnState, cmd: &str) -> String {
         if cmd.len() < 11 {
             warn!("Unexpected date length, cmd: {}", cmd);
             return Self::get_failure();
         }
-        if let (Some(timezone), Some(time)) = (self.timezone.take(), self.time.take()) {
+        if let (Some(timezone), Some(time)) = (conn.timezone.take(), conn.time.take()) {
             const FMT: &str = "%z%H:%M:%S%D";
             let dtstr = timezone + &time + &cmd[3..11];
             match DateTime::<FixedOffset>::parse_from_str(&dtstr, FMT) {
@@ -834,15 +832,19 @@ impl Lx200Controller {
             }
         }
 
-        {
+        let inherited_stellarium = {
             let mut ctrl = controller.write().unwrap_or_else(|e| e.into_inner());
             ctrl.on_new_connection();
             ctrl.active_connections += 1;
-        }
+            ctrl.active_connections == 1 && ctrl.is_stellarium
+        };
         let _disconnect_guard = DisconnectGuard(controller.clone());
 
         let mut reader = reader;
-        let mut buffer = Vec::new();
+        let mut conn = Lx200ConnState {
+            is_stellarium: inherited_stellarium,
+            ..Default::default()
+        };
         let mut chunk = [0u8; 1024];
 
         while is_running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -878,7 +880,7 @@ impl Lx200Controller {
             let (response, overflowed) = controller
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .process_bytes(&mut buffer, &chunk[..n]);
+                .process_bytes(&mut conn, &chunk[..n]);
 
             if !response.is_empty() {
                 if let Err(e) = writer.write_all(&response).await {
@@ -897,7 +899,16 @@ impl Lx200Controller {
         }
     }
 
+    #[cfg(test)]
     fn process_input(&mut self, buffer: &[u8]) -> Option<String> {
+        let mut conn = std::mem::take(&mut self.test_conn);
+        conn.is_stellarium = self.is_stellarium;
+        let out = self.process_input_for(&mut conn, buffer);
+        self.test_conn = conn;
+        out
+    }
+
+    fn process_input_for(&mut self, conn: &mut Lx200ConnState, buffer: &[u8]) -> Option<String> {
         if !buffer.is_ascii() {
             warn!("Malformed non-ASCII input");
             return None;
@@ -907,7 +918,7 @@ impl Lx200Controller {
             match command {
                 "CM" => {
                     debug!("Received sync command");
-                    Some(self.sync())
+                    Some(self.sync(conn))
                 }
                 "D" => {
                     debug!("Received distance bars command");
@@ -919,7 +930,7 @@ impl Lx200Controller {
                 }
                 "GD" => {
                     debug!("Received get declination command");
-                    Some(self.get_dec())
+                    Some(self.get_dec(conn))
                 }
                 "GG" => {
                     debug!("Received get hours to UTC command");
@@ -931,7 +942,7 @@ impl Lx200Controller {
                 }
                 "GR" => {
                     debug!("Received get ra command");
-                    Some(self.get_ra())
+                    Some(self.get_ra(conn))
                 }
                 "GVD" => {
                     debug!("Received get firmware date command");
@@ -943,7 +954,7 @@ impl Lx200Controller {
                 }
                 "GVP" => {
                     debug!("Received get product command");
-                    Some("Lx200Server#".to_string())
+                    Some(format!("{LX200_PRODUCT_NAME}#"))
                 }
                 "GVT" => {
                     debug!("Received get firmware time command");
@@ -963,7 +974,7 @@ impl Lx200Controller {
                 }
                 "MS" => {
                     debug!("Received slew to object command");
-                    Some(self.slew())
+                    Some(self.slew(conn))
                 }
                 "Me" | "Mn" | "Ms" | "Mw" => {
                     debug!("Received movement command");
@@ -984,19 +995,19 @@ impl Lx200Controller {
                 }
                 "SC" => {
                     debug!("Received set date command: {}", in_data);
-                    Some(self.set_date(in_data))
+                    Some(self.set_date(conn, in_data))
                 }
                 "SG" => {
                     debug!("Received set hours to UTC command: {}", in_data);
-                    Some(self.set_hours_to_utc(in_data))
+                    Some(Self::set_hours_to_utc(conn, in_data))
                 }
                 "SL" => {
                     debug!("Received set time command: {}", in_data);
-                    Some(self.set_time(in_data))
+                    Some(Self::set_time(conn, in_data))
                 }
                 "Sd" => {
                     debug!("Received set declination command: {}", in_data);
-                    Some(self.set_target_dec(in_data))
+                    Some(Self::set_target_dec(conn, in_data))
                 }
                 "Sg" => {
                     debug!("Received set longitude command: {}", in_data);
@@ -1004,7 +1015,7 @@ impl Lx200Controller {
                 }
                 "Sr" => {
                     debug!("Received set ra command: {}", in_data);
-                    Some(self.set_target_ra(in_data))
+                    Some(Self::set_target_ra(conn, in_data))
                 }
                 "St" => {
                     debug!("Received set latitude command: {}", in_data);
@@ -1236,11 +1247,11 @@ mod tests {
 
         let set_ra = controller.process_input(b":Sr10:30:00#");
         assert_eq!(set_ra.as_deref(), Some("1"));
-        assert_approx_eq(controller.target_ra.unwrap(), 157.5);
+        assert_approx_eq(controller.test_conn.target_ra.unwrap(), 157.5);
 
         let set_dec = controller.process_input(b":Sd-15*30:00#");
         assert_eq!(set_dec.as_deref(), Some("1"));
-        assert_approx_eq(controller.target_dec.unwrap(), -15.5);
+        assert_approx_eq(controller.test_conn.target_dec.unwrap(), -15.5);
 
         let slew_result = controller.process_input(b":MS#");
         // 0 is success for slew
@@ -1401,7 +1412,7 @@ mod tests {
         let (mut controller, position_arc) = setup_controller().await;
 
         assert_eq!(controller.process_input(b":SG+08#").as_deref(), Some("1"));
-        assert_eq!(controller.timezone.as_deref(), Some("-0800"));
+        assert_eq!(controller.test_conn.timezone.as_deref(), Some("-0800"));
         assert_eq!(
             controller.process_input(b":SL10:30:00#").as_deref(),
             Some("1")
@@ -1423,8 +1434,8 @@ mod tests {
             controller.process_input(b":SC11/15/25#").as_deref(),
             Some("1Updating Planetary Data# #")
         );
-        assert!(controller.timezone.is_none());
-        assert!(controller.time.is_none());
+        assert!(controller.test_conn.timezone.is_none());
+        assert!(controller.test_conn.time.is_none());
 
         let expected_dt = FixedOffset::west_opt(8 * 3600)
             .unwrap()
@@ -1453,10 +1464,10 @@ mod tests {
         assert_eq!(controller.process_input(b":GVD#").unwrap().len(), 12);
         // Firmware version should be something like "01.0#"
         assert_eq!(controller.process_input(b":GVN#").unwrap().len(), 5);
-        // Model shouldnt change
+        // Product name returned to LX200 clients
         assert_eq!(
             controller.process_input(b":GVP#").as_deref(),
-            Some("Lx200Server#")
+            Some("Olive#")
         );
         // Firmware time should be something like "23:00:00#"
         assert_eq!(controller.process_input(b":GVT#").unwrap().len(), 9);
@@ -1770,7 +1781,7 @@ mod tests {
             client.write_all(b"$$:GVP#").await.unwrap();
             let mut buf = [0u8; 32];
             let n = client.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"Lx200Server#");
+            assert_eq!(&buf[..n], b"Olive#");
             client.shutdown().await.unwrap();
             handle.await.unwrap();
         }
@@ -1799,22 +1810,23 @@ mod tests {
         }
 
         let mut ctrl = controller_arc.write().unwrap();
+        let mut conn = Lx200ConnState::default();
         assert_eq!(
-            ctrl.process_client_data(b"\x06").as_deref(),
-            Some(&b"A"[..])
+            ctrl.process_bytes(&mut conn, b"\x06"),
+            (b"A".to_vec(), false)
         );
-        assert!(ctrl.is_stellarium);
-        assert_eq!(ctrl.process_client_data(b"$$$").as_deref(), Some(&b""[..]));
-        assert!(!ctrl.is_stellarium);
+        assert!(conn.is_stellarium && ctrl.is_stellarium);
+        assert_eq!(ctrl.process_bytes(&mut conn, b"$$$"), (Vec::new(), false));
+        assert!(!conn.is_stellarium && !ctrl.is_stellarium);
         assert_eq!(
-            ctrl.process_client_data(b":Sd+45\xdf30:00#").as_deref(),
-            Some(&b"1"[..])
+            ctrl.process_bytes(&mut conn, b":Sd+45\xdf30:00#"),
+            (b"1".to_vec(), false)
         );
         assert_eq!(
-            ctrl.process_client_data(":St+37°46#".as_bytes()).as_deref(),
-            Some(&b"1"[..])
+            ctrl.process_bytes(&mut conn, ":St+37°46#".as_bytes()),
+            (b"1".to_vec(), false)
         );
         assert!(ctrl.process_input(b":Sr\xff\xff:00:00#").is_none());
-        assert!(ctrl.process_client_data(&[b'x'; 1025]).is_none());
+        assert!(ctrl.process_bytes(&mut conn, &[b'x'; 1025]).1);
     }
 }
