@@ -304,6 +304,10 @@ impl Lx200WifiTelescope {
         });
     }
 
+    pub fn controller(&self) -> Arc<RwLock<Lx200Controller>> {
+        self.controller.clone()
+    }
+
     /// Creates a new LX200 server instance.
     pub fn new(
         shared_position: Arc<SharedPosition>,
@@ -320,6 +324,48 @@ impl Lx200WifiTelescope {
             fd_receiver,
             tasks: JoinSet::new(),
         }
+    }
+}
+
+struct Lx200DisconnectGuard(Arc<RwLock<Lx200Controller>>);
+
+impl Drop for Lx200DisconnectGuard {
+    fn drop(&mut self) {
+        let mut ctrl = self.0.write().unwrap_or_else(|e| e.into_inner());
+        ctrl.active_connections = ctrl.active_connections.saturating_sub(1);
+    }
+}
+
+/// Synchronous single-client LX200 byte session for callback-driven transports (e.g. BLE NUS).
+pub struct Lx200ByteSession {
+    controller: Arc<RwLock<Lx200Controller>>,
+    conn: Lx200ConnState,
+    _guard: Lx200DisconnectGuard,
+}
+
+impl Lx200ByteSession {
+    pub fn new(controller: Arc<RwLock<Lx200Controller>>) -> Self {
+        {
+            let mut ctrl = controller.write().unwrap_or_else(|e| e.into_inner());
+            ctrl.on_new_connection();
+            ctrl.active_connections += 1;
+        }
+        Self {
+            _guard: Lx200DisconnectGuard(controller.clone()),
+            controller,
+            // Never inherit a sticky TCP Stellarium J2000 flag onto a fresh JNow BLE session.
+            conn: Lx200ConnState::default(),
+        }
+    }
+
+    /// Feeds raw incoming bytes and returns `Some(response)` or `None` if the command buffer overflowed.
+    pub fn feed(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let (response, overflowed) = self
+            .controller
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_bytes(&mut self.conn, data);
+        if overflowed { None } else { Some(response) }
     }
 }
 
@@ -824,21 +870,13 @@ impl Lx200Controller {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        struct DisconnectGuard(Arc<std::sync::RwLock<Lx200Controller>>);
-        impl Drop for DisconnectGuard {
-            fn drop(&mut self) {
-                let mut ctrl = self.0.write().unwrap_or_else(|e| e.into_inner());
-                ctrl.active_connections = ctrl.active_connections.saturating_sub(1);
-            }
-        }
-
         let inherited_stellarium = {
             let mut ctrl = controller.write().unwrap_or_else(|e| e.into_inner());
             ctrl.on_new_connection();
             ctrl.active_connections += 1;
             ctrl.active_connections == 1 && ctrl.is_stellarium
         };
-        let _disconnect_guard = DisconnectGuard(controller.clone());
+        let _disconnect_guard = Lx200DisconnectGuard(controller.clone());
 
         let mut reader = reader;
         let mut conn = Lx200ConnState {

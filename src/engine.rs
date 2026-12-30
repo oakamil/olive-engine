@@ -499,6 +499,7 @@ pub struct Engine {
     pub clear_stacker: Arc<std::sync::atomic::AtomicBool>,
     timescale: Arc<Timescale>,
     mount_handle: Arc<MountHandle>,
+    lx200_controller: Arc<RwLock<crate::telescope_server::Lx200Controller>>,
 }
 
 pub(crate) fn angle_diff_deg(a: f64, b: f64) -> f64 {
@@ -531,6 +532,7 @@ pub(crate) struct RuntimeServices {
     pub alpaca_server_handle: tokio::task::JoinHandle<()>,
     pub polling_task_handle: tokio::task::JoinHandle<()>,
     pub mount_handle: Arc<MountHandle>,
+    pub lx200_controller: Arc<RwLock<crate::telescope_server::Lx200Controller>>,
 }
 
 fn clear_pending_sync_in(shared_position: &SharedPosition) -> bool {
@@ -727,6 +729,7 @@ pub(crate) async fn spawn_runtime_services(
         timescale.clone(),
         lx200_fd_rx,
     );
+    let lx200_controller = server.controller();
     let alpaca_server = AlpacaServer::new(
         shared_position.clone(),
         engine_state.clone(),
@@ -1092,6 +1095,7 @@ pub(crate) async fn spawn_runtime_services(
         alpaca_server_handle,
         polling_task_handle,
         mount_handle,
+        lx200_controller,
     }
 }
 
@@ -1186,6 +1190,7 @@ impl Engine {
             alpaca_server_handle,
             polling_task_handle,
             mount_handle,
+            lx200_controller,
         } = services;
 
         let start_zoom = camera.get_zoom().unwrap_or(1.0).max(1.0);
@@ -1233,7 +1238,13 @@ impl Engine {
             polling_task_handle: Some(polling_task_handle),
             timescale,
             mount_handle,
+            lx200_controller,
         }
+    }
+
+    /// Returns a thread-safe handle to the shared LX200 protocol controller (used by BLE GATT server).
+    pub fn lx200_controller(&self) -> Arc<RwLock<crate::telescope_server::Lx200Controller>> {
+        self.lx200_controller.clone()
     }
 
     /// Returns a thread-safe handle for configuring and controlling the optional motorized mount.
@@ -2835,6 +2846,11 @@ mod tests {
             .unwrap(),
         );
         let mount_handle = MountHandle::start(timescale.clone(), None);
+        let lx200_controller =
+            Arc::new(RwLock::new(crate::telescope_server::Lx200Controller::new(
+                shared_position.clone(),
+                timescale.clone(),
+            )));
 
         let engine = Engine {
             camera,
@@ -2858,6 +2874,7 @@ mod tests {
             alpaca_server_handle: None,
             polling_task_handle: None,
             mount_handle,
+            lx200_controller,
             timescale,
         };
         (engine, engine_state)

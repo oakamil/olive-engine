@@ -7,11 +7,12 @@
 //! polls JNow `:GR#`/`:GD#` at 10 Hz, precesses to J2000, filters unsolved/wiggling fixes, feeds
 //! an optional local [`MountHandle`], and forwards standard LX200 target/sync/abort commands.
 
+use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result as IoResult};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver as StdReceiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,6 +45,7 @@ const CM_PEEK_TIMEOUT: Duration = Duration::from_millis(500);
 const MS_REASON_PEEK_TIMEOUT: Duration = Duration::from_millis(250);
 const POLL_PERIOD: Duration = Duration::from_millis(100);
 const CMD_SLEEP_SLICE: Duration = Duration::from_millis(20);
+const BLE_WAIT_SLICE: Duration = Duration::from_millis(100);
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const LOCAL_LX200_PORT: u16 = 4030;
@@ -221,6 +223,162 @@ pub(crate) fn is_self_connect(local_addr: SocketAddr, peer_addr: SocketAddr) -> 
         || (peer_addr.port() == LOCAL_LX200_PORT && (peer_ip == local_ip || peer_ip.is_loopback()))
 }
 
+/// Duplex byte pipe bridging callback-driven platform BLE GATT (Android/iOS) to [`ByteTransport`].
+#[derive(Default)]
+struct BleChannelState {
+    rx: VecDeque<u8>,
+    tx: VecDeque<u8>,
+    connected: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub struct BleByteChannel {
+    state: Mutex<BleChannelState>,
+    cv: Condvar,
+}
+
+impl BleByteChannel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the platform BLE GATT link ready (NUS characteristics discovered & TX CCCD enabled).
+    pub fn mark_connected(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed {
+            st.connected = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Appends notified RX bytes from the remote BLE peripheral.
+    pub fn push_rx(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed {
+            st.rx.extend(data);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Blocks until at least 1 outgoing TX byte is queued (draining up to `max_bytes`), or returns
+    /// `None` once the channel is closed. Centralizes `<= 20 B` BLE chunking for both platforms.
+    pub fn pop_tx(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        let limit = max_bytes.max(1);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.tx.is_empty() && !st.closed {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.tx.is_empty() {
+            return None;
+        }
+        let n = st.tx.len().min(limit);
+        Some(st.tx.drain(..n).collect())
+    }
+
+    /// Closes the channel, unblocking all waiters (`wait_connected`, `read_timeout`, and `pop_tx`).
+    pub fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.tx.clear();
+        self.cv.notify_all();
+    }
+
+    fn wait_connected(&self, cancel: &MountCancel) -> IoResult<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.closed {
+                return Err(Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "BLE e-finder connection closed",
+                ));
+            }
+            if st.connected {
+                return Ok(());
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::new(ErrorKind::Interrupted, "cancelled"));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, BLE_WAIT_SLICE)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+}
+
+struct BleChannelTransport(Arc<BleByteChannel>);
+
+impl Drop for BleChannelTransport {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl ByteTransport for BleChannelTransport {
+    fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return Err(Error::new(
+                ErrorKind::ConnectionAborted,
+                "BLE e-finder disconnected",
+            ));
+        }
+        st.tx.extend(buf);
+        self.0.cv.notify_all();
+        Ok(())
+    }
+
+    fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> IoResult<usize> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.rx.is_empty() {
+            if st.closed {
+                return Err(Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "BLE e-finder disconnected",
+                ));
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Error::new(ErrorKind::TimedOut, "BLE read timed out"));
+            };
+            let (guard, _) = self
+                .0
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        let n = buf.len().min(st.rx.len());
+        for slot in &mut buf[..n] {
+            *slot = st.rx.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+
+    fn drain_rx(&mut self) -> IoResult<()> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rx
+            .clear();
+        Ok(())
+    }
+}
+
+/// Creates a single-shot [`EfinderConnector`] backed by a platform-driven [`BleByteChannel`].
+pub fn ble_efinder_connector(channel: Arc<BleByteChannel>) -> EfinderConnector {
+    Arc::new(move |cancel: &MountCancel| {
+        channel.wait_connected(cancel)?;
+        Ok(Box::new(BleChannelTransport(channel.clone())))
+    })
+}
+
 /// Creates a TCP [`EfinderConnector`] with a 5 s connect/write socket timeout and self-connect guard.
 pub fn tcp_efinder_connector(
     host: String,
@@ -381,6 +539,7 @@ async fn start_external_finder_with_timeout(
         alpaca_server_handle,
         polling_task_handle,
         mount_handle,
+        lx200_controller: _,
     } = services;
 
     shared.reset_deadline();
@@ -624,7 +783,10 @@ fn run_external_finder_loop(
                 if cancel.is_cancelled() {
                     break;
                 }
-                if e.kind() == ErrorKind::AddrInUse {
+                if matches!(
+                    e.kind(),
+                    ErrorKind::AddrInUse | ErrorKind::ConnectionAborted
+                ) {
                     shared.mark_timed_out();
                     break;
                 }
@@ -689,10 +851,8 @@ fn run_external_finder_loop(
                 }
 
                 io.drain_rx()?;
-                io.write_all(b":GR#")?;
+                io.write_all(b":GR#:GD#")?;
                 let gr = read_until_hash_cancellable(&mut *io, timeout, true, &cancel)?;
-                io.drain_rx()?;
-                io.write_all(b":GD#")?;
                 let gd = read_until_hash_cancellable(&mut *io, timeout, true, &cancel)?;
                 shared.mark_healthy();
 
@@ -778,6 +938,10 @@ fn run_external_finder_loop(
         if cancel.is_cancelled() {
             break;
         }
+        if matches!(&session_res, Err(e) if e.kind() == ErrorKind::ConnectionAborted) {
+            shared.mark_timed_out();
+            break;
+        }
         let Some(rem) = shared.remaining_time() else {
             shared.mark_timed_out();
             break;
@@ -856,9 +1020,13 @@ mod tests {
 
     impl ByteTransport for MockTransport {
         fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
-            let cmd = String::from_utf8_lossy(buf).to_string();
-            self.tx_log.lock().unwrap().push(cmd.clone());
-            (self.handler)(&cmd, &mut self.rx);
+            let raw = String::from_utf8_lossy(buf);
+            for part in raw.split_inclusive('#') {
+                if !part.is_empty() {
+                    self.tx_log.lock().unwrap().push(part.to_string());
+                    (self.handler)(part, &mut self.rx);
+                }
+            }
             Ok(())
         }
 
@@ -1149,5 +1317,91 @@ mod tests {
         }
         assert_eq!(state.read().unwrap().status, EFINDER_STATUS_CONNECTION_LOST);
         session.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_ble_byte_session_and_channel_roundtrip() {
+        use crate::telescope_server::{Lx200ByteSession, Lx200Controller};
+
+        let server_pos = Arc::new(SharedPosition::default());
+        *server_pos.telescope_position.write().unwrap() = (83.633, 22.0145);
+        let ts = Arc::new(Timescale::default());
+        let controller = Arc::new(RwLock::new(Lx200Controller::new(server_pos.clone(), ts)));
+
+        // Direct Lx200ByteSession checks: 19-byte :GR#:GD#, fragmented >20B :SC#/:CM#, non-sticky Stellarium.
+        {
+            let mut tcp_stellarium = Lx200ByteSession::new(controller.clone());
+            assert_eq!(
+                tcp_stellarium.feed(b"\x06").as_deref(),
+                Some(b"A".as_slice())
+            );
+        }
+        {
+            let mut sess = Lx200ByteSession::new(controller.clone());
+            let gr_gd = sess.feed(b":GR#:GD#").unwrap();
+            assert_eq!(gr_gd.len(), 19);
+            assert!(gr_gd.ends_with(b"#"));
+            // Fragmented :SC# (27 B reply) and :CM# (29 B reply)
+            assert_eq!(sess.feed(b":SG+00.0#").as_deref(), Some(b"1".as_slice()));
+            assert_eq!(sess.feed(b":SL12:00:00#").as_deref(), Some(b"1".as_slice()));
+            assert_eq!(sess.feed(b":SC12/29").as_deref(), Some(b"".as_slice()));
+            assert_eq!(sess.feed(b"/26#").unwrap().len(), 27);
+            assert_eq!(sess.feed(b":CM#").unwrap().len(), 29);
+        }
+
+        // End-to-end BleByteChannel <-> Lx200ByteSession roundtrip + instant ConnectionLost on close.
+        let channel = Arc::new(BleByteChannel::new());
+        let client_state = Arc::new(RwLock::new(EngineStateData::default()));
+        let mut session = start_external_finder(
+            "Olive".into(),
+            ble_efinder_connector(channel.clone()),
+            client_state.clone(),
+            Some(tokio::runtime::Handle::current()),
+            None,
+        )
+        .await;
+
+        let pump_ch = channel.clone();
+        let pump_ctrl = controller.clone();
+        let pump = std::thread::spawn(move || {
+            let mut ble_sess = Lx200ByteSession::new(pump_ctrl);
+            pump_ch.mark_connected();
+            while let Some(chunk) = pump_ch.pop_tx(20) {
+                assert!(chunk.len() <= 20);
+                if let Some(reply) = ble_sess.feed(&chunk) {
+                    for piece in reply.chunks(20) {
+                        pump_ch.push_rx(piece);
+                    }
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if client_state.read().unwrap().ra.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let st = client_state.read().unwrap();
+            assert_eq!(st.external_finder_label.as_deref(), Some("Olive"));
+            assert!(
+                angular_separation_deg(st.ra.unwrap(), st.dec.unwrap(), 83.633, 22.0145) < 0.05
+            );
+        }
+
+        // Host severs -> immediate ConnectionLost without 5 s reconnect spin.
+        channel.close();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while session.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            client_state.read().unwrap().status,
+            EFINDER_STATUS_CONNECTION_LOST
+        );
+        session.shutdown();
+        let _ = pump.join();
     }
 }
