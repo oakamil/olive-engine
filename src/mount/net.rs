@@ -70,22 +70,38 @@ impl CancelSignal {
 
 /// Lightweight, lock-free cancellation token checked during mount connects and blocking I/O.
 #[derive(Clone, Default)]
-pub struct MountCancel(Option<(Arc<CancelSignal>, u64)>);
+pub struct MountCancel {
+    signal: Option<(Arc<CancelSignal>, u64)>,
+    deadline: Option<Instant>,
+}
 
 impl MountCancel {
     /// Returns a token that never cancels (used for bounded `abort()` and unit tests).
     pub fn never() -> Self {
-        Self(None)
+        Self::default()
     }
 
     pub(crate) fn from_signal(signal: &Arc<CancelSignal>) -> Self {
         let expected_gen = signal.config_gen.load(Ordering::Acquire);
-        Self(Some((signal.clone(), expected_gen)))
+        Self {
+            signal: Some((signal.clone(), expected_gen)),
+            deadline: None,
+        }
+    }
+
+    pub(super) fn with_deadline(&self, deadline: Instant) -> Self {
+        Self {
+            signal: self.signal.clone(),
+            deadline: Some(self.deadline.map_or(deadline, |d| d.min(deadline))),
+        }
     }
 
     /// Returns `true` when mount shutdown, background suspend, or disable/reconfigure cancelled this operation.
     pub fn is_cancelled(&self) -> bool {
-        let Some((signal, expected_gen)) = &self.0 else {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return true;
+        }
+        let Some((signal, expected_gen)) = &self.signal else {
             return false;
         };
         signal.is_shutdown_requested()

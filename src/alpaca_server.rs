@@ -43,6 +43,7 @@ use crate::telescope_server::{AtomicOptionF64, SharedPosition, TargetOp};
 const ALPACA_PORT: u16 = 11111;
 const DISCOVERY_PORT: u16 = 32227;
 const ALPACA_MCAST_V6: Ipv6Addr = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x00a1, 0x9aca);
+pub(crate) const OLIVE_ALPACA_UNIQUE_ID: &str = "7B228B0A-5A0D-48E0-8025-E93C355EBE28";
 
 const ERR_NOT_IMPLEMENTED: i32 = 1024;
 const ERR_INVALID_VALUE: i32 = 1025;
@@ -433,7 +434,7 @@ async fn management_handler(
                 device_name: "Olive".to_string(),
                 device_type: "Telescope".to_string(),
                 device_number: 0,
-                unique_id: "7B228B0A-5A0D-48E0-8025-E93C355EBE28".to_string(),
+                unique_id: OLIVE_ALPACA_UNIQUE_ID.to_string(),
             }],
         ),
         _ => bad_request("Invalid management path"),

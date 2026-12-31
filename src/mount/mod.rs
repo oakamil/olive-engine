@@ -3,9 +3,10 @@
 
 //! Wireless motorized telescope mount control and closed-loop astrometric GoTo.
 //!
-//! Supports Class A sky-coordinate mounts (iOptron, LX200) and Class B raw two-axis motor
-//! controllers (Sky-Watcher SynScan, Celestron NexStar AUX) behind [`MountHandle`].
+//! Supports Class A sky-coordinate mounts (iOptron, LX200, ASCOM Alpaca) and Class B raw
+//! two-axis motor controllers (Sky-Watcher SynScan, Celestron NexStar AUX) behind [`MountHandle`].
 
+mod alpaca;
 mod celestron_aux;
 mod controller;
 mod handle;
@@ -50,6 +51,7 @@ const IOPTRON_DEFAULT_PORT: u16 = 8899;
 const SKYWATCHER_DEFAULT_PORT: u16 = 11880;
 const CELESTRON_AUX_DEFAULT_PORT: u16 = 2000;
 const LX200_DEFAULT_PORT: u16 = 4030;
+const ALPACA_DEFAULT_PORT: u16 = 11111;
 
 /// Supported wireless mount protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
@@ -66,6 +68,9 @@ pub enum MountProtocol {
     /// Class A: Unified LX200 over Wi-Fi TCP — ZWO AM3/AM5, OnStep/OnStepX, Meade, Generic (default port 4030).
     #[value(name = "lx200", alias = "zwo", alias = "onstep", alias = "meade")]
     Lx200,
+    /// Class A: ASCOM Alpaca Telescope v1 over Wi-Fi HTTP/JSON (default port 11111).
+    #[value(name = "alpaca", alias = "ascom")]
+    Alpaca,
 }
 
 impl MountProtocol {
@@ -76,6 +81,7 @@ impl MountProtocol {
             "celestron" => Some(MountProtocol::CelestronAux),
             "skywatcher" => Some(MountProtocol::SkyWatcher),
             "lx200" | "zwo" | "onstep" | "meade" => Some(MountProtocol::Lx200),
+            "alpaca" | "ascom" => Some(MountProtocol::Alpaca),
             _ => None,
         }
     }
@@ -87,6 +93,7 @@ impl MountProtocol {
             MountProtocol::SkyWatcher => SKYWATCHER_DEFAULT_PORT,
             MountProtocol::CelestronAux => CELESTRON_AUX_DEFAULT_PORT,
             MountProtocol::Lx200 => LX200_DEFAULT_PORT,
+            MountProtocol::Alpaca => ALPACA_DEFAULT_PORT,
         }
     }
 }

@@ -21,6 +21,7 @@ use starfield::time::Timescale;
 
 use crate::engine::calculate_alt_az;
 
+use super::alpaca::AlpacaMount;
 use super::celestron_aux::CelestronAuxMount;
 #[cfg(test)]
 use super::handle::MountHandle;
@@ -249,6 +250,13 @@ pub(super) fn default_driver_factory(
                 tcp_connector,
                 cancel.clone(),
             )?)),
+            MountProtocol::Alpaca => Ok(Box::new(AlpacaMount::connect(
+                host,
+                *port,
+                tcp_connector,
+                timescale.clone(),
+                cancel.clone(),
+            )?)),
         },
         MountEndpoint::Serial { device, baud } => match cfg.protocol {
             MountProtocol::Ioptron => Ok(Box::new(probe_serial_baud(
@@ -299,6 +307,10 @@ pub(super) fn default_driver_factory(
                 cancel,
                 |io, c| Lx200Mount::from_transport(io, LX200_PROBE_TIMEOUT, c),
             )?)),
+            MountProtocol::Alpaca => Err(Error::new(
+                ErrorKind::Unsupported,
+                "ASCOM Alpaca only supports network connections",
+            )),
         },
     }
 }
