@@ -33,8 +33,10 @@ use crate::mount::{
 };
 use crate::telescope_server::SharedPosition;
 
-/// 5.0 s connection initiation, socket I/O, and disconnect auto-stop timeout for External E-Finder.
+/// 5.0 s active-session I/O and disconnect auto-stop timeout for External E-Finder.
 pub const EFINDER_TIMEOUT: Duration = Duration::from_secs(5);
+/// 10.0 s initial connection budget (Classic Bluetooth SPP paging + RFCOMM + encryption takes ~4–7 s).
+const EFINDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const EFINDER_STATUS_CONNECT_FAILED: &str = "ConnectFailed";
 pub const EFINDER_STATUS_CONNECTION_LOST: &str = "ConnectionLost";
 
@@ -83,7 +85,7 @@ pub(crate) struct EfinderShared {
 }
 
 impl EfinderShared {
-    fn new(default_label: String, timeout: Duration) -> Self {
+    fn new(default_label: String, connect_timeout: Duration, timeout: Duration) -> Self {
         Self {
             inner: Mutex::new(EfinderSnapshot {
                 last_valid: None,
@@ -91,7 +93,7 @@ impl EfinderShared {
                 connected: false,
                 ever_connected: false,
                 timed_out: false,
-                deadline: Instant::now() + timeout,
+                deadline: Instant::now() + connect_timeout,
                 label: default_label.clone(),
             }),
             cancel: Arc::new(CancelSignal::default()),
@@ -497,23 +499,25 @@ pub async fn start_external_finder(
     rt_handle: Option<tokio::runtime::Handle>,
     fd_receivers: Option<ServerFdReceivers>,
 ) -> ExternalFinderSession {
-    start_external_finder_with_timeout(
+    start_external_finder_with_timeouts(
         default_label,
         connector,
         engine_state,
         rt_handle,
         fd_receivers,
+        EFINDER_CONNECT_TIMEOUT,
         EFINDER_TIMEOUT,
     )
     .await
 }
 
-async fn start_external_finder_with_timeout(
+async fn start_external_finder_with_timeouts(
     default_label: String,
     connector: EfinderConnector,
     engine_state: Arc<RwLock<EngineStateData>>,
     rt_handle: Option<tokio::runtime::Handle>,
     fd_receivers: Option<ServerFdReceivers>,
+    connect_timeout: Duration,
     timeout: Duration,
 ) -> ExternalFinderSession {
     if let Ok(mut st) = engine_state.write() {
@@ -522,7 +526,7 @@ async fn start_external_finder_with_timeout(
         st.status = "Connecting".to_string();
     }
 
-    let shared = Arc::new(EfinderShared::new(default_label, timeout));
+    let shared = Arc::new(EfinderShared::new(default_label, connect_timeout, timeout));
     let (cmd_tx, cmd_rx) = channel();
     let services = spawn_runtime_services(
         engine_state.clone(),
@@ -546,7 +550,6 @@ async fn start_external_finder_with_timeout(
         lx200_controller: _,
     } = services;
 
-    shared.reset_deadline();
     let worker_shared = shared.clone();
     let worker_mount = mount_handle.clone();
     let worker = Builder::new()
@@ -769,6 +772,7 @@ fn run_external_finder_loop(
     let cancel = MountCancel::from_signal(&shared.cancel);
     let timeout = shared.timeout;
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
+    let mut initial_connect_done = false;
 
     while !cancel.is_cancelled() {
         shared.set_connected(false);
@@ -781,6 +785,10 @@ fn run_external_finder_loop(
         let mut io = match connector(&cancel) {
             Ok(io) => {
                 backoff = INITIAL_RECONNECT_BACKOFF;
+                if !initial_connect_done {
+                    initial_connect_done = true;
+                    shared.reset_deadline();
+                }
                 io
             }
             Err(e) => {
@@ -1249,12 +1257,13 @@ mod tests {
         let fail_state = Arc::new(RwLock::new(EngineStateData::default()));
         let fail_connector: EfinderConnector =
             Arc::new(|_| Err(Error::new(ErrorKind::ConnectionRefused, "unreachable")));
-        let mut fail_session = start_external_finder_with_timeout(
+        let mut fail_session = start_external_finder_with_timeouts(
             "192.168.4.1:4030".into(),
             fail_connector,
             fail_state.clone(),
             Some(tokio::runtime::Handle::current()),
             None,
+            fast_timeout,
             fast_timeout,
         )
         .await;
@@ -1288,12 +1297,13 @@ mod tests {
                 }),
             }))
         });
-        let mut session = start_external_finder_with_timeout(
+        let mut session = start_external_finder_with_timeouts(
             "192.168.4.1:4030".into(),
             connector,
             state.clone(),
             Some(tokio::runtime::Handle::current()),
             None,
+            Duration::from_millis(1200),
             Duration::from_millis(1200),
         )
         .await;
