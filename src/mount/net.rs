@@ -120,6 +120,9 @@ pub trait ByteTransport: Send {
     fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> IoResult<()> {
         Ok(())
     }
+    fn supports_pipelined_poll(&self) -> bool {
+        false
+    }
 }
 
 /// Optional platform TCP socket factory (e.g. Android `ConnectivityManager` or iOS `en0` Wi-Fi socket).

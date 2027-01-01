@@ -369,6 +369,10 @@ impl ByteTransport for BleChannelTransport {
             .clear();
         Ok(())
     }
+
+    fn supports_pipelined_poll(&self) -> bool {
+        true
+    }
 }
 
 /// Creates a single-shot [`EfinderConnector`] backed by a platform-driven [`BleByteChannel`].
@@ -851,8 +855,12 @@ fn run_external_finder_loop(
                 }
 
                 io.drain_rx()?;
-                io.write_all(b":GR#:GD#")?;
+                let pipelined = io.supports_pipelined_poll();
+                io.write_all(if pipelined { b":GR#:GD#" } else { b":GR#" })?;
                 let gr = read_until_hash_cancellable(&mut *io, timeout, true, &cancel)?;
+                if !pipelined {
+                    io.write_all(b":GD#")?;
+                }
                 let gd = read_until_hash_cancellable(&mut *io, timeout, true, &cancel)?;
                 shared.mark_healthy();
 
@@ -1020,13 +1028,9 @@ mod tests {
 
     impl ByteTransport for MockTransport {
         fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
-            let raw = String::from_utf8_lossy(buf);
-            for part in raw.split_inclusive('#') {
-                if !part.is_empty() {
-                    self.tx_log.lock().unwrap().push(part.to_string());
-                    (self.handler)(part, &mut self.rx);
-                }
-            }
+            let cmd = String::from_utf8_lossy(buf).into_owned();
+            self.tx_log.lock().unwrap().push(cmd.clone());
+            (self.handler)(&cmd, &mut self.rx);
             Ok(())
         }
 
